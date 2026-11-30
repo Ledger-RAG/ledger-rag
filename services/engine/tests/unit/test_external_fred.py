@@ -162,6 +162,15 @@ async def test_dates_pick_the_observation_known_at_the_cutoff() -> None:
     await data.aclose()
 
 
+async def test_daily_dates_after_the_cutoff_are_missing() -> None:
+    # A daily series may cover a weekend with the prior value, never a date after as_of.
+    data = external_data()
+    result = await data.macro_series("DGS10", as_of=day("2023-07-05"), dates=[day("2023-07-07")])
+    assert result.facts == []
+    assert [miss.period for miss in result.missing] == ["2023-07-07"]
+    await data.aclose()
+
+
 async def test_unpublished_observations_are_missing_not_guessed() -> None:
     data = external_data()
     result = await data.macro_series("FEDFUNDS", as_of=day("2023-09-15"), dates=[day("2023-09-30")])
