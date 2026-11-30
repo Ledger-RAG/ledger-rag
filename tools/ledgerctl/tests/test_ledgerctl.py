@@ -1,3 +1,4 @@
+import io
 import json
 import shutil
 import sys
@@ -360,6 +361,12 @@ def test_rotate_refuses_provider_credentials(
     monkeypatch.setattr(cli, "_store", lambda: None)
     assert cli.main(["rotate", "API_KEY"]) == 1
     assert "rotate it at the provider" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("raw", ["s3cret\n", "s3cret\r\n", "s3cret"])
+def test_stdin_values_drop_one_line_ending(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(raw))
+    assert cli._read_value("NAME", "dev", from_stdin=True) == "s3cret"
 
 
 def test_every_documented_command_parses() -> None:

@@ -68,7 +68,8 @@ def _envs(
 def _read_value(name: str, env_label: str, from_stdin: bool) -> str:
     if from_stdin:
         value = sys.stdin.read()
-        value = value[:-1] if value.endswith("\n") else value
+        # One trailing line ending, LF or CRLF (a Windows-written file); never a stray \r.
+        value = value.removesuffix("\n").removesuffix("\r")
     else:
         if not sys.stdin.isatty():
             raise OpsError("No terminal for a hidden prompt; pipe the value with --stdin")
