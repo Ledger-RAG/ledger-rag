@@ -58,7 +58,7 @@ _SCALE_PATTERNS = (
     (re.compile(r"\bmillions?\b|\bmm\b|\bmn\b|\$\s?m\b", re.I), "million"),
     (re.compile(r"\bthousands?\b|\b000s\b|\$\s?k\b|\(\$\s?000s?\)", re.I), "thousand"),
 )
-_YEAR = re.compile(r"(?<![\d.,$])((?:19|20)\d{2})(?![\d,]|\.\d)")
+_YEAR = re.compile(r"(?<![\d.,$])((?:19|20)\d{2})(?!\d|,\d|\.\d)")
 _UNIT_FACTORS = frozenset({Decimal(10**3), Decimal(10**6), Decimal(10**9)})
 # Numbers a program may write without reading them from the evidence (counts, unit factors).
 _PLAIN_CONSTANTS = frozenset({*(Decimal(n) for n in range(1, 13)), Decimal(100), *_UNIT_FACTORS})

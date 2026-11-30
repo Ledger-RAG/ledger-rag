@@ -197,3 +197,8 @@ def test_guard_candidates_removes_bad_votes() -> None:
         "parse",
     ]
     assert decide(guarded).value == 0.2
+
+
+def test_years_followed_by_punctuation_are_periods() -> None:
+    facts = facts_from_text(["In 2022, revenue was $1,200 million."])
+    assert facts and facts[0].period == "2022"
