@@ -158,10 +158,9 @@ def check_numbers(
     by_id = {citation.id: citation for citation in citations}
     evidence: dict[str, list[_Reference]] = {
         citation.id: [
-            # A bare year ("As of December 31, 2023") is a date, never a reported amount.
+            # Full dates are masked by extraction; a bare "2012" table cell stays a value.
             _Reference(mention=mention)
             for mention in extract_numbers(citation.quote, loose=True)
-            if not mention.year_like
         ]
         for citation in citations
     }
@@ -194,11 +193,19 @@ def check_numbers(
                     check.unsupported.append(mention.text[:64])
         # Digits in a layout the extractor cannot read ("87,5%", "\u20ac1.234,5") are
         # never silently skipped: they cannot be verified, so they are unsupported.
+        quotes = [by_id[cid].quote for cid in segment.citation_ids if cid in by_id]
         for text in unparsed_numbers(segment.text, mentions):
             check.checked += 1
+            # Copied verbatim from a cited quote ("87,5%" in a 20-F): supported as written.
+            if any(_verbatim(text, quote) for quote in quotes):
+                continue
             if len(check.unsupported) < MAX_REPORTED_NUMBERS:
                 check.unsupported.append(text[:64])
     return check
+
+
+def _verbatim(token: str, quote: str) -> bool:
+    return re.search(r"(?<![\d.,])" + re.escape(token) + r"(?![\d]|[.,]\d)", quote) is not None
 
 
 @dataclass(frozen=True)

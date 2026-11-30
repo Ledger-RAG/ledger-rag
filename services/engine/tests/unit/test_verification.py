@@ -74,6 +74,17 @@ def unsupported(content: str, *texts: str, calculations: Any = ()) -> list[str]:
         ("Revenue was $5 mm. [C1]", "Revenue was $5 million."),
         ("In March 12,000 units shipped. [C1]", "In March 12,000 units shipped."),
         ("Rated A1 by Moody's in 2023. [C1]", "Rated A1."),
+        # Bare years in tables are values; only full dates are masked.
+        (
+            "Net sales were $2,012 million. [C1]",
+            "in millions | 2015 | 2014\nnet sales | 2012 | 1987",
+        ),
+        ("Staff was 1,950. [C1]", "1950 employees"),
+        # Non-US grouping copied verbatim from the cited quote is supported as written.
+        ("Margin was 87,5%. [C1]", "Margin was 87,5%."),
+        ("See Notes 1,2 and footnotes 1,2. [C1]", "No numbers."),
+        ("See Note 12 and Items 7, 7A. [C1]", "No numbers."),
+        ("Tranche 2.1.3 at host 10.0.0.1. [C1]", "No numbers."),
     ],
 )
 def test_supported_numbers(content: str, evidence: str) -> None:
@@ -110,6 +121,11 @@ def test_supported_numbers(content: str, evidence: str) -> None:
         (
             "Revenue was $2,023 million. [C1]",
             "As of December 31, 2023, revenue was $5 million.",
+            "$2,023 million",
+        ),
+        (
+            "Revenue was $2,023 million. [C1]",
+            "As of 31 December 2023, revenue was $5 million.",
             "$2,023 million",
         ),
     ],
