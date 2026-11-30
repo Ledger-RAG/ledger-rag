@@ -73,12 +73,35 @@ export type TablePreview = { header: string[]; rows: string[][] };
 
 const MAX_PREVIEW_ROWS = 8;
 
-function cells(line: string): string[] {
-  return line
-    .trim()
-    .replace(/^\||\|$/g, "")
-    .split("|")
-    .map((cell) => cell.trim());
+/**
+ * Splits one Markdown table row on unescaped pipes only. `\|` is a literal pipe
+ * inside a cell and is unescaped; other backslash sequences are kept verbatim.
+ */
+export function tableCells(line: string): string[] {
+  const text = line.trim();
+  const out: string[] = [];
+  let cell = "";
+  let closed = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+    if (char === "\\" && i + 1 < text.length) {
+      const next = text[i + 1];
+      cell += next === "|" ? "|" : char + next;
+      i += 1;
+      closed = false;
+    } else if (char === "|") {
+      out.push(cell.trim());
+      cell = "";
+      closed = true;
+    } else {
+      cell += char;
+      closed = false;
+    }
+  }
+  if (!closed) out.push(cell.trim());
+  // A leading pipe yields an empty first cell; a trailing pipe leaves none.
+  if (text.startsWith("|")) out.shift();
+  return out;
 }
 
 /**
@@ -96,14 +119,21 @@ export function tablePreview(quote: string): TablePreview | undefined {
       !/^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/.test(rule)
     )
       continue;
-    const header = cells(head);
+    const header = tableCells(head);
     const rows: string[][] = [];
+    let ragged = false;
     for (let j = i + 2; j < lines.length && lines[j].includes("|"); j += 1) {
-      rows.push(cells(lines[j]));
+      const row = tableCells(lines[j]);
+      // Never slice or pad: a row that does not match the header would put a
+      // value under the wrong fiscal period, so the raw excerpt is shown instead.
+      if (row.length !== header.length) {
+        ragged = true;
+        break;
+      }
+      rows.push(row);
       if (rows.length === MAX_PREVIEW_ROWS) break;
     }
-    if (header.length > 1 && rows.length)
-      return { header, rows: rows.map((row) => row.slice(0, header.length)) };
+    if (!ragged && header.length > 1 && rows.length) return { header, rows };
   }
   return undefined;
 }

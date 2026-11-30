@@ -92,15 +92,22 @@ test("starter prompts, pipeline rail and audit ledger work in the preview", asyn
     .click();
   const turn = page.locator(".turn").last();
   const rail = turn.getByRole("list", { name: "Execution pipeline" });
-  await expect(rail.locator("li")).toHaveCount(6);
+  await expect(rail.locator("li")).toHaveCount(7);
   await expect(rail.locator('[data-stage="planning"]')).toHaveAttribute(
     "data-state",
     "done",
   );
   await expect(rail.locator('[data-stage="reranking"]')).toHaveAttribute(
     "data-state",
-    "skipped",
+    "unreported",
   );
+  await expect(rail.locator('[data-stage="reranking"]')).toContainText(
+    "not reported",
+  );
+  await expect(rail.locator('[data-stage="generation"]')).toContainText(
+    "Generation",
+  );
+  await expect(rail).not.toContainText("not used");
   await expect(turn.locator(".pipeline-caption")).toContainText(
     "nothing was executed",
   );

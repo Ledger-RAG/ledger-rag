@@ -7,6 +7,7 @@ import {
   Layers,
   PenLine,
   ShieldCheck,
+  Sparkles,
   TriangleAlert,
   type LucideIcon,
 } from "lucide-react";
@@ -23,6 +24,7 @@ const ICONS: Record<PipelineStageId, LucideIcon> = {
   retrieval: FileSearch,
   reranking: Layers,
   grading: PenLine,
+  generation: Sparkles,
   tools: Calculator,
   verification: ShieldCheck,
 };
@@ -36,8 +38,8 @@ function Marker({ id, state }: { id: PipelineStageId; state: PipelineState }) {
 }
 
 /**
- * Six-stage research rail driven only by activity events the server sent.
- * A stage that never reported is "not used", never shown as completed.
+ * Seven-stage research rail driven only by activity events the server sent.
+ * A stage that never reported is "not reported", never shown as completed.
  */
 export function PipelineRail({ turn }: { turn: Turn }) {
   const stages = useMemo(

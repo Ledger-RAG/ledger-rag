@@ -72,12 +72,32 @@ export function Inspector({
   const bodyRef = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState<EvidenceFilter>("all");
   const groups = useMemo(() => partitionCitations(citations), [citations]);
-  const shownGroups = useMemo(
-    () => partitionCitations(citations, filter),
-    [citations, filter],
-  );
   const bothKinds = groups.filing.length > 0 && groups.external.length > 0;
+  // The stored filter is only honoured while both source kinds are present;
+  // otherwise the filter controls are hidden and nothing may be filtered out.
   const activeFilter: EvidenceFilter = bothKinds ? filter : "all";
+  const shownGroups = useMemo(
+    () => partitionCitations(citations, activeFilter),
+    [citations, activeFilter],
+  );
+  // Reconcile the stored filter during render (not in an effect) when the turn
+  // changes or a citation is selected, so the selected card is never hidden.
+  const turnId = turn?.id;
+  const selectedCitation = citations.find(
+    (item) => item.id === selection?.citationId,
+  );
+  // Every selection is a new object, so re-selecting the same citation also
+  // reveals it after the user narrowed the filter in the meantime.
+  const [synced, setSynced] = useState({ turnId, selection });
+  if (synced.turnId !== turnId || synced.selection !== selection) {
+    setSynced({ turnId, selection });
+    if (
+      filter !== "all" &&
+      (synced.turnId !== turnId ||
+        (selectedCitation && evidenceGroup(selectedCitation) !== filter))
+    )
+      setFilter("all");
+  }
   const calcCitations = useMemo(() => {
     const ids = new Set<string>();
     const answer = turn?.answer;

@@ -7,6 +7,7 @@ import {
   evidenceGroup,
   partitionCitations,
   sourceBadge,
+  tableCells,
   tablePreview,
 } from "./evidence";
 
@@ -86,6 +87,48 @@ describe("table preview", () => {
         ["Services", "30", "25"],
       ],
     });
+  });
+
+  it("keeps escaped pipes inside a cell instead of shifting columns", () => {
+    expect(tableCells("| Products \\| services | 120 | 150 |")).toEqual([
+      "Products | services",
+      "120",
+      "150",
+    ]);
+    const quote = [
+      "| Segment | FY2025 | FY2024 |",
+      "| --- | --- | --- |",
+      "| Products \\| services | 150 | 120 |",
+      "| a \\| b \\| c | 1 | 2 |",
+    ].join("\n");
+    expect(tablePreview(quote)).toEqual({
+      header: ["Segment", "FY2025", "FY2024"],
+      rows: [
+        ["Products | services", "150", "120"],
+        ["a | b | c", "1", "2"],
+      ],
+    });
+  });
+
+  it("parses rows with and without outer pipes and empty cells", () => {
+    expect(tableCells("a | b")).toEqual(["a", "b"]);
+    expect(tableCells("| a | |")).toEqual(["a", ""]);
+    expect(tableCells("| a \\")).toEqual(["a \\"]);
+  });
+
+  it("declines the preview when a row does not match the header width", () => {
+    const head = ["| Segment | FY2025 | FY2024 |", "| --- | --- | --- |"];
+    expect(tablePreview([...head, "| Devices | 150 |"].join("\n"))).toBe(
+      undefined,
+    );
+    expect(
+      tablePreview([...head, "| Devices | 150 | 120 | 99 |"].join("\n")),
+    ).toBe(undefined);
+    expect(
+      tablePreview(
+        [...head, "| Devices | 150 | 120 |", "| Services | 30 |"].join("\n"),
+      ),
+    ).toBe(undefined);
   });
 
   it("ignores prose and pipes without a rule row", () => {

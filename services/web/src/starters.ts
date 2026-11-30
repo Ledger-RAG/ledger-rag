@@ -88,7 +88,7 @@ export function cutoffPresets(now: Date = new Date()): CutoffPreset[] {
     return isoDay(target);
   };
   return [
-    { id: "today", label: "Today", value: isoDay(now) },
+    { id: "today", label: "Today (UTC)", value: isoDay(now) },
     { id: "6m", label: "6 months ago", value: back(6) },
     { id: "12m", label: "12 months ago", value: back(12) },
   ];

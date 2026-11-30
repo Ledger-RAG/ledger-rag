@@ -365,3 +365,95 @@ test("grounding UI passes accessibility checks with reduced motion", async ({
     .analyze();
   expect(after.violations).toEqual([]);
 });
+
+test("a stale source filter never hides citations or its own controls", async ({
+  page,
+  isMobile,
+}) => {
+  // Mixed turn: the SEC / FRED answer plus one authorized filing citation.
+  const filingCitation = {
+    ...(fixtures.verified.citations as Record<string, unknown>[])[0],
+    id: "C3",
+  };
+  const mixed = {
+    ...fixtures.external,
+    answer: `${fixtures.external.answer as string} Filing detail [C3].`,
+    citations: [...(fixtures.external.citations as unknown[]), filingCitation],
+  };
+  const answers = [mixed, fixtures.verified];
+  let call = 0;
+  await page.route("**/v1/query/stream", (route) => {
+    const answer = answers[Math.min(call, answers.length - 1)];
+    call += 1;
+    return route.fulfill({
+      contentType: "text/event-stream",
+      body: sse("answer", answer) + sse("done", {}),
+    });
+  });
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Design preview", exact: true })
+    .click();
+  await page
+    .getByLabel("Ledger access token", { exact: true })
+    .fill("local-browser-test-token");
+  await page.getByRole("button", { name: "Connect & start fresh" }).click();
+  const box = page.getByRole("textbox", {
+    name: "Ask a financial research question",
+  });
+  await box.fill("Mixed evidence question?");
+  await page.getByRole("button", { name: "Send question" }).click();
+  const first = page.locator(".turn").last();
+  await expect(first).toContainText("5.33%");
+
+  const context = isMobile
+    ? page.getByRole("dialog", { name: "Research context" })
+    : page.getByRole("complementary", { name: "Research context" });
+  const close = async () => {
+    if (isMobile)
+      await page
+        .getByRole("button", { name: "Close Research context", exact: true })
+        .click();
+  };
+  const card = (id: string) => context.locator(`[data-citation="${id}"]`);
+
+  await first
+    .getByRole("button", { name: /View citation C1:/ })
+    .first()
+    .click();
+  const filters = context.getByRole("group", { name: "Filter evidence" });
+  await expect(filters).toBeVisible();
+  await filters.getByRole("button", { name: /Filings/ }).click();
+  await expect(card("C3")).toBeVisible();
+  await expect(card("C1")).toHaveCount(0);
+  await close();
+
+  // Selecting an inline citation hidden by the active filter reveals its card.
+  await first
+    .getByRole("button", { name: /View citation C1:/ })
+    .first()
+    .click();
+  await expect(card("C1")).toBeVisible();
+  await expect(filters.getByRole("button", { name: /^All/ })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await filters.getByRole("button", { name: /External/ }).click();
+  await expect(card("C3")).toHaveCount(0);
+  await close();
+
+  // A filings-only turn must not inherit the external filter.
+  await box.fill("Filings only question?");
+  await page.getByRole("button", { name: "Send question" }).click();
+  const second = page.locator(".turn").last();
+  await expect(second).toContainText("25%");
+  await second
+    .getByRole("button", { name: /View citation C1:/ })
+    .first()
+    .click();
+  await expect(card("C1")).toBeVisible();
+  await expect(card("C2")).toBeVisible();
+  await expect(
+    context.getByRole("group", { name: "Filter evidence" }),
+  ).toHaveCount(0);
+});

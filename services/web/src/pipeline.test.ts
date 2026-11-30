@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { activitySchema } from "./schemas";
 import type { Activity } from "./contracts";
-import { pipeline, stageOf } from "./pipeline";
+import { pipeline, STATE_TEXT, stageOf } from "./pipeline";
 
 const fixtures = JSON.parse(
   readFileSync(
@@ -28,7 +28,7 @@ describe("execution pipeline rail", () => {
   it("maps every wire activity kind to a stage", () => {
     for (const activity of [...verified, ...external])
       expect(stageOf(activity), activity.label).toBeDefined();
-    expect(stageOf({ stage: "generation" })).toBe("grading");
+    expect(stageOf({ stage: "generation" })).toBe("generation");
     expect(stageOf({ stage: "tool", tool: "search_evidence" })).toBe(
       "retrieval",
     );
@@ -50,12 +50,13 @@ describe("execution pipeline rail", () => {
     expect(stageOf({ stage: "something_new" })).toBeUndefined();
   });
 
-  it("marks stages never reported as not used on a finished turn", () => {
+  it("marks stages with no event as not reported on a finished turn", () => {
     expect(states(verified, "complete")).toEqual({
       planning: "done",
       retrieval: "done",
-      reranking: "skipped",
-      grading: "done",
+      reranking: "unreported",
+      grading: "unreported",
+      generation: "done",
       tools: "done",
       verification: "done",
     });
@@ -68,6 +69,7 @@ describe("execution pipeline rail", () => {
       retrieval: "done",
       reranking: "pending",
       grading: "pending",
+      generation: "pending",
       tools: "pending",
       verification: "pending",
     });
@@ -87,9 +89,25 @@ describe("execution pipeline rail", () => {
   });
 
   it("counts repeated operations in a refine loop", () => {
-    const grading = pipeline(verified, "complete").find(
-      (stage) => stage.id === "grading",
+    const generation = pipeline(verified, "complete").find(
+      (stage) => stage.id === "generation",
     );
-    expect(grading?.operations).toBe(2);
+    expect(generation?.operations).toBe(2);
+  });
+
+  it("does not label ordinary generation as grading or refining", () => {
+    const stages = pipeline(
+      verified.filter((item) => item.stage === "generation"),
+      "complete",
+    );
+    const ids = Object.fromEntries(stages.map((s) => [s.id, s]));
+    expect(ids.generation.label).toBe("Generation");
+    expect(ids.grading.label).toBe("Grading / Refining");
+    expect(ids.grading.operations).toBe(0);
+  });
+
+  it("words unreported stages as not reported, never not used", () => {
+    expect(STATE_TEXT.unreported).toBe("not reported");
+    expect(Object.values(STATE_TEXT)).not.toContain("not used");
   });
 });

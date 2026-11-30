@@ -804,7 +804,7 @@ kbd {
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
 }
 .pipe-stage {
   position: relative;
@@ -872,11 +872,11 @@ kbd {
   background: var(--accent);
   color: var(--on-accent);
 }
-.pipe-stage.skipped .pipe-node {
+.pipe-stage.unreported .pipe-node {
   border-style: dashed;
   background: transparent;
 }
-.pipe-stage.skipped .pipe-label {
+.pipe-stage.unreported .pipe-label {
   color: var(--muted);
   font-weight: 500;
 }

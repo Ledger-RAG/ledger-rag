@@ -2,10 +2,16 @@ import type { Activity } from "./contracts";
 import { timeline } from "./grounding";
 
 export type PipelineStageId =
-  "planning" | "retrieval" | "reranking" | "grading" | "tools" | "verification";
+  | "planning"
+  | "retrieval"
+  | "reranking"
+  | "grading"
+  | "generation"
+  | "tools"
+  | "verification";
 
 export type PipelineState =
-  "pending" | "active" | "done" | "skipped" | "attention" | "stopped";
+  "pending" | "active" | "done" | "unreported" | "attention" | "stopped";
 
 export type PipelineStage = {
   id: PipelineStageId;
@@ -20,6 +26,7 @@ export const PIPELINE_STAGES: { id: PipelineStageId; label: string }[] = [
   { id: "retrieval", label: "Retrieval" },
   { id: "reranking", label: "Reranking" },
   { id: "grading", label: "Grading / Refining" },
+  { id: "generation", label: "Generation" },
   { id: "tools", label: "Tools / Calculation" },
   { id: "verification", label: "Verification" },
 ];
@@ -35,14 +42,15 @@ export type StageSource = {
 const BY_STAGE: Record<string, PipelineStageId> = {
   planning: "planning",
   retrieval: "retrieval",
-  generation: "grading",
+  generation: "generation",
   tool: "tools",
   validation: "verification",
 };
 
 /**
  * Maps one activity to a rail stage, or undefined when it is not recognised.
- * Newer servers may add a reranking or grading stage; they are matched by name
+ * Ordinary `generation` activity is the Generation stage; grading and refining
+ * are optional and only matched by name. Newer servers may add such a stage; they are matched by name
  * so the rail lights up without a client release, and unknown stages are ignored
  * (they still appear in the full activity list).
  */
@@ -65,7 +73,7 @@ export function stageOf(source: StageSource): PipelineStageId | undefined {
 type TurnStatus = "pending" | "complete" | "error" | "cancelled";
 
 /**
- * Projects server activity events onto the six-stage research rail. Only events
+ * Projects server activity events onto the seven-stage research rail. Only events
  * that were actually received set a stage; nothing is simulated.
  */
 export function pipeline(
@@ -80,7 +88,7 @@ export function pipeline(
       (row) => row.done && row.outcome != null && row.outcome !== "ok",
     );
     let state: PipelineState;
-    if (!mine.length) state = status === "complete" ? "skipped" : "pending";
+    if (!mine.length) state = status === "complete" ? "unreported" : "pending";
     else if (running)
       state =
         status === "pending"
@@ -97,7 +105,9 @@ export const STATE_TEXT: Record<PipelineState, string> = {
   pending: "waiting",
   active: "in progress",
   done: "done",
-  skipped: "not used",
+  // The wire contract does not say a stage was skipped, only that no event for
+  // it arrived, so the rail never claims the stage was "not used".
+  unreported: "not reported",
   attention: "needs attention",
   stopped: "stopped",
 };

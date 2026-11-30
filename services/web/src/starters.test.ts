@@ -37,8 +37,26 @@ describe("prompt starters", () => {
       "2026-02-28",
       "2025-08-31",
     ]);
+    expect(presets[0].label).toBe("Today (UTC)");
     for (const preset of presets)
       expect(preset.value).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
+
+  it("uses the UTC calendar day at timezone boundaries", () => {
+    // 23:30 UTC on 30 Nov is already 1 Dec in Sydney and still 30 Nov in LA.
+    expect(cutoffPresets(new Date("2026-11-30T23:30:00Z"))[0]).toEqual({
+      id: "today",
+      label: "Today (UTC)",
+      value: "2026-11-30",
+    });
+    // 00:30 UTC on 1 Dec is still 30 Nov in New York but 1 Dec in UTC.
+    expect(cutoffPresets(new Date("2026-12-01T00:30:00Z"))[0].value).toBe(
+      "2026-12-01",
+    );
+    // An offset timestamp is normalised to its UTC day.
+    expect(cutoffPresets(new Date("2026-12-01T01:00:00+14:00"))[0].value).toBe(
+      "2026-11-30",
+    );
   });
 });
 
