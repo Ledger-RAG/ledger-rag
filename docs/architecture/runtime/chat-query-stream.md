@@ -22,7 +22,7 @@ A failure after the stream starts produces one `error` event and no `answer` or 
 | Permission | The principal must hold the `reader` role. | [`require_role`](../../../services/engine/src/ledger_rag/api/app.py#L179-L181) |
 | Input bounds | The question has 1 to 4,000 characters. `top_k` is 1 to 10. History has at most 12 messages and 32,000 characters. | [`QueryRequest`](../../../services/engine/src/ledger_rag/core/models.py#L202-L215) |
 | Startup gate | `LEDGER_ENVIRONMENT=production` refuses to start without OIDC, Qdrant, an explicit LLM and HTTPS endpoints. | [`validate_deployment`](../../../services/engine/src/ledger_rag/core/config.py#L305-L357) |
-| Outcome | The client accepts an answer only after `done`. It rejects unknown shapes, duplicate answers and events after completion. | [`streamAnswer`](../../../services/web/src/api.ts#L100-L160) |
+| Outcome | The client accepts an answer only after `done`. It rejects unknown shapes, duplicate answers and events after completion. | [`streamAnswer`](../../../services/web/src/api.ts#L99-L161) |
 
 ## Sequence
 

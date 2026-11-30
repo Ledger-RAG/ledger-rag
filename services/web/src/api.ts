@@ -155,7 +155,8 @@ export async function streamAnswer(options: StreamOptions): Promise<Answer> {
     }
     throw error;
   } finally {
-    await reader.cancel();
+    // A cancel failure must not replace the error that ended the stream.
+    await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }

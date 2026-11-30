@@ -56,6 +56,33 @@ describe("SSE contract", () => {
       "before a complete answer",
     );
   });
+  it("keeps the stream's own error when cancelling the reader fails", async () => {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(sse("error", { detail: "x", request_id: "req-7" })),
+        );
+      },
+      cancel() {
+        throw new Error("cancel failed");
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(body, {
+            headers: { "Content-Type": "text/event-stream" },
+          }),
+      ),
+    );
+    await expect(streamAnswer(options())).rejects.toMatchObject({
+      message: "The run failed. Partial evidence is not a final answer.",
+      requestId: "req-7",
+    });
+  });
+
   it("does not accept an answer followed by an error", async () => {
     mockStream(
       sse("answer", answer) +

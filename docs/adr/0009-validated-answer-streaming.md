@@ -31,7 +31,7 @@ The same rule keeps chat and voice on one validation path.
 
 ## Consequences
 
-- Clients accept an answer only after `done` ([api.ts](../../services/web/src/api.ts#L100-L160)).
+- Clients accept an answer only after `done` ([api.ts](../../services/web/src/api.ts#L99-L161)).
 - Time to first answer text includes generation and validation. No latency measurement for this path was found.
 - An abstention never shows a rejected draft ([service.py](../../services/engine/src/ledger_rag/orchestration/service.py#L237-L242)).
 
