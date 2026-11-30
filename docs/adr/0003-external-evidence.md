@@ -17,7 +17,11 @@ breakers and bounded read-only requests. Normalize facts into ordinary
 citations with typed provenance. Preserve calculator and citation-verification
 gates. Never offer these tools to voice or closed-corpus benchmarks.
 Calendar-period membership is required for explicit macro dates; only daily
-series permit bounded holiday fallback. SEC evidence identity includes the
+series permit bounded holiday fallback
+([`SeriesMeta.covers`](../../services/engine/src/ledger_rag/external/fred.py#L65-L72)).
+A requested date after `as_of` is an explicit miss, never the last known observation
+([`FredClient.lookup`](../../services/engine/src/ledger_rag/external/fred.py#L274-L283),
+[test](../../services/engine/tests/unit/test_external_fred.py#L165-L171)). SEC evidence identity includes the
 reported unit. Shared fetches have independent total deadlines and are drained
 when their last waiter leaves or the service shuts down.
 

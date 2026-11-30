@@ -24,8 +24,28 @@ BUSY_PROMPT = "I'm sorry, I'm handling a lot of requests right now. Please try a
 FAILURE_PROMPT = "I'm sorry, something went wrong on my side. Please try again in a moment."
 
 _CITATION = re.compile(r"\s*\[C\d+\]")
-_MARKUP = re.compile(r"[*_#`>|~]+")
+# Markdown that carries no meaning when spoken. Comparison and approximation signs do
+# carry meaning ("> 20%", "~5%"), so they become words instead of being dropped.
+_BLOCK_MARKUP = re.compile(r"(?m)^[ \t]*(?:#{1,6}|>+(?![ \t]*[\d$\u20ac\u00a3\u00a5.]))[ \t]+")
+_MARKUP = re.compile(r"[*_#`|]+|~~")
+_SYMBOLS = (
+    ("\u2265", " at least "),
+    ("\u2264", " at most "),
+    (">=", " at least "),
+    ("<=", " at most "),
+    (">", " more than "),
+    ("<", " less than "),
+    ("~", " about "),
+)
 _SENTENCE_END = re.compile(r"[.!?](?=\s|$)")
+_LAST_WORD = re.compile(r"(\S+)$")
+# A period after these (or after a single letter, as in "U.S.") rarely ends a sentence.
+_ABBREVIATIONS = frozenset(
+    (
+        "inc co corp ltd llc plc vs no nos mr mrs ms dr st jr sr approx est fig dept etc "
+        "jan feb mar apr jun jul aug sep sept oct nov dec sec art vol ex avg yr yrs mo"
+    ).split()
+)
 _SPACE_BEFORE_PUNCTUATION = re.compile(r"\s+([.,;:!?%])")
 # Frequent STT output on noise; never worth an engine round trip.
 _NOISE = {"you", "thank you", "thanks for watching", "thank you for watching", "uh", "um", "hmm"}
@@ -52,6 +72,28 @@ class Reply:
     request_id: str | None = None
 
 
+def _plain(text: str) -> str:
+    text = _BLOCK_MARKUP.sub("", _CITATION.sub("", text))
+    text = _MARKUP.sub(" ", text)
+    for symbol, words in _SYMBOLS:
+        text = text.replace(symbol, words)
+    return " ".join(text.split())
+
+
+def _sentence_ends(text: str) -> list[int]:
+    """End offsets of sentences; decimals ("12.4") and abbreviations never end one."""
+    ends = []
+    for match in _SENTENCE_END.finditer(text):
+        word = _LAST_WORD.search(text, 0, match.start())
+        token = word.group(1).rsplit(".", 1)[-1].lower() if word else ""
+        if match.group() == "." and (
+            len(token) == 1 and token.isalpha() or token in _ABBREVIATIONS
+        ):
+            continue
+        ends.append(match.end())
+    return ends
+
+
 def is_meaningful(transcript: str) -> bool:
     normalized = " ".join(re.sub(r"[^\w\s]", " ", transcript.lower()).split())
     return sum(char.isalnum() for char in normalized) >= 2 and normalized not in _NOISE
@@ -65,13 +107,12 @@ def to_speakable(answer: EngineAnswer, max_chars: int) -> tuple[str, Outcome]:
     """
     if answer.abstained or answer.profile != "voice":
         return ABSTENTION_PROMPT, "abstained"
-    text = " ".join(_MARKUP.sub(" ", _CITATION.sub("", answer.answer)).split())
-    text = _SPACE_BEFORE_PUNCTUATION.sub(r"\1", text)
+    text = _SPACE_BEFORE_PUNCTUATION.sub(r"\1", _plain(answer.answer))
     if not text:
         return ABSTENTION_PROMPT, "abstained"
     if len(text) <= max_chars:
         return text, "answered"
-    ends = [m.end() for m in _SENTENCE_END.finditer(text) if m.end() <= max_chars]
+    ends = [end for end in _sentence_ends(text) if end <= max_chars]
     if not ends:
         return TOO_LONG_PROMPT, "too_long"
     return text[: ends[-1]].strip(), "answered"

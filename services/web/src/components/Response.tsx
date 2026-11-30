@@ -28,6 +28,7 @@ import {
 } from "./Grounding";
 import { PipelineRail } from "./PipelineRail";
 import { evidenceGroup } from "../evidence";
+import { SectionBoundary } from "./ErrorBoundary";
 const Markdown = lazy(() =>
   import("./Markdown").then((module) => ({ default: module.Markdown })),
 );
@@ -172,19 +173,31 @@ export function Response({
             />
           ) : (
             answer && (
-              <Suspense
+              <SectionBoundary
                 fallback={
-                  <p className="subtle">Preparing the formatted answer...</p>
+                  <>
+                    <p>{answer.answer}</p>
+                    <p className="subtle">
+                      Formatting is unavailable; reload the page to update the
+                      workspace.
+                    </p>
+                  </>
                 }
               >
-                <Markdown
-                  text={answer.answer}
-                  citations={answer.citations}
-                  onCitation={onCitation}
-                  activeCitationId={activeCitationId}
-                  unsupported={unsupported}
-                />
-              </Suspense>
+                <Suspense
+                  fallback={
+                    <p className="subtle">Preparing the formatted answer...</p>
+                  }
+                >
+                  <Markdown
+                    text={answer.answer}
+                    citations={answer.citations}
+                    onCitation={onCitation}
+                    activeCitationId={activeCitationId}
+                    unsupported={unsupported}
+                  />
+                </Suspense>
+              </SectionBoundary>
             )
           )}
           {answer && !answer.abstained && calculations.length > 0 && (

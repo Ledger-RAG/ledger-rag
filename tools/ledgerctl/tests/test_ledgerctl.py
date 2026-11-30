@@ -1,3 +1,4 @@
+import io
 import json
 import shutil
 import sys
@@ -245,7 +246,12 @@ def test_plan_adds_revision_and_refuses_non_remote_targets() -> None:
         plan(manifest, "dev", values, "abc123", ["local"])
 
 
-def test_cloudflare_publisher_replaces_secrets_via_stdin() -> None:
+def test_cloudflare_publisher_replaces_secrets_via_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    # npx runs downloaded code: the age identity and Modal tokens must not reach it.
+    monkeypatch.setenv("SOPS_AGE_KEY", SECRET_KEY)
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "modal-secret")
+    monkeypatch.setenv("LEDGER_LLM_API_KEY", "llm-secret")
+    monkeypatch.setenv("PATH", "/usr/bin")
     manifest = parse_manifest(manifest_data())
     runner = FakeRunner(
         {"npx --yes wrangler": Result(0, b'[{"name": "A"}, {"name": "STALE"}]', b"")}
@@ -260,6 +266,8 @@ def test_cloudflare_publisher_replaces_secrets_via_stdin() -> None:
     assert json.loads(stdin or b"") == {"STALE": None, "A": "secret-a", REVISION_KEY: "r"}
     assert all("secret-a" not in arg and "cf-token" not in arg for arg in bulk_args)
     assert env is not None and env["CLOUDFLARE_API_TOKEN"] == "cf-token"
+    assert env["PATH"] == "/usr/bin"
+    assert not {"SOPS_AGE_KEY", "MODAL_TOKEN_SECRET", "LEDGER_LLM_API_KEY"} & set(env)
 
 
 def test_modal_publisher_replaces_named_secret(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -353,6 +361,12 @@ def test_rotate_refuses_provider_credentials(
     monkeypatch.setattr(cli, "_store", lambda: None)
     assert cli.main(["rotate", "API_KEY"]) == 1
     assert "rotate it at the provider" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("raw", ["s3cret\n", "s3cret\r\n", "s3cret"])
+def test_stdin_values_drop_one_line_ending(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(raw))
+    assert cli._read_value("NAME", "dev", from_stdin=True) == "s3cret"
 
 
 def test_every_documented_command_parses() -> None:

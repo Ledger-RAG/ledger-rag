@@ -27,3 +27,20 @@ export class ErrorBoundary extends Component<
     );
   }
 }
+
+/** Contains one section's render failure (e.g. a lazy chunk removed by a deploy). */
+export class SectionBoundary extends Component<
+  { children: ReactNode; fallback: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch() {
+    console.error("Ledger interface section failed to render.");
+  }
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children;
+  }
+}

@@ -257,8 +257,12 @@ async def _await_start(websocket: WebSocket, runtime: VoiceRuntime) -> StreamSta
     limit = runtime.settings.max_message_bytes
     async with asyncio.timeout(START_TIMEOUT_SECONDS):
         for _ in range(MAX_PRESTART_MESSAGES):
-            raw = await websocket.receive_text()
-            if len(raw) > limit:
+            frame = await websocket.receive()
+            if frame["type"] == "websocket.disconnect":
+                raise WebSocketDisconnect(frame.get("code", 1000))
+            raw = frame.get("text")
+            # Twilio sends JSON text frames only; a binary frame is a protocol violation.
+            if not isinstance(raw, str) or len(raw) > limit:
                 return None
             message = json.loads(raw)
             if not isinstance(message, dict):

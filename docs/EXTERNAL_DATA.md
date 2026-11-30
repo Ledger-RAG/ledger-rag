@@ -37,6 +37,7 @@ observation whose calendar-period bounds contain the requested date. An
 unpublished current period is not replaced with the previous period. Daily
 series alone allow a bounded prior observation for weekends/holidays (less
 than seven days); other submonthly series require an exact observation date.
+A requested date after the as-of cutoff is always reported missing.
 
 Facts join the existing twelve-citation pool as `C<n>`. Calculator bindings,
 numeric verification and final citation validation apply to them exactly as to

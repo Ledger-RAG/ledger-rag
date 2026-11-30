@@ -336,6 +336,109 @@ def test_constants_cannot_seed_or_offset_values(steps: list[tuple[str, list[Any]
         run_program(program(*steps), [citation()])
 
 
+@pytest.mark.parametrize(
+    "steps",
+    [
+        # x / x is 1, not evidence: 1 + 1, scaled, then applied to an amount fabricates it.
+        [
+            ("divide", [ev("USD 120 million"), ev("USD 120 million")]),
+            ("add", [{"ref": "#0"}, {"constant": 1}]),
+        ],
+        # (a / b) * (b / a) is 1 again, however it is spelled.
+        [
+            ("divide", [ev("USD 150 million"), ev("USD 120 million")]),
+            ("divide", [ev("USD 120 million"), ev("USD 150 million")]),
+            ("multiply", [{"ref": "#0"}, {"ref": "#1"}]),
+            ("add", [{"ref": "#2"}, {"constant": 1}]),
+        ],
+    ],
+)
+def test_evidence_that_cancels_out_is_not_evidence(steps: list[tuple[str, list[Any]]]) -> None:
+    with pytest.raises(ProgramError, match="evidence-bound"):
+        run_program(program(*steps), [citation()])
+
+
+FABRICATE = [
+    ("add", [{"ref": "#2"}, {"constant": 1}]),
+    ("multiply", [{"ref": "#3"}, {"constant": 4}]),
+    ("subtract", [{"ref": "#4"}, {"constant": 1}]),
+    ("multiply", [ev("USD 120 million"), {"ref": "#5"}]),
+]
+A, B = ev("USD 120 million"), ev("USD 150 million")
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        # Any route to the identity, not only the literal x / x, is a constant.
+        [("add", [A, B]), ("add", [A, B]), ("divide", [{"ref": "#0"}, {"ref": "#1"}])],
+        [("table_max", [A, B]), ("table_max", [A, B]), ("divide", [{"ref": "#0"}, {"ref": "#1"}])],
+        [("subtract", [B, A]), ("subtract", [B, A]), ("divide", [{"ref": "#0"}, {"ref": "#1"}])],
+        [
+            ("add", [ev("15 percent"), {"constant": 1}]),
+            ("subtract", [ev("15 percent"), ev("15 percent")]),
+            ("exp", [{"ref": "#0"}, {"ref": "#1"}]),
+        ],
+    ],
+)
+def test_identity_by_any_route_cannot_seed_values(prefix: list[tuple[str, list[Any]]]) -> None:
+    with pytest.raises(ProgramError, match="evidence-bound"):
+        run_program(program(*prefix, *FABRICATE), [citation()])
+
+
+def test_ratio_against_its_own_percent_change_is_not_evidence() -> None:
+    steps = [
+        ("divide", [A, B]),
+        ("percent_change", [B, A]),
+        ("divide", [{"ref": "#1"}, {"constant": 100}]),
+        ("add", [{"ref": "#2"}, {"constant": 1}]),
+        ("divide", [{"ref": "#0"}, {"ref": "#3"}]),
+        ("add", [{"ref": "#4"}, {"constant": 1}]),
+    ]
+    with pytest.raises(ProgramError, match="evidence-bound"):
+        run_program(program(*steps), [citation()])
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [("add", [A, A])],
+        [("table_average", [A, A, A]), ("divide", [{"ref": "#0"}, B])],
+        [
+            ("percent_change", [A, B]),
+            ("divide", [{"ref": "#0"}, {"constant": 100}]),
+            ("multiply", [{"ref": "#1"}, A]),
+        ],
+        [
+            ("add", [ev("15 percent"), {"constant": 1}]),
+            ("exp", [{"ref": "#0"}, {"constant": 2}]),
+            ("multiply", [A, {"ref": "#1"}]),
+        ],
+    ],
+)
+def test_evidence_dependent_programs_still_run(steps: list[tuple[str, list[Any]]]) -> None:
+    assert all(step.evidence_backed for step in run_program(program(*steps), [citation()]).steps)
+
+
+def test_parenthesised_unit_letters_are_not_negative() -> None:
+    assert [(m.text, m.value) for m in extract_numbers("Revenue (12 m) fell")] == [
+        ("12", Decimal(12))
+    ]
+
+
+def test_identity_ratio_cannot_fabricate_a_verified_amount() -> None:
+    quote = ev("$120 million")
+    steps = [
+        ("divide", [quote, quote]),
+        ("add", [{"ref": "#0"}, {"constant": 1}]),
+        ("multiply", [{"ref": "#1"}, {"constant": 4}]),
+        ("subtract", [{"ref": "#2"}, {"constant": 1}]),
+        ("multiply", [quote, {"ref": "#3"}]),
+    ]
+    with pytest.raises(ProgramError, match="evidence-bound"):
+        run_program(program(*steps), [citation("Net income was $120 million.")])
+
+
 def test_allowed_constant_roles_keep_lineage_and_kind() -> None:
     result = run_program(
         program(

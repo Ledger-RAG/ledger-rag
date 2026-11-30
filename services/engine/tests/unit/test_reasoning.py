@@ -261,7 +261,15 @@ def test_expressions_compile_to_the_official_dsl(reply: str, program: str) -> No
 
 @pytest.mark.parametrize(
     "reply",
-    ["PROGRAM: __import__('os')", "PROGRAM: open('x')", "PROGRAM: a + 1", "PROGRAM: 5 % 2 + (", ""],
+    [
+        "PROGRAM: __import__('os')",
+        "PROGRAM: open('x')",
+        "PROGRAM: a + 1",
+        "PROGRAM: 5 % 2 + (",
+        "",
+        # Degenerate nesting is a parse error, not a RecursionError that aborts a batch.
+        "PROGRAM: " + "add(" * 2000 + "1, 2" + ")" * 2000,
+    ],
 )
 def test_expressions_reject_anything_but_arithmetic(reply: str) -> None:
     with pytest.raises(ProgramParseError):

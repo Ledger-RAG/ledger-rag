@@ -6,7 +6,7 @@ Terms used across this handbook, with the source that defines each one.
 |---|---|---|
 | Abstention | An answer with no content, citations or calculations, plus client-safe reason codes | [abstention.py](../../services/engine/src/ledger_rag/generation/abstention.py) |
 | Activity event | A safe SSE event that names a pipeline stage, tool and outcome; never reasoning text | [CHAT_API.md](../CHAT_API.md#activity-additive) |
-| Admission slot | One permit of the engine's per-process query semaphore | [app.py](../../services/engine/src/ledger_rag/api/app.py#L173-L184) |
+| Admission slot | One permit of the engine's per-process query semaphore | [app.py](../../services/engine/src/ledger_rag/api/app.py#L195-L206) |
 | ADR | A numbered architecture decision record in `docs/adr`, such as `0006`; the project's decision format | [docs/adr](../adr/) |
 | `as_of` | Publication-date cutoff for evidence; not a fiscal year | [AGENTS.md](../../AGENTS.md) |
 | Chunk | A tenant-owned piece of a document with groups, publication date and text | [models.py](../../services/engine/src/ledger_rag/core/models.py) |
@@ -24,4 +24,4 @@ Terms used across this handbook, with the source that defines each one.
 | RRF | Reciprocal rank fusion of dense, sparse or sub-query result lists | [qdrant.py](../../services/engine/src/ledger_rag/retrieval/qdrant.py) |
 | Tenant | The isolation boundary taken from the token's `tenant_id` claim | [auth.py](../../services/engine/src/ledger_rag/security/auth.py) |
 | Tool budget | `LEDGER_MAX_TOOL_ROUNDS` tool calls per chat request, counted by call | [chat.py](../../services/engine/src/ledger_rag/orchestration/chat.py#L133-L135) |
-| Verification mode | `off`, `flag` or `enforce`; `enforce` abstains on unsupported numbers | [verification.py](../../services/engine/src/ledger_rag/generation/verification.py#L287-L308) |
+| Verification mode | `off`, `flag` or `enforce`; `enforce` abstains on unsupported numbers | [verification.py](../../services/engine/src/ledger_rag/generation/verification.py#L306-L327) |

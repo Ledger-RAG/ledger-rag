@@ -20,6 +20,7 @@ from ledger_rag.core.models import (
     AccessUpdate,
     Activity,
     Answer,
+    Chunk,
     Document,
     IngestRequest,
     Principal,
@@ -63,6 +64,19 @@ from ledger_rag.voice.transport import VoiceRuntime, make_voice_runtime
 from ledger_rag.voice.transport import router as voice_router
 
 logger = structlog.get_logger()
+
+
+def api_chunks(settings: Settings, document: Document) -> list[Chunk]:
+    """Chunk with the served collection's profile, so API writes match its identity.
+
+    v3 needs a cached LLM summary that only the corpus pipeline produces; the API
+    refuses rather than writing chunks rendered for another profile.
+    """
+    if settings.chunk_profile == "v3":
+        raise HTTPException(
+            409, "Chunk profile v3 collections are written by the corpus pipeline only"
+        )
+    return chunk_document(document, profile=settings.chunk_profile)
 
 
 @dataclass
@@ -137,7 +151,15 @@ def create_app(
                     for line in resolved.seed_path.read_text().splitlines()
                     if line.strip()
                 ]
-                await store.upsert([c for doc in documents for c in chunk_document(doc)])
+                profile = resolved.chunk_profile
+                if profile == "v3":
+                    raise ValueError(
+                        "Seed data cannot be chunked for profile v3 (it needs cached "
+                        "summaries); build v3 collections with the corpus pipeline"
+                    )
+                await store.upsert(
+                    [c for doc in documents for c in chunk_document(doc, profile=profile)]
+                )
             metrics = Metrics()
             for collector in getattr(store, "collectors", list)():
                 metrics.registry.register(collector)
@@ -314,7 +336,11 @@ def create_app(
         if len(keys) != len(set(keys)):
             raise HTTPException(422, "Duplicate document identifiers in batch")
         documents = await screen_documents(state, payload.documents, principal, request)
-        chunks = [chunk for document in documents for chunk in chunk_document(document)]
+        chunks = [
+            chunk
+            for document in documents
+            for chunk in api_chunks(state.settings, document)
+        ]
         async with slot(state):
             try:
                 async with request_deadline(state.settings.query_deadline_seconds):

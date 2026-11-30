@@ -107,3 +107,24 @@ def test_generated_engine_fixtures_satisfy_the_voice_contract() -> None:
     ]
     assert len(parsed) >= 4
     assert any(item.abstained for item in parsed) and any(not item.abstained for item in parsed)
+
+
+def test_speakable_keeps_comparisons_decimals_and_abbreviations() -> None:
+    text, _ = to_speakable(answer("Operating margin was > 20% and ~5% growth [C1]."), 400)
+    assert text == "Operating margin was more than 20% and about 5% growth."
+    long = "Revenue at Acme Inc. rose to 5 billion in the U.S. market [C1]. It fell later [C1]."
+    assert to_speakable(answer(long), 70) == (
+        "Revenue at Acme Inc. rose to 5 billion in the U.S. market.",
+        "answered",
+    )
+    # No sentence end before the limit: never speak "...at Acme Inc." as a full answer.
+    assert to_speakable(answer(long), 40) == (TOO_LONG_PROMPT, "too_long")
+
+
+def test_speakable_never_ends_on_a_month_abbreviation_or_drops_a_leading_comparison() -> None:
+    text = "Cash rose to 5 billion as of Dec. 31, 2023, up from 4 billion a year earlier [C1]."
+    assert to_speakable(answer(text), 60) == (TOO_LONG_PROMPT, "too_long")
+    assert to_speakable(answer("Margins:\n> 20% in Q3 [C1]."), 400) == (
+        "Margins: more than 20% in Q3.",
+        "answered",
+    )

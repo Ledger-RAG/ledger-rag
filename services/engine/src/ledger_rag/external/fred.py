@@ -271,7 +271,12 @@ class FredClient:
         chosen: list[date] = []
         if dates:
             for wanted in dates:
-                covering = [day for day, row in known.items() if row and meta.covers(day, wanted)]
+                # A date after the cutoff is unknown at as_of, not the last known value.
+                covering = [
+                    day
+                    for day, row in known.items()
+                    if row and wanted <= as_of and meta.covers(day, wanted)
+                ]
                 if covering:
                     chosen.append(max(covering))
                 else:
