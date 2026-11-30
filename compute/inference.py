@@ -89,6 +89,9 @@ SECRETS = [modal.Secret.from_name("ledger-tei", required_keys=["TEI_API_KEY"])]
 
 
 def _router(model_id: str, max_batch_tokens: int, revision: str) -> None:
+    # TEI reads API_KEY from its environment; argv is world-readable in /proc.
+    environment = {k: v for k, v in os.environ.items() if k != "TEI_API_KEY"}
+    environment["API_KEY"] = os.environ["TEI_API_KEY"]
     subprocess.Popen(
         [
             "text-embeddings-router",
@@ -99,15 +102,14 @@ def _router(model_id: str, max_batch_tokens: int, revision: str) -> None:
             "float16",
             "--port",
             str(PORT),
-            "--api-key",
-            os.environ["TEI_API_KEY"],
             "--max-client-batch-size",
             "128",
             "--max-batch-tokens",
             str(max_batch_tokens),
             "--auto-truncate",
             "--json-output",
-        ]
+        ],
+        env=environment,
     )
 
 

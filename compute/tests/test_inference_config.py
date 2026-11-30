@@ -48,6 +48,10 @@ def test_model_and_revision_survive_remote_module_reimport(monkeypatch: pytest.M
     with pytest.warns(UserWarning, match="executing locally"):
         remote.embed.local()
     argv = popen.call_args.args[0]
+    # The serving key never appears in argv; TEI receives it as API_KEY.
+    assert "--api-key" not in argv and "test-only-serving-key" not in argv
+    child_env = popen.call_args.kwargs["env"]
+    assert child_env["API_KEY"] == "test-only-serving-key" and "TEI_API_KEY" not in child_env
     assert argv[argv.index("--model-id") + 1] == expected["LEDGER_EMBED_MODEL"]
     assert argv[argv.index("--revision") + 1] == expected["LEDGER_EMBED_REVISION"]
     assert argv[argv.index("--dtype") + 1] == "float16"
