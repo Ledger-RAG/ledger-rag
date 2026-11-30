@@ -336,16 +336,32 @@ def fusion_query(
     )
 
 
-def ann_identity(profile: AnnProfile, dimensions: int) -> dict[str, str | int | float]:
-    """Collection-metadata identity of the index settings, for explicit migration checks."""
+def ann_identity(
+    profile: AnnProfile,
+    dimensions: int,
+    *,
+    tenant_partitioned: bool = True,
+    disable_global_graph: bool = False,
+) -> dict[str, str | int | float]:
+    """Collection-metadata identity of the *effective* index settings, for explicit migration
+    checks: partitioning and the global graph change ``payload_m`` and ``m``, so they are
+    stamped as built, not as the profile's nominal values."""
+    effective = hnsw_config(
+        profile, tenant_partitioned=tenant_partitioned, disable_global_graph=disable_global_graph
+    )
     return {
         "ledger_ann_strategy": profile.strategy,
-        "ledger_ann_m": profile.hnsw_m,
+        "ledger_ann_m": effective.m or 0,
         "ledger_ann_ef_construct": profile.ef_construct,
-        "ledger_ann_payload_m": profile.payload_m or 0,
+        "ledger_ann_payload_m": effective.payload_m or 0,
         "ledger_ann_quantization": profile.quantization,
         "ledger_ann_dimensions": dimensions,
     }
+
+
+def is_ann_metadata(metadata: Mapping[str, object] | None) -> bool:
+    """True for a collection provisioned with an ANN profile (legacy mode must refuse it)."""
+    return any(key.startswith("ledger_ann_") for key in metadata or {})
 
 
 def diff_vector_params(expected: models.VectorParams, actual: models.VectorParams) -> list[str]:
@@ -357,9 +373,12 @@ def diff_vector_params(expected: models.VectorParams, actual: models.VectorParam
         problems.append("distance")
     want, have = expected.hnsw_config, actual.hnsw_config
     if want is not None:
-        for name in ("m", "ef_construct", "payload_m"):
+        for name in ("m", "ef_construct"):
             if getattr(want, name) is not None and getattr(want, name) != getattr(have, name, None):
                 problems.append(f"hnsw_{name}")
+        # Unset and 0 both mean "no payload graph"; compare both directions.
+        if (want.payload_m or 0) != (getattr(have, "payload_m", None) or 0):
+            problems.append("hnsw_payload_m")
     if expected.quantization_config != actual.quantization_config:
         problems.append("quantization")
     return problems

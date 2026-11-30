@@ -12,6 +12,7 @@ from ledger_rag.core.models import (
     MAX_CALCULATIONS,
     Answer,
     Calculation,
+    Citation,
     Hit,
     Principal,
     Profile,
@@ -48,8 +49,8 @@ from ledger_rag.orchestration.crag import (
 from ledger_rag.planning.decomposition import reciprocal_rank_fusion
 from ledger_rag.planning.planner import Planner, make_planner, recall, remember
 from ledger_rag.retrieval.memory import authorized
-from ledger_rag.security.boundary import record_pii
-from ledger_rag.security.pii import PiiMode, PiiRedactor
+from ledger_rag.security.boundary import OutboundScreen, record_pii, screens_responses
+from ledger_rag.security.pii import PiiRedactor
 
 logger = structlog.get_logger()
 
@@ -294,7 +295,9 @@ class RagService:
                     and plan.skip_retrieval
                     and not hits
                 )
-            content = await self._screen_response(content, principal, request_id)
+            content, citations, verification = await self._screen_response(
+                content, citations, calculations, verification, principal, request_id
+            )
             decision = self.abstention.decide(
                 content=content,
                 hits=hits,
@@ -338,32 +341,52 @@ class RagService:
         )
 
     async def _screen_response(
-        self, content: str, principal: Principal | None, request_id: str
-    ) -> str:
-        """Response egress: redact, or withhold in ``block`` mode, then audit the counts.
+        self,
+        content: str,
+        citations: list[Citation],
+        calculations: list[Calculation],
+        verification: Verification | None,
+        principal: Principal | None,
+        request_id: str,
+    ) -> tuple[str, list[Citation], Verification | None]:
+        """Response egress over every text field that leaves: answer, citation titles and
+        quotes, calculation operands and verification diagnostics.
 
-        Runs after citation and numeric validation. Withholding becomes an ordinary
-        abstention (no validated answer), so nothing unvalidated or unscreened is emitted.
+        Runs after citation and numeric validation. ``redact`` rewrites the answer and the
+        citations; anything that cannot be rewritten safely (``block`` mode, a calculation
+        operand, a placeholder that outgrows a bound) withholds the whole answer, which
+        becomes an ordinary abstention, so nothing unscreened is emitted.
         """
         pii = self.pii
-        if (
-            pii is None
-            or not content
-            or not self.settings.pii_scan_responses
-            or pii.policy.mode is PiiMode.OFF
-        ):
-            return content
-        result = pii.process(content)
-        if not result.total:
-            return content
-        blocked = result.blocked or len(result.text) > MAX_ANSWER_CHARS
+        if not content or pii is None or not screens_responses(pii, self.settings):
+            return content, citations, verification
+        screen = OutboundScreen(pii)
+        answer = screen.scan(content)
+        screened = [screen.citation(citation) for citation in citations]
+        operands = any(screen.calculation(calculation) for calculation in calculations)
+        if not screen.counts:
+            return content, citations, verification
+        blocked = (
+            screen.blocked
+            or operands
+            or any(citation is None for citation in screened)
+            or len(answer.text) > MAX_ANSWER_CHARS
+        )
         await record_pii(
             self.audit,
             pii,
             principal,
-            result.counts,
+            screen.counts,
             blocked=blocked,
             boundary="response",
             request_id=request_id,
+            doc_ids=[citation.document_id for citation in citations],
         )
-        return "" if blocked else result.text
+        if blocked:
+            return "", citations, verification
+        if verification is not None and answer.total:
+            # Diagnostics quote the draft: keep only spans still present after redaction,
+            # so the verification block cannot re-disclose what the answer removed.
+            kept = [n for n in verification.unsupported_numbers if n in answer.text]
+            verification = verification.model_copy(update={"unsupported_numbers": kept})
+        return answer.text, [c for c in screened if c is not None], verification

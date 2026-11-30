@@ -23,8 +23,8 @@ from prometheus_client import CollectorRegistry
 
 from ledger_rag.core.config import Settings
 from ledger_rag.core.models import Principal
-from ledger_rag.observability.audit import AuditEventType
-from ledger_rag.security.boundary import authenticate_audited
+from ledger_rag.observability.audit import AuditEventType, AuditWriteError
+from ledger_rag.security.boundary import authenticate_audited, record_failure
 from ledger_rag.security.ratelimit import Bucket
 from ledger_rag.voice.codec import mulaw_decode, mulaw_encode
 from ledger_rag.voice.gateway import (
@@ -103,26 +103,36 @@ async def _close(websocket: WebSocket, code: int, reason: str = "") -> None:
 async def _authenticate(state: "Runtime", authorization: str) -> Principal:
     try:
         principal = await authenticate_audited(
-            state.auth, state.audit, authorization, request_id=None
+            state.auth, state.audit, authorization, request_id=None, gate=state.failure_gate
         )
-        if "reader" not in principal.roles:
-            if state.audit is not None:
-                await state.audit.arecord(
-                    AuditEventType.AUTH_FAILURE,
-                    principal=principal,
-                    outcome="missing_role",
-                    decisions={"channel": "voice"},
-                )
-            raise _Reject(status.WS_1008_POLICY_VIOLATION, "reader role required", "forbidden")
         decision = await state.limiter.acquire(Bucket.VOICE, principal.tenant_id, principal.subject)
-        if not decision.allowed and state.audit is not None:
-            await state.audit.arecord(
+        if not decision.allowed:
+            await record_failure(
+                state.audit,
+                state.failure_gate,
                 AuditEventType.RATE_LIMITED,
-                principal=principal,
                 outcome="denied",
+                principal=principal,
+                request_id=None,
                 decisions={"bucket": decision.bucket.value, "scope": decision.scope},
             )
         decision.raise_if_denied()
+        if "reader" not in principal.roles:
+            await record_failure(
+                state.audit,
+                state.failure_gate,
+                AuditEventType.AUTH_FAILURE,
+                outcome="missing_role",
+                principal=principal,
+                request_id=None,
+                decisions={"channel": "voice"},
+            )
+            raise _Reject(status.WS_1008_POLICY_VIOLATION, "reader role required", "forbidden")
+    except AuditWriteError:
+        # The audit log is down: fail closed with the same controlled close as an outage.
+        raise _Reject(
+            status.WS_1013_TRY_AGAIN_LATER, "Service unavailable", "unavailable"
+        ) from None
     except HTTPException as exc:
         if exc.status_code == 429 or exc.status_code >= 500:
             raise _Reject(

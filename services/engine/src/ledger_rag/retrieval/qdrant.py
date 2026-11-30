@@ -191,7 +191,12 @@ class QdrantRetriever:
                 disable_global_graph=settings.qdrant_disable_global_graph,
             )
             self._identity.update(
-                ann.ann_identity(self._ann_profile, settings.embedding_dimensions)
+                ann.ann_identity(
+                    self._ann_profile,
+                    settings.embedding_dimensions,
+                    tenant_partitioned=settings.qdrant_tenant_partitioned,
+                    disable_global_graph=settings.qdrant_disable_global_graph,
+                )
             )
 
     def _dense_vector_params(self) -> models.VectorParams:
@@ -386,6 +391,8 @@ class QdrantRetriever:
             or sparse["sparse"].modifier != models.Modifier.IDF
             or not metadata
             or any(metadata.get(key) != value for key, value in self._identity.items())
+            # Legacy mode must not silently serve an ANN-provisioned collection.
+            or (self._ann_profile is None and ann.is_ann_metadata(metadata))
         ):
             raise RetrievalError("Qdrant collection embedding/schema identity is incompatible")
         if self._ann_params is not None:

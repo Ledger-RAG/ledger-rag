@@ -39,7 +39,10 @@ from ledger_rag.security.boundary import (
     audit_doc_ids,
     audit_request_id,
     authenticate_audited,
+    record_failure,
+    screen_citations,
     screen_query,
+    screens_responses,
 )
 from ledger_rag.security.ratelimit import Bucket
 
@@ -119,13 +122,21 @@ async def run_tool(context: CallContext, params: CallToolRequestParams) -> CallT
                 query = QueryRequest.model_validate(parsed.model_dump())
                 service = context.service
                 if service.pii is not None:
-                    screened = await screen_query(
-                        service.pii,
-                        service.audit,
-                        query,
-                        context.principal,
-                        request_id=context.request_id,
-                    )
+                    try:
+                        screened = await screen_query(
+                            service.pii,
+                            service.audit,
+                            query,
+                            context.principal,
+                            request_id=context.request_id,
+                        )
+                    except HTTPException as error:
+                        return CallToolResult(
+                            content=[
+                                TextContent(type="text", text=json.dumps({"error": error.detail}))
+                            ],
+                            is_error=True,
+                        )
                     if screened.blocked:
                         return CallToolResult(
                             content=[
@@ -139,6 +150,14 @@ async def run_tool(context: CallContext, params: CallToolRequestParams) -> CallT
                     query = screened.query
                 hits, retrieval_ms = await service.retrieve(query, context.principal)
                 found = citations_from_hits(hits)
+                if service.pii is not None and screens_responses(service.pii, service.settings):
+                    found = await screen_citations(
+                        service.pii,
+                        service.audit,
+                        found,
+                        context.principal,
+                        request_id=context.request_id,
+                    )
                 payload: dict[str, Any] = {"citations": [c.model_dump(mode="json") for c in found]}
                 if service.audit is not None:
                     await service.audit.arecord(
@@ -264,29 +283,33 @@ class MCPAdapter:
                 state.audit,
                 request.headers.get("authorization"),
                 request_id=request_id,
+                gate=state.failure_gate,
             )
-            if "reader" not in principal.roles:
-                if state.audit is not None:
-                    await state.audit.arecord(
-                        AuditEventType.AUTH_FAILURE,
-                        principal=principal,
-                        request_id=audit_request_id(request_id),
-                        outcome="missing_role",
-                        decisions={"channel": "mcp"},
-                    )
-                raise HTTPException(403, "reader role required")
             decision = await state.limiter.acquire(
                 Bucket.CHAT, principal.tenant_id, principal.subject
             )
-            if not decision.allowed and state.audit is not None:
-                await state.audit.arecord(
+            if not decision.allowed:
+                await record_failure(
+                    state.audit,
+                    state.failure_gate,
                     AuditEventType.RATE_LIMITED,
-                    principal=principal,
-                    request_id=audit_request_id(request_id),
                     outcome="denied",
+                    principal=principal,
+                    request_id=request_id,
                     decisions={"bucket": decision.bucket.value, "scope": decision.scope},
                 )
-            decision.raise_if_denied()
+                decision.raise_if_denied()
+            if "reader" not in principal.roles:
+                await record_failure(
+                    state.audit,
+                    state.failure_gate,
+                    AuditEventType.AUTH_FAILURE,
+                    outcome="missing_role",
+                    principal=principal,
+                    request_id=request_id,
+                    decisions={"channel": "mcp"},
+                )
+                raise HTTPException(403, "reader role required")
             try:
                 await asyncio.wait_for(state.slots.acquire(), timeout=0.01)
             except TimeoutError:

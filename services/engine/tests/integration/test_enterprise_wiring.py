@@ -222,30 +222,38 @@ def test_audit_chain_verifies_across_query_ingest_acl_and_delete(
         delete = client.delete(f"/v1/documents/{odd.id}", headers=AUTH)
     assert patch.status_code == delete.status_code == 200
     entries = audit_lines(path)
-    assert [e["event_type"] for e in entries] == [
-        "document_ingest",
-        "document_ingest",
-        "query",
-        "query",
-        "acl_change",
-        "document_delete",
+    # Mutations record their intent before the write and the outcome after it; the stream
+    # records the evidence release before its evidence event and the answer before done.
+    assert [(e["event_type"], e["outcome"]) for e in entries] == [
+        ("document_ingest", "pending"),
+        ("document_ingest", "success"),
+        ("document_ingest", "pending"),
+        ("document_ingest", "success"),
+        ("query", "answered"),
+        ("query", "evidence_disclosed"),
+        ("query", "answered"),
+        ("acl_change", "pending"),
+        ("acl_change", "success"),
+        ("document_delete", "pending"),
+        ("document_delete", "success"),
     ]
     verified = verify_audit_file(path, hmac_key=HMAC_KEY.encode())
-    assert verified.valid and verified.entries == 6
+    assert verified.valid and verified.entries == 11
     assert not verify_audit_file(path, hmac_key=b"another-key-0123456789").valid
     # A document id with whitespace is recorded as a hash, never dropped or raised on.
     assert odd.id not in path.read_text()
-    assert entries[1]["doc_ids"][0].startswith("sha256-")
+    assert entries[3]["doc_ids"][0].startswith("sha256-")
     assert entries[0]["doc_ids"] == [document.id]
-    query = entries[2]
+    query = entries[4]
     assert query["decisions"] == {"profile": "chat", "channel": "rest"}
     assert query["citation_count"] == 2
     assert document.id in query["doc_ids"]
     assert sum(doc.startswith("sha256-") for doc in query["doc_ids"]) == 1
-    assert entries[3]["decisions"]["channel"] == "stream"
+    assert entries[5]["decisions"] == {"channel": "stream"}
+    assert entries[6]["decisions"]["channel"] == "stream"
     # Tampering with any record breaks verification.
     lines = path.read_text().splitlines()
-    lines[2] = lines[2].replace('"citation_count":2', '"citation_count":0')
+    lines[4] = lines[4].replace('"citation_count":2', '"citation_count":0')
     assert not verify_audit_chain(lines, hmac_key=HMAC_KEY.encode()).valid
 
 
@@ -262,12 +270,11 @@ class FlakySink(InMemoryAuditSink):
 
 def test_audit_failure_fails_closed_for_rest_and_stream(document: Document) -> None:
     sink = FlakySink()
+    store = seeded_store(document)
     app = create_app(
-        make_settings(),
-        seeded_store(document),
-        make_provider(make_settings()),
-        audit=AuditLogger(sink),
+        make_settings(), store, make_provider(make_settings()), audit=AuditLogger(sink)
     )
+    other = document.model_copy(update={"id": "doc-2"})
     with TestClient(app) as client:
         assert (
             client.post("/v1/query", json={"question": "Revenue"}, headers=AUTH).status_code == 200
@@ -276,16 +283,24 @@ def test_audit_failure_fails_closed_for_rest_and_stream(document: Document) -> N
         rest = client.post("/v1/query", json={"question": "Revenue"}, headers=AUTH)
         stream = client.post("/v1/query/stream", json={"question": "Revenue"}, headers=AUTH)
         ingest = client.post(
-            "/v1/documents", json={"documents": [document.model_dump(mode="json")]}, headers=AUTH
+            "/v1/documents", json={"documents": [other.model_dump(mode="json")]}, headers=AUTH
         )
-    assert rest.status_code == 500 and rest.json() == {"detail": "Audit log unavailable"}
-    assert ingest.status_code == 500 and ingest.json() == {"detail": "Audit log unavailable"}
-    # The answer is audited before it is sent, so a failed write yields an error event.
+        acl = client.patch(
+            f"/v1/documents/{document.id}/acl", json={"allowed_groups": ["x"]}, headers=AUTH
+        )
+        delete = client.delete(f"/v1/documents/{document.id}", headers=AUTH)
+    for response in (rest, ingest, acl, delete):
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Audit log unavailable"}
+    # W3: the intent record precedes every mutation, so a down audit log changes nothing.
+    assert not any(chunk.document_id == "doc-2" for chunk in store.chunks.values())
+    assert all(not chunk.allowed_groups for chunk in store.chunks.values())
+    assert any(chunk.document_id == document.id for chunk in store.chunks.values())
+    # W4: evidence is audited before release, so no evidence, answer or done is sent.
     names = [name for name, _ in parse_events(stream.text)]
-    assert "error" in names and "answer" not in names and "done" not in names
-    assert (
-        "Revenue was USD" not in stream.text.split("event: evidence")[-1].split("event: error")[-1]
-    )
+    assert "error" in names
+    assert not {"evidence", "answer", "done"} & set(names)
+    assert "Revenue was USD" not in stream.text
 
 
 # --- Prometheus ---------------------------------------------------------------------
@@ -393,3 +408,148 @@ def test_crag_disabled_keeps_the_chat_graph(
     with TestClient(app) as client:
         response = client.post("/v1/query", json={"question": "Revenue in 2024"}, headers=AUTH)
     assert response.status_code == 200 and not response.json()["abstained"]
+
+
+# --- Wiring audit regressions (W1-W9) -----------------------------------------------
+
+
+def test_w1_block_mode_screens_titles_at_ingest_and_citations_on_the_way_out(
+    tmp_path: Path, document: Document
+) -> None:
+    titled = document.model_copy(update={"id": "doc-titled", "title": f"Report {EMAIL}"})
+    seeded = seeded_store(document.model_copy(update={"title": f"Filing {EMAIL}"}))
+    provider = FakeProvider([{"content": "Revenue was 120 in 2024 [C1]."}] * 3)
+    app = create_app(make_settings(pii_mode="block"), seeded, provider)
+    with TestClient(app) as client:
+        ingest = client.post(
+            "/v1/documents", json={"documents": [titled.model_dump(mode="json")]}, headers=AUTH
+        )
+        rest = client.post("/v1/query", json={"question": "Revenue"}, headers=AUTH)
+        stream = client.post("/v1/query/stream", json={"question": "Revenue"}, headers=AUTH)
+    assert ingest.status_code == 400
+    assert not any(c.document_id == "doc-titled" for c in seeded.chunks.values())
+    # A clean answer citing a PII-titled source is withheld, not released with the title.
+    assert rest.status_code == 200 and rest.json()["abstained"]
+    assert EMAIL not in rest.text
+    # The streaming evidence event drops flagged citations before they leave.
+    assert EMAIL not in stream.text
+
+
+def test_w1_redact_mode_rewrites_citation_titles_and_quotes(document: Document) -> None:
+    seeded = seeded_store(
+        document.model_copy(
+            update={"title": f"Filing {EMAIL}", "text": f"Revenue was 120 in 2024. {EMAIL}"}
+        )
+    )
+    provider = FakeProvider([{"content": "Revenue was 120 in 2024 [C1]."}] * 2)
+    app = create_app(make_settings(pii_mode="redact"), seeded, provider)
+    with TestClient(app) as client:
+        rest = client.post("/v1/query", json={"question": "Revenue"}, headers=AUTH)
+        stream = client.post("/v1/query/stream", json={"question": "Revenue"}, headers=AUTH)
+    assert rest.status_code == 200 and not rest.json()["abstained"]
+    citation = rest.json()["citations"][0]
+    assert "[REDACTED:EMAIL]" in citation["title"] and "[REDACTED:EMAIL]" in citation["quote"]
+    assert EMAIL not in rest.text and EMAIL not in stream.text
+    evidence = next(data for name, data in parse_events(stream.text) if name == "evidence")
+    assert "[REDACTED:EMAIL]" in evidence["citations"][0]["quote"]
+
+
+def test_w2_verification_diagnostics_do_not_restore_redacted_values(document: Document) -> None:
+    card = "4111 1111 1111 1111"
+    provider = FakeProvider([{"content": f"Revenue was 120 in 2024 [C1]. Card {card}."}])
+    app = create_app(
+        make_settings(pii_mode="redact", verification_mode="flag"),
+        seeded_store(document),
+        provider,
+    )
+    with TestClient(app) as client:
+        response = client.post("/v1/query", json={"question": "Revenue"}, headers=AUTH)
+    assert response.status_code == 200
+    assert "4111" not in response.text and "1111" not in response.text
+
+
+def test_w5_rejected_role_traffic_spends_quota_and_bounds_audit_writes(
+    tmp_path: Path, document: Document
+) -> None:
+    path = tmp_path / "audit.jsonl"
+    settings = make_settings(rate_limit_admin_principal_per_minute=3)
+    app = create_app(settings, seeded_store(document), FakeProvider([]), audit=file_logger(path))
+
+    from ledger_rag.core.models import Principal
+
+    class ReaderOnly:
+        async def authenticate(self, authorization: str | None) -> Principal:
+            if not authorization:
+                from fastapi import HTTPException
+
+                raise HTTPException(401, "missing")
+            return Principal(subject="reader-only", tenant_id="demo", roles=["reader"])
+
+    with TestClient(app) as client:
+        app.state.runtime.auth = ReaderOnly()
+        codes = [client.get("/metrics", headers=AUTH).status_code for _ in range(40)]
+        anonymous = [client.get("/metrics").status_code for _ in range(40)]
+    # The quota applies before the role check: three 403s, then 429s.
+    assert codes[:3] == [403, 403, 403] and set(codes[3:]) == {429}
+    assert set(anonymous) == {401}
+    entries = audit_lines(path)
+    # Durable failure records are bounded per outcome and scope, not one per request.
+    assert len(entries) <= 3 * 10
+    assert verify_audit_file(path, hmac_key=HMAC_KEY.encode()).valid
+
+
+def test_w6_email_shaped_subjects_are_pseudonymized_not_rejected(
+    tmp_path: Path, document: Document
+) -> None:
+    path = tmp_path / "audit.jsonl"
+    app = create_app(
+        make_settings(),
+        seeded_store(document),
+        make_provider(make_settings()),
+        audit=file_logger(path),
+    )
+
+    from ledger_rag.core.models import Principal
+
+    class EmailSubject:
+        async def authenticate(self, authorization: str | None) -> Principal:
+            return Principal(subject=EMAIL, tenant_id="demo", roles=["reader", "admin"])
+
+    with TestClient(app) as client:
+        app.state.runtime.auth = EmailSubject()
+        response = client.post("/v1/query", json={"question": "Revenue"}, headers=AUTH)
+    assert response.status_code == 200
+    assert EMAIL not in path.read_text()
+    assert audit_lines(path)[-1]["subject"].startswith("sha256-")
+
+
+def test_w7_redaction_that_outgrows_the_request_contract_is_a_client_error(
+    document: Document,
+) -> None:
+    question = ("a@b.co " * 600)[:3996]
+    app = create_app(make_settings(pii_mode="redact"), seeded_store(document), FakeProvider([]))
+    with TestClient(app) as client:
+        response = client.post("/v1/query", json={"question": question}, headers=AUTH)
+    assert response.status_code == 422
+    assert "a@b.co" not in response.text
+
+
+async def test_w9_voice_auth_maps_audit_outage_to_a_controlled_close() -> None:
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from ledger_rag.voice.transport import _authenticate, _Reject
+
+    class Rejecting:
+        async def authenticate(self, authorization: str | None) -> Any:
+            raise HTTPException(401, "invalid")
+
+    sink = FlakySink()
+    sink.failing = True
+    state = SimpleNamespace(
+        auth=Rejecting(), audit=AuditLogger(sink), failure_gate=None, limiter=None
+    )
+    with pytest.raises(_Reject) as rejected:
+        await _authenticate(state, "Bearer nope")  # type: ignore[arg-type]
+    assert rejected.value.code == 1013 and rejected.value.outcome == "unavailable"

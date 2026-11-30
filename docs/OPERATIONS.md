@@ -28,7 +28,7 @@ the synthetic `demo` tenant only.
 it is **not model-token streaming**. `POST /v1/documents` ingests documents as
 admin. The admin-only `PATCH /v1/documents/{id}/acl` and `DELETE /v1/documents/{id}`
 change or erase one tenant document without re-embedding
-([routes](../services/engine/src/ledger_rag/api/app.py#L283-L318)).
+([routes](../services/engine/src/ledger_rag/api/app.py#L454-L520)).
 `/metrics` also requires an admin bearer identity. Health endpoints are
 unauthenticated and must not be exposed beyond a trusted ingress.
 
@@ -203,7 +203,9 @@ external audit sink; request JSON logs alone are not a compliance-grade audit tr
 
 Available metrics: `ledger_http_requests_total`,
 `ledger_http_duration_seconds`, `ledger_retrieval_seconds`,
-`ledger_generation_seconds`, `ledger_abstentions_total`, and (Qdrant backend)
+`ledger_generation_seconds`, `ledger_abstentions_total`,
+`ledger_citation_validation_failures_total{reason}`, `ledger_reranker_seconds`
+(when a reranker is configured) and (Qdrant backend)
 `ledger_qdrant_rejected_points_total{reason}`. The last counts retrieved points
 dropped as `invalid_payload` (schema corruption), `filter_violation` (tenant/ACL/
 as-of mismatch despite the server filter) or `invalid_score`; search refills
@@ -218,8 +220,9 @@ Qdrant disk exhaustion, rising abstentions, and provider timeouts. Prometheus
 retains 15 days; Loki/Tempo retain seven days with local storage in this reference.
 A starter Grafana dashboard (`deploy/observability/dashboards/`) and Prometheus alert rules
 (`deploy/observability/alerts/`) ship with the observability profile; their thresholds are
-unmeasured starting points, and the reranker and citation-failure panels/rules wait for
-metrics the engine does not emit yet. No managed SIEM or measured SLO compliance is implied.
+unmeasured starting points. The engine now emits the reranker and citation-failure
+metrics, but those panel titles and rule descriptions still say the metrics are missing.
+No managed SIEM or measured SLO compliance is implied.
 
 ### Observability data flow
 
@@ -362,27 +365,43 @@ timeouts, per-tenant spending budgets, retry ceilings and overload responses.
 ## Enterprise security, resilience & retrieval controls
 
 All new enterprise controls are configured via `LEDGER_*` environment variables in
-`services/engine/src/ledger_rag/core/config.py` and default to backward-compatible
-opt-in values:
+`services/engine/src/ledger_rag/core/config.py`. PII screening, auditing, the fallback
+LLM, TableBoost, ANN profiles and CRAG are off by default. The token-bucket limiter is
+always on and adds per-tenant ceilings that the earlier limiter did not have:
 
 - **Token-bucket rate limiting (`security/ratelimit.py`):** Per-tenant and
   per-principal token buckets separated by `chat`, `voice` and `admin` scopes
   (`LEDGER_RATE_LIMIT_PER_MINUTE`, `LEDGER_RATE_LIMIT_CHAT_TENANT_PER_MINUTE`,
   `LEDGER_RATE_LIMIT_VOICE_*`, `LEDGER_RATE_LIMIT_ADMIN_*`, `LEDGER_RATE_LIMIT_CAPACITY`).
-  `RequestMiddleware` emits `X-RateLimit-Limit`, `X-RateLimit-Remaining`,
-  `X-RateLimit-Reset` (and `Retry-After` on 429) on both 2xx and error responses.
+  A request spends one principal and one tenant token before the role check, so
+  callers without the role are throttled too. An empty bucket returns 429; a full key
+  table returns 503. REST, SSE and MCP spend the `chat` bucket, even for
+  `profile=voice`; only the in-process voice gateway spends `voice`. Rejections write
+  at most 10 audit records per outcome and principal per minute per process; the
+  rest are counted as `suppressed`
+  ([identity](../services/engine/src/ledger_rag/api/app.py#L233-L273),
+  [FailureAuditGate](../services/engine/src/ledger_rag/security/boundary.py#L103-L141)).
+  After admission, `RequestMiddleware` emits `X-RateLimit-Limit`,
+  `X-RateLimit-Remaining`, `X-RateLimit-Reset` and, on denial, `Retry-After`.
 - **Financial-safe PII policy (`security/pii.py`):** `LEDGER_PII_MODE` (`off`,
   `redact`, `block`), `LEDGER_PII_KINDS`, `LEDGER_PII_ALLOW_EMAIL_DOMAINS`,
   `LEDGER_PII_SCAN_RESPONSES`. Applied at query ingress (REST, SSE, MCP, voice),
-  document ingestion (`POST /v1/documents`), and response egress while preserving
+  document ingestion (`POST /v1/documents`; the corpus pipeline does not screen), and
+  egress: the SSE `evidence` event, MCP search citations and the final answer. `block`
+  drops flagged citations and turns a flagged answer into an abstention, while preserving
   financial figures, percentages, CIKs, CUSIP/ISIN/SEDOL and space-separated table
   numbers. Raw PII values are never logged or echoed.
 - **Tamper-evident audit trail (`observability/audit.py`):** Set
   `LEDGER_AUDIT_LOG_PATH` (optional `LEDGER_AUDIT_HMAC_KEY` >= 16 bytes,
   `LEDGER_AUDIT_FSYNC=true`) to write a SHA-256/HMAC hash-chained, `fcntl.flock`-locked
   JSONL log (`verify_audit_file`) for `AUTH_FAILURE`, `RATE_LIMITED`, `PII_REDACTION`,
-  `QUERY` (written before SSE `answer`/`done`), `DOCUMENT_INGEST`, `ACL_CHANGE` and
-  `DOCUMENT_DELETE`. Fails closed with HTTP 500 `"Audit log unavailable"` on sink error.
+  `QUERY` (an `evidence_disclosed` record before the SSE `evidence` event and one
+  before every answer or MCP search result), `DOCUMENT_INGEST`, `ACL_CHANGE` and
+  `DOCUMENT_DELETE`. Admin mutations write a `pending` record before the change and
+  the outcome after it; a missing outcome means the operator must reconcile. Fails
+  closed on sink error: REST returns HTTP 500 `"Audit log unavailable"`, SSE sends
+  `error`, MCP returns its fixed service error and voice closes the session
+  ([record_mutation](../services/engine/src/ledger_rag/api/app.py#L375-L396)).
 - **Failover LLM router (`generation/router.py`):** Configure
   `LEDGER_LLM_FALLBACK_{PROVIDER,BASE_URL,API_KEY,MODEL,EXTRA_BODY}`,
   `LEDGER_LLM_{PRIMARY,FALLBACK}_{RPM,TPM,RPD}`, and `LEDGER_LLM_BREAKER_*`. Fails
@@ -391,13 +410,16 @@ opt-in values:
 - **Retrieval & orchestration controls:** `LEDGER_TABLE_BOOST_ENABLED` (CPU
   table/period/scale reranker, outermost wrapper, voice-bypassed by default),
   `LEDGER_QDRANT_ANN_STRATEGY` (`legacy`, `exact_small`, `hnsw_balanced`,
-  `hnsw_high_recall`, `scalar_int8_oversample`, `binary_oversample_rescore`), and
+  `hnsw_high_recall`, `scalar_int8_oversample`, `binary_oversample_rescore`; a
+  strategy requires `LEDGER_QDRANT_QUANTIZATION=none` and stamps the effective HNSW
+  settings into the collection identity, and `legacy` refuses an ANN-provisioned
+  collection, so changing strategy needs a new collection), and
   `LEDGER_CRAG_ENABLED` (chat-only bounded Corrective/Self-RAG with deadline guard;
   voice never enters CRAG).
 - **Prometheus & Grafana (`deploy/observability/`):** Engine now emits
   `ledger_reranker_seconds` (by `profile`) and
-  `ledger_citation_validation_failures_total` (by `reason`), matching the 27-panel
-  `dashboards/ledger-overview.json` and 16 rules in `alerts/ledger-alerts.yml`.
+  `ledger_citation_validation_failures_total` (by `reason`), used by 22 panels in five
+  rows of `dashboards/ledger-overview.json` and 16 rules in `alerts/ledger-alerts.yml`.
 
 ## Backup, restore, and cost controls
 

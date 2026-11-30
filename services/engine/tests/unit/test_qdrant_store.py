@@ -1032,3 +1032,33 @@ async def test_corrupt_points_are_counted_logged_without_content_and_refilled() 
     )
     assert client.query_points.call_count == 4, "an exhausted candidate pool stops refilling"
     await retriever.close()
+
+
+async def test_legacy_mode_refuses_an_ann_provisioned_collection() -> None:
+    from ledger_rag.retrieval.ann import PROFILES, ann_identity
+
+    retriever, client, _ = await store()
+    metadata = dict(retriever._identity)
+    metadata.update(ann_identity(PROFILES["scalar_int8_oversample"], 32))
+    client.get_collection.return_value.config.metadata = metadata
+    assert not await retriever.ready()
+    await retriever._embedding_client.aclose()
+
+
+async def test_ann_readiness_rejects_partitioning_drift_in_both_directions() -> None:
+    from ledger_rag.retrieval.ann import PROFILES, vector_params
+
+    profile = PROFILES["hnsw_balanced"]
+    for configured, provisioned in ((False, True), (True, False)):
+        retriever, client, _ = await store(
+            qdrant_ann_strategy="hnsw_balanced", qdrant_tenant_partitioned=configured
+        )
+        other, other_client, _ = await store(
+            qdrant_ann_strategy="hnsw_balanced", qdrant_tenant_partitioned=provisioned
+        )
+        params = client.get_collection.return_value.config.params
+        params.vectors = {"dense": vector_params(profile, 32, tenant_partitioned=provisioned)}
+        client.get_collection.return_value.config.metadata = dict(other._identity)
+        assert not await retriever.ready()
+        await retriever._embedding_client.aclose()
+        await other._embedding_client.aclose()

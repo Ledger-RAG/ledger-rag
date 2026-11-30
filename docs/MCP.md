@@ -14,14 +14,22 @@ execution, voice or answer generation.
 2. `lookup_company_facts`: the existing bounded SEC schema plus optional `as_of`.
 3. `lookup_macro_series`: the existing bounded FRED schema plus optional `as_of`.
 
-Every HTTP request authenticates independently and requires `reader`. The
-verified principal is carried in request-local context; no mutable user/session
+Every HTTP request authenticates independently, spends one token from the chat
+quota and then requires `reader`. The verified principal is carried in request-local context; no mutable user/session
 state is reused. Search accepts no tenant, role or ACL override: authenticated
 tenant and group filters apply before retrieval, and returned evidence is
 checked again. External calls additionally enforce the external group/tenant
 allowlists. Disabled providers produce explicit errors, not alternative data.
 Results include complete citable provenance. External `as_of` defaults to today
 and cannot extend beyond today.
+
+When `LEDGER_PII_MODE` is not `off`, `search_evidence` screens its question:
+`redact` rewrites it and `block` returns `isError=true`. With
+`LEDGER_PII_SCAN_RESPONSES` (default true), it also redacts citation titles and
+quotes, and `block` drops flagged citations. With `LEDGER_AUDIT_LOG_PATH` set, it
+writes a `query` audit record (channel `mcp`) before it returns citations; a failed
+write returns the fixed service error. The SEC and FRED tools are not PII-screened
+or audited ([search handler](../services/engine/src/ledger_rag/mcp_adapter/server.py#L117-L174)).
 
 The official pinned MCP SDK handles JSON-RPC negotiation and Streamable HTTP.
 The host application starts and closes its session manager in the application
@@ -60,7 +68,9 @@ if a browser client needs it.
 
 ## Limits and errors
 
-HTTP requests share the API principal rate limiter and concurrency slots.
+HTTP requests share the REST API's per-principal and per-tenant chat token
+buckets and its concurrency slots. Authentication, quota and role rejections
+write bounded audit records, as on the REST routes.
 Tool work uses the query deadline and external provider budgets, breakers,
 response limits and rate limits. MCP body size is limited to 64 KiB; serialized
 tool results are bounded to the backend's 900,000-byte UTF-8 response limit.
@@ -85,9 +95,9 @@ rejection, corpus tenant/group/publication filtering, external vintage cutoffs
 and concurrent principal isolation. No live tokens, deployments or external
 requests are needed.
 
-Implementation: [tool allowlist](../services/engine/src/ledger_rag/mcp_adapter/server.py#L58-L81),
-[transport limits](../services/engine/src/ledger_rag/mcp_adapter/server.py#L173-L193),
-[request guard](../services/engine/src/ledger_rag/mcp_adapter/server.py#L205-L257),
+Implementation: [tool allowlist](../services/engine/src/ledger_rag/mcp_adapter/server.py#L70-L93),
+[transport limits](../services/engine/src/ledger_rag/mcp_adapter/server.py#L233-L253),
+[request guard](../services/engine/src/ledger_rag/mcp_adapter/server.py#L265-L346),
 [settings](../services/engine/src/ledger_rag/core/config.py#L210-L215).
 
 Sources: [MCP Python SDK v2.3.0 ASGI lifecycle](https://github.com/modelcontextprotocol/python-sdk/blob/v2.3.0/docs/run/asgi.md),

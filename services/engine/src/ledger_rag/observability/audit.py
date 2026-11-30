@@ -117,6 +117,17 @@ def is_audit_token(value: str) -> bool:
     return True
 
 
+def pseudonymize_identifier(value: str) -> str:
+    """``value`` when it is a valid audit token, else a deterministic ``sha256-<hex>`` digest.
+
+    Email-shaped OIDC subjects and similar claims are valid identities but not loggable
+    identifiers; the digest keeps them correlatable without writing the raw value.
+    """
+    if is_audit_token(value):
+        return value
+    return f"sha256-{hashlib.sha256(value.encode()).hexdigest()[:24]}"
+
+
 Token = Annotated[str, AfterValidator(_check_token)]
 Code = Annotated[str, StringConstraints(pattern=_CODE_PATTERN)]
 RequestId = Annotated[str, StringConstraints(pattern=_REQUEST_ID_PATTERN)]
@@ -366,8 +377,14 @@ class AuditLogger:
     ) -> AuditEntry:
         """Append one entry. Raises ``ValueError`` for content-shaped input and
         ``AuditWriteError`` when the sink fails; the next call re-reads the head from the sink."""
+        roles: list[str] = []
         if principal is not None:
-            tenant_id, subject = principal.tenant_id, principal.subject
+            # Authenticated claims may legitimately be email-shaped (OIDC ``sub``); they are
+            # recorded as stable digests. Explicit ``tenant_id``/``subject`` arguments stay
+            # strict, so content passed by mistake is still rejected, never hashed.
+            tenant_id = pseudonymize_identifier(principal.tenant_id)
+            subject = pseudonymize_identifier(principal.subject)
+            roles = [pseudonymize_identifier(role) for role in principal.roles]
         with self._lock, self._exclusive() if self._exclusive else contextlib.nullcontext():
             # After a failed append the write may or may not have landed (fsync EIO), and
             # another process may have extended the file: trust the sink, not our counters.
@@ -381,7 +398,7 @@ class AuditLogger:
                 "event_type": event_type,
                 "tenant_id": tenant_id,
                 "subject": subject,
-                "roles": list(principal.roles) if principal else [],
+                "roles": roles,
                 "request_id": request_id,
                 "as_of": as_of,
                 "doc_ids": list(dict.fromkeys(doc_ids)),
@@ -416,7 +433,12 @@ class AuditLogger:
 
     async def arecord(self, event_type: AuditEventType, **kwargs: Any) -> AuditEntry:
         """Off-loop variant so fsync does not stall the event loop."""
-        return await asyncio.to_thread(lambda: self.record(event_type, **kwargs))
+        try:
+            return await asyncio.to_thread(lambda: self.record(event_type, **kwargs))
+        except ValueError:
+            # Content-shaped fields are a local failure, not an upstream one; callers fail
+            # closed on ``AuditWriteError`` and the rejected value is never echoed.
+            raise AuditWriteError("Audit entry rejected") from None
 
     # Typed shortcuts for the events regulators ask for.
 

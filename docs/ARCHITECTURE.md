@@ -71,15 +71,20 @@ lock. It can block queries during replacement. It is not a durable asynchronous
 ingestion API; use [Modal ingestion](INGESTION.md) for bulk builds. The admin-only
 `PATCH /v1/documents/{id}/acl` and `DELETE /v1/documents/{id}` share the same
 admission slot and write lock; they change or erase one tenant document without
-re-embedding ([ingest](../services/engine/src/ledger_rag/api/app.py#L252-L277),
-[ACL update](../services/engine/src/ledger_rag/api/app.py#L283-L302),
-[delete](../services/engine/src/ledger_rag/api/app.py#L304-L318)).
+re-embedding ([ingest](../services/engine/src/ledger_rag/api/app.py#L347-L373),
+[ACL update](../services/engine/src/ledger_rag/api/app.py#L454-L492),
+[delete](../services/engine/src/ledger_rag/api/app.py#L494-L520)).
+With auditing on, each of these routes writes a `pending` audit record before it
+changes the index and the outcome after it, so an audit outage changes nothing
+([record_mutation](../services/engine/src/ledger_rag/api/app.py#L375-L396)).
+With PII screening on, ingestion redacts or rejects document titles and text
+before chunking ([screen_documents](../services/engine/src/ledger_rag/api/app.py#L398-L448)).
 The ingest route chunks with the served `LEDGER_CHUNK_PROFILE`, so API writes
 match the collection's index identity. A v3 collection returns 409, because only
 the corpus pipeline produces its cached summaries
-([api_chunks](../services/engine/src/ledger_rag/api/app.py#L50-L60)).
+([api_chunks](../services/engine/src/ledger_rag/api/app.py#L76-L86)).
 Development seed loading uses the same profile and fails startup under v3
-([seed load](../services/engine/src/ledger_rag/api/app.py#L100-L118)).
+([seed load](../services/engine/src/ledger_rag/api/app.py#L152-L170)).
 
 ## 2. Query execution and evidence boundary
 
@@ -93,7 +98,7 @@ sequenceDiagram
     participant Rank as TEI reranker
     participant LLM
     Client->>API: Query and bearer identity
-    API->>API: Verify identity, role, quota and deadline
+    API->>API: Verify identity, quota, role and deadline; optional PII screen
     API->>RAG: Query with authenticated principal
     RAG->>Search: Dense + lexical candidates with tenant / ACL / date filters
     Search-->>RAG: Authorized evidence
@@ -144,6 +149,30 @@ thresholds are uncalibrated. See [grounded calculation](CHAT_API.md#grounded-cal
 Sources: [API](../services/engine/src/ledger_rag/api/app.py),
 [RAG service](../services/engine/src/ledger_rag/orchestration/service.py),
 [reranking](../services/engine/src/ledger_rag/retrieval/reranking.py).
+
+**Boundary controls on this path.** Each is per process; the rate limiter is always
+on and the others are off by default.
+
+- *Quotas:* a request spends one principal and one tenant token-bucket token before
+  the role check. REST, SSE and MCP use the `chat` bucket; the in-process voice
+  gateway uses `voice`; admin routes use `admin`
+  ([ratelimit.py](../services/engine/src/ledger_rag/security/ratelimit.py), [identity](../services/engine/src/ledger_rag/api/app.py#L233-L273)).
+- *PII:* deterministic regex and checksum detectors screen the question and history
+  on the way in, and the SSE evidence, MCP citations and the final answer on the way
+  out. `block` rejects input and withholds output; a withheld answer is an ordinary
+  abstention ([boundary.py](../services/engine/src/ledger_rag/security/boundary.py),
+  [_screen_response](../services/engine/src/ledger_rag/orchestration/service.py#L343-L392)).
+- *Audit:* a hash-chained JSONL log records the evidence release before the SSE
+  `evidence` event and each answer before it is sent. A failed write releases
+  nothing ([audit.py](../services/engine/src/ledger_rag/observability/audit.py)).
+- *LLM failover:* with `LEDGER_LLM_FALLBACK_PROVIDER`, a router moves to the fallback
+  only for local quota exhaustion, an open breaker or a retryable upstream error.
+  Authentication, bad-request and invalid-response errors are not failed over, and
+  `Answer.model` names the model that served ([router.py](../services/engine/src/ledger_rag/generation/router.py#L1-L19)).
+- *CRAG:* with `LEDGER_CRAG_ENABLED`, a chat plan that retrieves runs a bounded
+  grade, refine and self-verify graph instead of the chat graph. It uses the same
+  authorized retrieval and final validation. Voice never enters it. Its coverage
+  threshold is uncalibrated ([crag.py](../services/engine/src/ledger_rag/orchestration/crag.py#L1-L36)).
 
 ### Query planning
 
@@ -270,8 +299,11 @@ labelled routing data. The paid Jev API is not integrated.
 | Permissions | Tenant, group ACL and publication-day filters apply before ranking, with post-retrieval checks | `as_of` is disclosure publication date, not fiscal year |
 | Index compatibility | Legacy schema 2 binds embeddings to endpoint/model/dimensions/rendering; opt-in schema 3 uses explicit embedding-space identity; chunk profile, rendering and summary version are checked before use | A logical ID is not proof of served weights; validate the pinned query model and precision; readiness never repairs incompatible metadata |
 | Reranking | Default optional TEI cross-encoder has bounded candidates and bypasses voice; an explicit Qwen/vLLM adapter supports per-profile endpoints but is not the default factory | Measure quality/latency tradeoff before changing the voice path; an extra network hop is not free |
+| Table-aware reordering | Opt-in `LEDGER_TABLE_BOOST_ENABLED` wraps the retriever outermost and reorders authorized hits by period, scale, row and column signals; it keeps each hit's score and skips voice by default ([table_boost.py](../services/engine/src/ledger_rag/retrieval/table_boost.py#L1-L28)) | Heuristic weights are a proposal until a dev ablation measures them; reordering can lower the top score that abstention reads |
 | Compression | Optional scalar/binary vector quantization with dense rescoring; `none` bypasses it | Distinct from CPU INT8 model inference; neither has demonstrated corpus-wide uplift here |
-| Bulk builds | One Modal GPU container writes a new collection, creates filter indexes and verifies counts before committing a manifest | No automatic resume, online cutover, distributed write lock or production release |
+| ANN profiles | Opt-in `LEDGER_QDRANT_ANN_STRATEGY` selects exact, HNSW or quantized dense-index settings with tenant-partitioned graphs; the effective HNSW settings join the collection identity, and `legacy` refuses an ANN-provisioned collection ([ann.py](../services/engine/src/ledger_rag/retrieval/ann.py#L1-L27), [legacy refusal test](../services/engine/tests/unit/test_qdrant_store.py#L1037-L1045)) | A strategy owns quantization; changing it needs a new collection. No profile has measured recall or latency here |
+| Hierarchical chunking | A parent-child chunker for filings with parent expansion exists as a library ([hierarchical.py](../services/engine/src/ledger_rag/ingestion/hierarchical.py#L1-L37)) | Not wired into the corpus pipeline or serving; it needs its own index identity and migration |
+| Bulk builds | One Modal GPU container writes a new collection, creates filter indexes and verifies counts before committing a manifest. The local corpus CLI also builds incrementally from a base build and can gate promotion on a golden set ([ADR 0007](adr/0007-corpus-pipeline.md)) | No automatic resume, online cutover, distributed write lock or production release; the Modal job passes no base build or golden set, and gate thresholds are uncalibrated |
 | Small replacements | Upload all new chunks before tenant/document-scoped stale deletion; a write lease in collection metadata makes an abandoned write fail closed in every instance | Not transactional; the lease is best-effort coordination, not a distributed lock; release only after reconciliation |
 
 See [ingestion and release boundaries](INGESTION.md),
@@ -356,8 +388,11 @@ tool and profile enums, booleans and counts, plus planner confidence scores and
 planning time, while excluding configured model strings and free-text input/output
 ([allowlist](../deploy/observability/otel-collector.yaml#L21-L26)). Its OTLP logs receiver is configured,
 but an application-to-Collector log shipper is **not** wired. Grafana, Prometheus,
-Tempo and Loki have reference configuration; dashboards, alert rules and
-validated GenAI/Langfuse semantics remain gaps. See the
+Tempo and Loki have reference configuration. The observability profile provisions
+one starter Grafana dashboard and 16 Prometheus alert rules with unmeasured
+thresholds ([alerts](../deploy/observability/alerts/ledger-alerts.yml)); validated
+GenAI/Langfuse semantics remain a gap. The optional audit log is a separate,
+hash-chained compliance record, not debug telemetry. See the
 [operations diagrams](OPERATIONS.md#observability-data-flow), not a hypothetical
 complete observability stack.
 

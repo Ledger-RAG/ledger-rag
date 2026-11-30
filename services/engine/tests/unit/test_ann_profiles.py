@@ -434,3 +434,15 @@ def test_fusion_query_carries_the_same_parameters_as_the_local_fusion() -> None:
     query = fusion_query("rrf", weights=[2.0, 1.0])
     assert isinstance(query, models.RrfQuery)
     assert query.rrf.k == RRF_K and query.rrf.weights == [2.0, 1.0]
+
+
+def test_identity_stamps_effective_partitioning_and_drift_is_symmetric() -> None:
+    profile = PROFILES["hnsw_balanced"]
+    partitioned = ann_identity(profile, 1536)
+    flat = ann_identity(profile, 1536, tenant_partitioned=False)
+    assert partitioned["ledger_ann_payload_m"] and flat["ledger_ann_payload_m"] == 0
+    with_graph = vector_params(profile, 1536)
+    without = vector_params(profile, 1536, tenant_partitioned=False)
+    # Unset and set payload_m drift is caught in both directions.
+    assert "hnsw_payload_m" in diff_vector_params(without, with_graph)
+    assert "hnsw_payload_m" in diff_vector_params(with_graph, without)

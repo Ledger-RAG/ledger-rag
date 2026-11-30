@@ -19,8 +19,9 @@ flowchart LR
     Voice["ledger-voice: Pipecat, no LLM"] -->|"POST /v1/query, profile=voice"| Engine
     Engine["Engine API: FastAPI"] -->|"filtered search, small writes"| Qdrant[("Qdrant")]
     Engine -->|"embed, rerank, decide, verify"| Serving["Modal serving apps"]
-    Engine -->|"chat completions or messages"| LLM["External LLM API"]
+    Engine -->|"chat completions or messages"| LLM["External LLM API, optional fallback"]
     Engine -->|"OTLP traces"| Obs["Collector, Prometheus, Tempo, Loki, Grafana"]
+    Engine -.->|"append records, when enabled"| Audit[("Audit JSONL file")]
     Batch["Modal batch jobs"] -->|"new collection and manifest"| Qdrant
     Batch -.->|"imports engine package"| Engine
     Ctl["ledgerctl"] -->|"decrypt"| Store[("SOPS + age store")]
@@ -30,6 +31,7 @@ flowchart LR
 
 Text equivalent: the web workspace and `ledger-voice` call the engine over HTTP.
 The engine searches Qdrant, calls Modal serving apps and an external LLM, and exports traces.
+When auditing is enabled, it also appends hash-chained records to a local JSONL file.
 Modal batch jobs reuse engine code and write new Qdrant collections.
 `ledgerctl` decrypts the secret store, injects local variables and pushes Modal Secrets.
 
@@ -45,7 +47,8 @@ Modal batch jobs reuse engine code and write new Qdrant collections.
 | Modal batch jobs | Build indexes, run evaluations, cache summaries and train embeddings | Modal GPU functions | `modal run` through `ledgerctl modal` | [ingestion.py](../../compute/ingestion.py), [INGESTION.md](../INGESTION.md) |
 | `ledgerctl` | Store, inject and push secrets by a routing manifest | Python standard library, SOPS, age | CLI | [cli.py](../../tools/ledgerctl/src/ledgerctl/cli.py), [secrets.toml](../../config/secrets.toml), [SECRETS.md](../SECRETS.md) |
 | Qdrant | Persist chunks with dense and sparse vectors and access payloads | Qdrant 1.20.0 in Compose; managed cluster otherwise | Qdrant HTTP API | [qdrant.py](../../services/engine/src/ledger_rag/retrieval/qdrant.py), [compose.yaml](../../compose.yaml) |
-| Observability stack | Receive traces and serve metrics, logs and dashboards | OpenTelemetry Collector, Prometheus, Tempo, Loki, Grafana | OTLP; Prometheus scrapes the Collector | [deploy/observability](../../deploy/observability/), [OPERATIONS.md](../OPERATIONS.md#observability-data-flow) |
+| Observability stack | Receive traces and serve metrics, logs, a starter dashboard and alert rules | OpenTelemetry Collector, Prometheus, Tempo, Loki, Grafana | OTLP; Prometheus scrapes the Collector and loads `alerts/*.yml`; Grafana provisions `dashboards/` | [deploy/observability](../../deploy/observability/), [prometheus.yaml](../../deploy/observability/prometheus.yaml), [OPERATIONS.md](../OPERATIONS.md#observability-data-flow) |
+| Audit log (optional) | Hold the hash-chained compliance record of queries, evidence releases, admin changes, PII findings and rejections | JSONL file under a `flock`, optional HMAC key | `LEDGER_AUDIT_LOG_PATH`; `verify_audit_file`. Compose sets no path, so auditing is off there | [audit.py](../../services/engine/src/ledger_rag/observability/audit.py#L1-L29), [make_audit_logger](../../services/engine/src/ledger_rag/security/boundary.py#L63-L70) |
 
 `contracts/` is a generated artifact, not a running unit ([contracts README](../../contracts/README.md)).
 No owner is recorded for any unit.
@@ -64,13 +67,13 @@ No owner is recorded for any unit.
 | Engine | Runs locally and in Compose; production runtime is being defined | [OPERATIONS.md](../OPERATIONS.md#production-status) |
 | `ledger-voice` | Implemented; not deployed or measured with live calls | [modal_app.py](../../services/voice/modal_app.py), [ADR 0006](../adr/0006-voice-channel-service.md) |
 | Modal serving and jobs | Ephemeral measured runs exist; no production warm tier | [ARCHITECTURE.md](../ARCHITECTURE.md#1-current-system-boundaries), [EVALUATION.md](../EVALUATION.md) |
-| Observability stack | Reference configuration; no dashboards or alert rules; no log shipper | [ARCHITECTURE.md](../ARCHITECTURE.md#5-identity-secrets-and-operations) |
+| Observability stack | Reference configuration with one starter dashboard and 16 alert rules; thresholds are unmeasured; no log shipper | [ARCHITECTURE.md](../ARCHITECTURE.md#5-identity-secrets-and-operations), [compose.yaml](../../compose.yaml#L72-L93) |
 
 ## Failure and tradeoffs
 
-- The rate limiter, admission slots and write coordination are per process.
+- The token-bucket rate limiter, admission slots, failure-audit bounds, LLM router state and write coordination are per process.
   More engine replicas need shared quotas and durable coordination ([release gates](../ARCHITECTURE.md#6-release-and-scaling-constraints)).
-- `POST /v1/documents` shares query capacity and can block queries during replacement ([app.py](../../services/engine/src/ledger_rag/api/app.py#L252-L277)).
+- `POST /v1/documents` shares query capacity and can block queries during replacement ([app.py](../../services/engine/src/ledger_rag/api/app.py#L347-L373)).
 
 ## Evidence and gaps
 

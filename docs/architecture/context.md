@@ -39,14 +39,14 @@ It searches Qdrant and calls speech and public-data services when those features
 | Analyst | Ask cited questions about disclosures | Web workspace, `POST /v1/query/stream` | [CHAT_WORKSPACE.md](../CHAT_WORKSPACE.md), [api.ts](../../services/web/src/api.ts#L57-L75) |
 | Phone caller | Ask a short question and hear a validated answer | Twilio number to `ledger-voice` | [ADR 0006](../adr/0006-voice-channel-service.md), [voice README](../../services/voice/README.md) |
 | MCP client | Call read-only query and evidence tools | `/mcp`, opt-in with `LEDGER_MCP_ENABLED` | [MCP.md](../MCP.md) |
-| Operator | Manage secrets, run Modal jobs and change documents | `ledgerctl`, Modal CLI, admin routes | [SECRETS.md](../SECRETS.md), [INGESTION.md](../INGESTION.md), [app.py](../../services/engine/src/ledger_rag/api/app.py#L252-L318) |
+| Operator | Manage secrets, run Modal jobs and change documents | `ledgerctl`, Modal CLI, admin routes | [SECRETS.md](../SECRETS.md), [INGESTION.md](../INGESTION.md), [app.py](../../services/engine/src/ledger_rag/api/app.py#L347-L520) |
 
 ## External systems
 
 | System | Use | Failure rule | Evidence |
 |---|---|---|---|
 | OIDC identity provider | Signs tokens with `tenant_id`, roles and groups | Unreachable JWKS returns 503 | [auth.py](../../services/engine/src/ledger_rag/security/auth.py#L20-L91) |
-| LLM provider | Answers, rewrites and optional decomposition | Answer errors fail the request; rewrite and decomposition fall back with a logged event | [providers.py](../../services/engine/src/ledger_rag/generation/providers.py) |
+| LLM provider | Answers, rewrites and optional decomposition; an optional second provider for failover | Answer errors fail the request. With a fallback configured, quota, open-breaker and retryable errors move to the fallback; other errors fail. Rewrite and decomposition fall back with a logged event | [providers.py](../../services/engine/src/ledger_rag/generation/providers.py#L453-L460), [router.py](../../services/engine/src/ledger_rag/generation/router.py#L1-L19) |
 | Modal endpoints | TEI embeddings and reranker, Qwen LLM, Laya decisions, LettuceDetect verifier | Embedding and reranker errors fail the request | [compute README](../../compute/README.md) |
 | Modal batch jobs | GPU chunking, embedding and Qdrant upload; evaluation; training | Paid runs need explicit authorization | [INGESTION.md](../INGESTION.md), [AGENTS.md](../../AGENTS.md) |
 | Qdrant | Dense and sparse vectors with tenant, group and date payloads | Readiness fails; queries fail | [qdrant.py](../../services/engine/src/ledger_rag/retrieval/qdrant.py) |
@@ -59,6 +59,7 @@ It searches Qdrant and calls speech and public-data services when those features
 - Clients never import engine internals. They test against the generated [contracts](../../contracts/README.md).
 - The engine derives tenant, groups and roles from the token, never from the request body.
 - Documents and tool results are untrusted data ([AGENTS.md](../../AGENTS.md)).
+- An optional PII screen covers questions, API-ingested documents, released corpus evidence and answers. An optional audit log records each release ([boundary.py](../../services/engine/src/ledger_rag/security/boundary.py)).
 
 ## Evidence and gaps
 

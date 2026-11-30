@@ -19,6 +19,7 @@ from typing import Any
 
 import httpx
 import structlog
+from fastapi import HTTPException
 from opentelemetry import trace
 
 from ledger_rag.core.config import Settings
@@ -428,9 +429,14 @@ class VoiceSession:
                 metrics.outcome = "rate_limited"
                 return BUSY_PROMPT, None
         if deps.pii is not None:
-            screened = await screen_query(
-                deps.pii, deps.audit, request, self.principal, request_id=None
-            )
+            try:
+                screened = await screen_query(
+                    deps.pii, deps.audit, request, self.principal, request_id=None
+                )
+            except HTTPException:
+                # Redaction pushed the transcript past the request contract.
+                metrics.outcome = "blocked"
+                return BLOCKED_PROMPT, None
             if screened.blocked:
                 metrics.outcome = "blocked"
                 return BLOCKED_PROMPT, None

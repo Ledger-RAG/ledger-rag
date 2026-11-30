@@ -73,12 +73,12 @@ flowchart LR
 | Surface | Behavior |
 |---|---|
 | Answer | Markdown, headings, lists, tables and fenced code. No raw HTML, executable code, iframe or remote image loading. |
-| References | Numbered inline citations open an exact excerpt with title, document ID, source identifier and publication date. External SEC XBRL and FRED/ALFRED citations add a source badge and a [provenance panel](../services/web/src/components/Inspector.tsx#L170-L243) (including provider, entity, concept, form, period, value, unit, scale, as-of, vintage, retrieval time, freshness and revisions). Only credential-free HTTP(S) URLs become outbound links. |
+| References | Numbered inline citations open an exact excerpt with title, document ID, source identifier and publication date. External SEC XBRL and FRED/ALFRED citations add a source badge and a [provenance panel](../services/web/src/components/Inspector.tsx#L492-L651) (including provider, entity, concept, form, period, value, unit, scale, as-of, vintage, retrieval time, freshness and revisions). Only credential-free HTTP(S) URLs become outbound links. |
 | Artifacts | Tables and code extracted from the Markdown AST, inspectable independently and downloadable. CSV export neutralizes formula-like cells. Code is always inert text. |
 | Activity | Actual server planning/retrieval/model/tool/validation events. No private chain-of-thought, simulated typing, fake progress percentages or fabricated tool traces. |
 | Run details | Request ID, model, retrieval and generation/tool time, browser elapsed time, tool count and abstention status. Missing values stay missing; previews never masquerade as measurements. |
 | Conversations | At most 20 per tab, 40 turns per conversation. Up to 12 bounded user/assistant messages are sent as untrusted history, never authorization or evidence. |
-| Failures | Authentication, rate/capacity, malformed/truncated streams and deadlines have explicit errors. `answer` without `done` is not accepted. Stop cancels fetch; late results cannot populate another conversation. |
+| Failures | Authentication, rate/capacity, malformed/truncated streams and deadlines have explicit errors. A PII-policy rejection (HTTP 400) gets only the generic HTTP-status message ([api.ts](../services/web/src/api.ts#L76-L89)). `answer` without `done` is not accepted. Stop cancels fetch; late results cannot populate another conversation. |
 | Access | Tenant/group permissions come from the server identity. The UI cannot choose an arbitrary upstream URL or supply tenant claims. Provider/database/platform keys remain server-side. |
 
 Publication cutoff means disclosure publication date, not fiscal year. The

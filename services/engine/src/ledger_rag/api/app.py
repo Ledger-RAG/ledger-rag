@@ -1,7 +1,7 @@
 import asyncio
 import hashlib
 import json
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -11,6 +11,7 @@ import structlog
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from pydantic import ValidationError
 from starlette.routing import Route
 
 from ledger_rag.api.streaming import SendEvent, buffered_events
@@ -43,13 +44,19 @@ from ledger_rag.retrieval.memory import make_retriever
 from ledger_rag.security.auth import Authenticator
 from ledger_rag.security.boundary import (
     BLOCKED_DETAIL,
+    OVERSIZED_DETAIL,
+    FailureAuditGate,
     audit_doc_ids,
+    audit_evidence,
     audit_query,
     authenticate_audited,
     make_audit_logger,
     make_redactor,
+    record_failure,
     record_pii,
+    screen_evidence,
     screen_query,
+    screens_responses,
 )
 from ledger_rag.security.pii import PiiMode, PiiRedactor
 from ledger_rag.security.ratelimit import (
@@ -90,6 +97,7 @@ class Runtime:
     voice: VoiceRuntime | None = None
     pii: PiiRedactor | None = None
     audit: AuditLogger | None = None
+    failure_gate: FailureAuditGate | None = None
 
 
 def rate_limits(settings: Settings) -> dict[Bucket, BucketLimits]:
@@ -180,6 +188,7 @@ def create_app(
                 voice=voice,
                 pii=pii,
                 audit=audit,
+                failure_gate=FailureAuditGate(),
             )
             logger.info(
                 "service_started",
@@ -228,29 +237,37 @@ def create_app(
             state = runtime(request)
             request_id = request.state.request_id
             principal = await authenticate_audited(
-                state.auth, state.audit, authorization, request_id=request_id
+                state.auth,
+                state.audit,
+                authorization,
+                request_id=request_id,
+                gate=state.failure_gate,
             )
-            if role not in principal.roles:
-                if state.audit is not None:
-                    await state.audit.arecord(
-                        AuditEventType.AUTH_FAILURE,
-                        principal=principal,
-                        request_id=request_id,
-                        outcome="missing_role",
-                    )
-                raise HTTPException(403, f"{role} role required")
+            # Admission before the role check: a caller without the role still spends its
+            # quota, so repeated 403s are throttled like any other request.
             decision = await state.limiter.acquire(bucket, principal.tenant_id, principal.subject)
             request.state.rate_limit_headers = decision.headers()
             if not decision.allowed:
-                if state.audit is not None:
-                    await state.audit.arecord(
-                        AuditEventType.RATE_LIMITED,
-                        principal=principal,
-                        request_id=request_id,
-                        outcome="denied",
-                        decisions={"bucket": decision.bucket.value, "scope": decision.scope},
-                    )
+                await record_failure(
+                    state.audit,
+                    state.failure_gate,
+                    AuditEventType.RATE_LIMITED,
+                    outcome="denied",
+                    principal=principal,
+                    request_id=request_id,
+                    decisions={"bucket": decision.bucket.value, "scope": decision.scope},
+                )
                 decision.raise_if_denied()
+            if role not in principal.roles:
+                await record_failure(
+                    state.audit,
+                    state.failure_gate,
+                    AuditEventType.AUTH_FAILURE,
+                    outcome="missing_role",
+                    principal=principal,
+                    request_id=request_id,
+                )
+                raise HTTPException(403, f"{role} role required")
             return principal
 
         return dependency
@@ -336,63 +353,99 @@ def create_app(
         if len(keys) != len(set(keys)):
             raise HTTPException(422, "Duplicate document identifiers in batch")
         documents = await screen_documents(state, payload.documents, principal, request)
-        chunks = [
-            chunk
-            for document in documents
-            for chunk in api_chunks(state.settings, document)
-        ]
+        chunks = [chunk for document in documents for chunk in api_chunks(state.settings, document)]
+        doc_ids = audit_doc_ids(doc.id for doc in documents)
+        decisions = {"documents": len(documents), "chunks": len(chunks)}
+        # Intent first: if the audit log is down, nothing is written to the index.
+        await record_mutation(
+            state, AuditEventType.DOCUMENT_INGEST, principal, request, doc_ids, "pending", decisions
+        )
         async with slot(state):
             try:
                 async with request_deadline(state.settings.query_deadline_seconds):
                     await state.service.retriever.upsert(chunks)
             except TimeoutError as exc:
                 raise HTTPException(504, "Ingestion deadline exceeded") from exc
-        if state.audit is not None:
-            await state.audit.arecord(
-                AuditEventType.DOCUMENT_INGEST,
-                principal=principal,
-                request_id=request.state.request_id,
-                doc_ids=audit_doc_ids(doc.id for doc in documents),
-                outcome="success",
-                decisions={"documents": len(documents), "chunks": len(chunks)},
-            )
+        await record_mutation(
+            state, AuditEventType.DOCUMENT_INGEST, principal, request, doc_ids, "success", decisions
+        )
         logger.info("documents_ingested", document_count=len(documents), chunk_count=len(chunks))
         return {"documents": len(documents), "chunks": len(chunks)}
+
+    async def record_mutation(
+        state: Runtime,
+        event_type: AuditEventType,
+        principal: Principal,
+        request: Request,
+        doc_ids: list[str],
+        outcome: str,
+        decisions: Mapping[str, str | int],
+    ) -> None:
+        """Admin mutations are audited twice: ``pending`` before the write (fail closed, no
+        change) and the outcome after it. A failed outcome write leaves the durable intent,
+        so an operator reconciles it instead of assuming the change did not happen."""
+        if state.audit is None:
+            return
+        await state.audit.arecord(
+            event_type,
+            principal=principal,
+            request_id=request.state.request_id,
+            doc_ids=doc_ids,
+            outcome=outcome,
+            decisions=decisions,
+        )
 
     async def screen_documents(
         state: Runtime, documents: list[Document], principal: Principal, request: Request
     ) -> list[Document]:
-        """Redact (or, in block mode, reject the whole batch) before chunking and embedding."""
+        """Redact title and text (or, in block mode, reject the whole batch) before chunking
+        and embedding. Redacted documents are validated again: placeholders can outgrow a
+        bound, and that is a client error, not a silently truncated document."""
         pii = state.pii
         if pii is None or pii.policy.mode is PiiMode.OFF:
             return documents
-        results = [pii.process(doc.text) for doc in documents]
-        flagged = [
-            (doc, result) for doc, result in zip(documents, results, strict=True) if result.total
-        ]
+        screens = [(pii.process(doc.title), pii.process(doc.text)) for doc in documents]
+        totals: dict[str, int] = {}
+        flagged: list[str] = []
+        blocked = False
+        for doc, results in zip(documents, screens, strict=True):
+            if not any(result.total for result in results):
+                continue
+            flagged.append(doc.id)
+            for result in results:
+                blocked = blocked or result.blocked
+                for kind, count in result.counts.items():
+                    totals[kind] = totals.get(kind, 0) + count
         if not flagged:
             return documents
-        totals: dict[str, int] = {}
-        for _, result in flagged:
-            for kind, count in result.counts.items():
-                totals[kind] = totals.get(kind, 0) + count
-        blocked = any(result.blocked for _, result in flagged)
+        redacted: list[Document] = []
+        if not blocked:
+            try:
+                redacted = [
+                    Document.model_validate(
+                        {**doc.model_dump(), "title": title.text, "text": text.text}
+                    )
+                    if title.total or text.total
+                    else doc
+                    for doc, (title, text) in zip(documents, screens, strict=True)
+                ]
+            except ValidationError:
+                redacted = []
         await record_pii(
             state.audit,
             pii,
             principal,
             totals,
-            blocked=blocked,
+            blocked=blocked or not redacted,
             boundary="ingest",
             request_id=request.state.request_id,
-            doc_ids=[doc.id for doc, _ in flagged],
+            doc_ids=flagged,
         )
         if blocked:
             raise HTTPException(400, "Document blocked by PII policy")
-        return [
-            doc.model_copy(update={"text": result.text}) if result.total else doc
-            for doc, result in zip(documents, results, strict=True)
-        ]
+        if not redacted:
+            raise HTTPException(422, OVERSIZED_DETAIL)
+        return redacted
 
     def _audit_id(document_id: str) -> str:
         # Correlates log lines without writing document identifiers to logs.
@@ -404,21 +457,32 @@ def create_app(
     ) -> dict[str, int]:
         """Change who can retrieve a document, effective immediately, without re-embedding."""
         state = runtime(request)
+        doc_ids = audit_doc_ids([document_id])
+        groups = len(payload.allowed_groups)
+        await record_mutation(
+            state,
+            AuditEventType.ACL_CHANGE,
+            principal,
+            request,
+            doc_ids,
+            "pending",
+            {"groups": groups},
+        )
         async with slot(state):
             changed = await state.service.retriever.update_document_acl(
                 principal.tenant_id, document_id, list(payload.allowed_groups)
             )
+        await record_mutation(
+            state,
+            AuditEventType.ACL_CHANGE,
+            principal,
+            request,
+            doc_ids,
+            "success" if changed else "not_found",
+            {"groups": groups, "chunks": changed},
+        )
         if not changed:
             raise HTTPException(404, "Document not found")
-        if state.audit is not None:
-            await state.audit.arecord(
-                AuditEventType.ACL_CHANGE,
-                principal=principal,
-                request_id=request.state.request_id,
-                doc_ids=audit_doc_ids([document_id]),
-                outcome="success",
-                decisions={"groups": len(payload.allowed_groups), "chunks": changed},
-            )
         logger.info(
             "document_acl_updated",
             document=_audit_id(document_id),
@@ -433,21 +497,25 @@ def create_app(
     ) -> dict[str, int]:
         """Erase every chunk of a document in the caller's tenant."""
         state = runtime(request)
+        doc_ids = audit_doc_ids([document_id])
+        await record_mutation(
+            state, AuditEventType.DOCUMENT_DELETE, principal, request, doc_ids, "pending", {}
+        )
         async with slot(state):
             deleted = await state.service.retriever.delete_document(
                 principal.tenant_id, document_id
             )
+        await record_mutation(
+            state,
+            AuditEventType.DOCUMENT_DELETE,
+            principal,
+            request,
+            doc_ids,
+            "success" if deleted else "not_found",
+            {"chunks": deleted},
+        )
         if not deleted:
             raise HTTPException(404, "Document not found")
-        if state.audit is not None:
-            await state.audit.arecord(
-                AuditEventType.DOCUMENT_DELETE,
-                principal=principal,
-                request_id=request.state.request_id,
-                doc_ids=audit_doc_ids([document_id]),
-                outcome="success",
-                decisions={"chunks": deleted},
-            )
         logger.info("document_deleted", document=_audit_id(document_id), chunks=deleted)
         return {"chunks": deleted}
 
@@ -512,6 +580,23 @@ def create_app(
                             payload, principal, on_activity=on_activity
                         )
                         evidence = evidence_event(request.state.request_id, retrieval_ms, hits)
+                        if state.pii is not None and screens_responses(state.pii, state.settings):
+                            evidence = await screen_evidence(
+                                state.pii,
+                                state.audit,
+                                evidence,
+                                principal,
+                                request_id=request.state.request_id,
+                            )
+                        # Audited before release: a failed write means no evidence leaves.
+                        await audit_evidence(
+                            state.audit,
+                            principal,
+                            (citation.document_id for citation in evidence.citations),
+                            as_of=payload.as_of,
+                            request_id=request.state.request_id,
+                            channel="stream",
+                        )
                         await send(f"event: evidence\ndata: {evidence.model_dump_json()}\n\n")
                         answer = await state.service.generate(
                             payload,
