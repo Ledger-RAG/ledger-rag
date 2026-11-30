@@ -388,6 +388,11 @@ class VoiceSession:
             logger.error(
                 "voice_tts_failure", session_id=self.session_id, error_class=type(exc).__name__
             )
+            if self._spoke:
+                # Audio already queued at the carrier would play a validated answer cut
+                # off mid-sentence; clear it like a barge-in.
+                self._mark = None
+                await self.sink(ClearEvent(metrics.turn_id))
             await self.sink(ErrorEvent("Speech synthesis failed"))
             self.state = VoiceState.LISTENING
             return

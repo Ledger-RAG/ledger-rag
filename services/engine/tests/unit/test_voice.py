@@ -36,6 +36,7 @@ from ledger_rag.voice.gateway import (
     AnswerEvent,
     AudioEvent,
     ClearEvent,
+    ErrorEvent,
     MarkEvent,
     TranscriptEvent,
     TurnMetricsEvent,
@@ -371,16 +372,19 @@ class FakeSTT:
 
 
 class FakeTTS:
-    def __init__(self, chunks: int = 3, hang: bool = False) -> None:
+    def __init__(self, chunks: int = 3, hang: bool = False, fail_after: int | None = None) -> None:
         self.chunks = chunks
         self.hang = hang
+        self.fail_after = fail_after
         self.texts: list[str] = []
         self.cancelled = False
 
     async def synthesize(self, text: str) -> AsyncIterator[AudioChunk]:
         self.texts.append(text)
         try:
-            for _ in range(self.chunks):
+            for index in range(self.chunks):
+                if index == self.fail_after:
+                    raise SpeechError("tts stream broke")
                 yield AudioChunk(tone(24000, 100), 24000)
                 if self.hang:
                     await asyncio.sleep(30)
@@ -459,6 +463,17 @@ async def eventually(predicate: Any) -> None:
             return
         await asyncio.sleep(0.01)
     raise AssertionError("condition not reached within 5 s")
+
+
+async def test_tts_failure_after_audio_clears_the_partial_answer(document: Document) -> None:
+    events: list[VoiceEvent] = []
+    session = await make_session(document, FakeSTT(), FakeTTS(fail_after=1), events)
+    await session.feed(tone(16000, 300) + silence(16000, 600))
+    await eventually(lambda: any(isinstance(e, ErrorEvent) for e in events))
+    kinds = [type(event) for event in events]
+    assert AudioEvent in kinds and MarkEvent not in kinds
+    assert kinds.index(ClearEvent) < kinds.index(ErrorEvent)
+    assert session.state is VoiceState.LISTENING
 
 
 async def test_session_turn_and_barge_in(document: Document) -> None:
