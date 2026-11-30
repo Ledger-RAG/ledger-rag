@@ -107,7 +107,12 @@ def create_app(
                     for line in resolved.seed_path.read_text().splitlines()
                     if line.strip()
                 ]
-                profile = resolved.chunk_profile  # v3 fails here: it needs cached summaries
+                profile = resolved.chunk_profile
+                if profile == "v3":
+                    raise ValueError(
+                        "Seed data cannot be chunked for profile v3 (it needs cached "
+                        "summaries); build v3 collections with the corpus pipeline"
+                    )
                 await store.upsert(
                     [c for doc in documents for c in chunk_document(doc, profile=profile)]
                 )

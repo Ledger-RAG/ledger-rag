@@ -54,7 +54,7 @@ TOO_LONG_PROMPT = (
 _CITATION = re.compile(r"\s*\[C\d+\]")
 # Markdown that carries no meaning when spoken. Comparison and approximation signs do
 # carry meaning ("> 20%", "~5%"), so they become words instead of being dropped.
-_BLOCK_MARKUP = re.compile(r"(?m)^[ \t]*(?:#{1,6}|>+)[ \t]+")
+_BLOCK_MARKUP = re.compile(r"(?m)^[ \t]*(?:#{1,6}|>+(?![ \t]*[\d$\u20ac\u00a3\u00a5.]))[ \t]+")
 _MARKUP = re.compile(r"[*_#`|]+|~~")
 _SYMBOLS = (
     ("\u2265", " at least "),
@@ -69,7 +69,10 @@ _SENTENCE_END = re.compile(r"[.!?](?=\s|$)")
 _LAST_WORD = re.compile(r"(\S+)$")
 # A period after these (or after a single letter, as in "U.S.") rarely ends a sentence.
 _ABBREVIATIONS = frozenset(
-    "inc co corp ltd llc plc vs no nos mr mrs ms dr st jr sr approx est fig dept etc".split()
+    (
+        "inc co corp ltd llc plc vs no nos mr mrs ms dr st jr sr approx est fig dept etc "
+        "jan feb mar apr jun jul aug sep sept oct nov dec sec art vol ex avg yr yrs mo"
+    ).split()
 )
 # Common Whisper hallucinations on silence/noise; never worth a RAG round trip.
 _NOISE = {"you", "thank you", "thanks for watching", "thank you for watching", "uh", "um", "hmm"}

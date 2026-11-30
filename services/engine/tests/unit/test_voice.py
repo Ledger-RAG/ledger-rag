@@ -417,6 +417,10 @@ def test_speakable_text_and_transcript_filter() -> None:
     )
     for limit in (40, 50, 58):
         assert to_speakable(decimal, limit) == TOO_LONG_PROMPT
+    month = answer.model_copy(
+        update={"answer": "Cash rose to 5 billion as of Dec. 31, 2023, up a lot. [C1]"}
+    )
+    assert to_speakable(month, 45) == TOO_LONG_PROMPT
     signs = answer.model_copy(update={"answer": "Margin was > 20% and ~5% growth. [C1]"})
     assert to_speakable(signs, 400) == "Margin was more than 20% and about 5% growth."
     assert is_meaningful(QUESTION)
