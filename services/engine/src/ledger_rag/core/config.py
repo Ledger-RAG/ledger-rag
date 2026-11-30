@@ -214,6 +214,110 @@ class Settings(BaseSettings):
     mcp_required_scopes: list[str] = Field(default_factory=list, max_length=8)
     mcp_allowed_origins: list[str] = Field(default_factory=list, max_length=16)
 
+    # Security: PII redaction (security/pii.py). Off by default; deterministic regex + checksum.
+    pii_mode: Literal["off", "redact", "block"] = "off"
+    # Empty means every PiiKind.
+    pii_kinds: list[str] = Field(default_factory=list, max_length=16)
+    pii_allow_email_domains: list[str] = Field(default_factory=list, max_length=64)
+    # Also scan the validated answer before it leaves the service.
+    pii_scan_responses: bool = True
+
+    # Security: token-bucket quotas (security/ratelimit.py). ``rate_limit_per_minute`` stays
+    # the per-principal chat limit so existing deployments keep their behavior.
+    rate_limit_chat_tenant_per_minute: int = Field(default=600, ge=1)
+    rate_limit_voice_principal_per_minute: int = Field(default=30, ge=1)
+    rate_limit_voice_tenant_per_minute: int = Field(default=300, ge=1)
+    rate_limit_admin_principal_per_minute: int = Field(default=30, ge=1)
+    rate_limit_admin_tenant_per_minute: int = Field(default=120, ge=1)
+    rate_limit_capacity: int = Field(default=50_000, ge=100, le=500_000)
+
+    # Observability: tamper-evident audit trail (observability/audit.py). None disables it.
+    audit_log_path: Path | None = None
+    audit_hmac_key: SecretStr | None = None
+    audit_fsync: bool = True
+
+    # Retrieval: TableBoost (retrieval/table_boost.py). Opt-in until a dev ablation confirms it.
+    table_boost_enabled: bool = False
+    table_boost_candidates: int = Field(default=20, ge=1, le=100)
+    table_boost_apply_to_voice: bool = False
+
+    # Retrieval: Qdrant ANN profile (retrieval/ann.py). "legacy" keeps the original behavior.
+    qdrant_ann_strategy: Literal[
+        "legacy",
+        "exact_small",
+        "hnsw_balanced",
+        "hnsw_high_recall",
+        "scalar_int8_oversample",
+        "binary_oversample_rescore",
+    ] = "legacy"
+    qdrant_tenant_partitioned: bool = True
+    qdrant_disable_global_graph: bool = False
+    qdrant_fusion_method: Literal["rrf", "dbsf"] = "rrf"
+
+    # Orchestration: CRAG + Self-RAG (orchestration/crag.py). Chat only; voice never uses it.
+    crag_enabled: bool = False
+    crag_max_refinements: int = Field(default=1, ge=0, le=2)
+    crag_max_repairs: int = Field(default=1, ge=0, le=1)
+    crag_min_coverage: float = Field(default=0.75, gt=0.0, le=1.0)
+    crag_min_step_seconds: float = Field(default=1.0, ge=0.0, le=10.0)
+    crag_abstain_on_insufficient: bool = True
+    crag_llm_grader: bool = False
+
+    @field_validator("audit_log_path", mode="before")
+    @classmethod
+    def empty_audit_log_path(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @model_validator(mode="after")
+    def validate_security_observability(self) -> "Settings":
+        from ledger_rag.security.pii import PiiKind
+
+        if (
+            self.audit_hmac_key is not None
+            and len(self.audit_hmac_key.get_secret_value().encode()) < 16
+        ):
+            raise ValueError("LEDGER_AUDIT_HMAC_KEY must be at least 16 bytes")
+        valid = {kind.value for kind in PiiKind}
+        unknown = sorted({kind for kind in self.pii_kinds if kind not in valid})
+        if unknown:
+            raise ValueError(
+                f"LEDGER_PII_KINDS has unknown kinds; valid: {', '.join(sorted(valid))}"
+            )
+        for domain in self.pii_allow_email_domains:
+            if not domain.strip() or "@" in domain or len(domain) > 253:
+                raise ValueError("LEDGER_PII_ALLOW_EMAIL_DOMAINS entries must be bare domains")
+        return self
+
+    @model_validator(mode="after")
+    def validate_retrieval_strategy(self) -> "Settings":
+        if (
+            self.table_boost_enabled
+            and self.reranker_url
+            and (self.table_boost_candidates > self.rerank_candidates)
+        ):
+            raise ValueError(
+                "LEDGER_TABLE_BOOST_CANDIDATES must not exceed LEDGER_RERANK_CANDIDATES"
+            )
+        if self.qdrant_ann_strategy == "legacy":
+            if self.qdrant_disable_global_graph:
+                raise ValueError("LEDGER_QDRANT_DISABLE_GLOBAL_GRAPH needs an ANN strategy")
+            return self
+        from ledger_rag.retrieval.ann import get_profile, hnsw_config, validate_dimensions
+
+        if self.qdrant_quantization != "none":
+            raise ValueError(
+                "LEDGER_QDRANT_QUANTIZATION must be none when an ANN strategy is selected; "
+                "the strategy owns quantization"
+            )
+        profile = get_profile(self.qdrant_ann_strategy)
+        validate_dimensions(profile, self.embedding_dimensions)
+        hnsw_config(
+            profile,
+            tenant_partitioned=self.qdrant_tenant_partitioned,
+            disable_global_graph=self.qdrant_disable_global_graph,
+        )
+        return self
+
     @model_validator(mode="after")
     def validate_external(self) -> "Settings":
         if self.external_data_enabled and self.sec_enabled:
