@@ -39,7 +39,7 @@ It searches Qdrant and calls speech and public-data services when those features
 | Analyst | Ask cited questions about disclosures | Web workspace, `POST /v1/query/stream` | [CHAT_WORKSPACE.md](../CHAT_WORKSPACE.md), [api.ts](../../services/web/src/api.ts#L57-L75) |
 | Phone caller | Ask a short question and hear a validated answer | Twilio number to `ledger-voice` | [ADR 0006](../adr/0006-voice-channel-service.md), [voice README](../../services/voice/README.md) |
 | MCP client | Call read-only query and evidence tools | `/mcp`, opt-in with `LEDGER_MCP_ENABLED` | [MCP.md](../MCP.md) |
-| Operator | Manage secrets, run Modal jobs and change documents | `ledgerctl`, Modal CLI, admin routes | [SECRETS.md](../SECRETS.md), [INGESTION.md](../INGESTION.md), [app.py](../../services/engine/src/ledger_rag/api/app.py#L230-L292) |
+| Operator | Manage secrets, run Modal jobs and change documents | `ledgerctl`, Modal CLI, admin routes | [SECRETS.md](../SECRETS.md), [INGESTION.md](../INGESTION.md), [app.py](../../services/engine/src/ledger_rag/api/app.py#L247-L313) |
 
 ## External systems
 

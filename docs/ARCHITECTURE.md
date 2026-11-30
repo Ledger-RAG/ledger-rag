@@ -71,9 +71,15 @@ lock. It can block queries during replacement. It is not a durable asynchronous
 ingestion API; use [Modal ingestion](INGESTION.md) for bulk builds. The admin-only
 `PATCH /v1/documents/{id}/acl` and `DELETE /v1/documents/{id}` share the same
 admission slot and write lock; they change or erase one tenant document without
-re-embedding ([ingest](../services/engine/src/ledger_rag/api/app.py#L230-L251),
-[ACL update](../services/engine/src/ledger_rag/api/app.py#L257-L276),
-[delete](../services/engine/src/ledger_rag/api/app.py#L278-L292)).
+re-embedding ([ingest](../services/engine/src/ledger_rag/api/app.py#L247-L272),
+[ACL update](../services/engine/src/ledger_rag/api/app.py#L278-L297),
+[delete](../services/engine/src/ledger_rag/api/app.py#L299-L313)).
+The ingest route chunks with the served `LEDGER_CHUNK_PROFILE`, so API writes
+match the collection's index identity. A v3 collection returns 409, because only
+the corpus pipeline produces its cached summaries
+([api_chunks](../services/engine/src/ledger_rag/api/app.py#L50-L60)).
+Development seed loading uses the same profile and fails startup under v3
+([seed load](../services/engine/src/ledger_rag/api/app.py#L100-L113)).
 
 ## 2. Query execution and evidence boundary
 

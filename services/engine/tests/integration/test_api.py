@@ -219,3 +219,30 @@ def test_document_acl_changes_apply_immediately_and_delete_erases(
     assert client.delete(f"/v1/documents/{document.id}", headers=AUTH).status_code == 200
     assert not cited()
     assert client.delete(f"/v1/documents/{document.id}", headers=AUTH).status_code == 404
+
+
+@pytest.mark.parametrize("profile", ["v1", "v2"])
+def test_api_ingestion_uses_the_configured_chunk_profile(
+    settings: Settings, document: Document, profile: str
+) -> None:
+    # A v2 collection's identity check passes, so v1-rendered chunks would be served
+    # silently from a v2 index; API writes must render the configured profile.
+    store = MemoryRetriever()
+    configured = settings.model_copy(update={"chunk_profile": profile})
+    with TestClient(create_app(configured, store, make_provider(configured))) as client:
+        body = {"documents": [document.model_dump(mode="json")]}
+        assert client.post("/v1/documents", json=body, headers=AUTH).status_code == 201
+    chunks = list(store.chunks.values())
+    assert chunks
+    assert all((chunk.index_text is None) == (profile == "v1") for chunk in chunks)
+
+
+def test_api_ingestion_refuses_v3_collections(settings: Settings, document: Document) -> None:
+    store = MemoryRetriever()
+    configured = settings.model_copy(
+        update={"chunk_profile": "v3", "chunk_summary_version": "p1/m1"}
+    )
+    with TestClient(create_app(configured, store, make_provider(configured))) as client:
+        body = {"documents": [document.model_dump(mode="json")]}
+        assert client.post("/v1/documents", json=body, headers=AUTH).status_code == 409
+    assert not store.chunks

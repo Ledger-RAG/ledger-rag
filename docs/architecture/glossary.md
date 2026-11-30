@@ -6,7 +6,7 @@ Terms used across this handbook, with the source that defines each one.
 |---|---|---|
 | Abstention | An answer with no content, citations or calculations, plus client-safe reason codes | [abstention.py](../../services/engine/src/ledger_rag/generation/abstention.py) |
 | Activity event | A safe SSE event that names a pipeline stage, tool and outcome; never reasoning text | [CHAT_API.md](../CHAT_API.md#activity-additive) |
-| Admission slot | One permit of the engine's per-process query semaphore | [app.py](../../services/engine/src/ledger_rag/api/app.py#L173-L184) |
+| Admission slot | One permit of the engine's per-process query semaphore | [app.py](../../services/engine/src/ledger_rag/api/app.py#L190-L201) |
 | ADR | A numbered architecture decision record in `docs/adr`, such as `0006`; the project's decision format | [docs/adr](../adr/) |
 | `as_of` | Publication-date cutoff for evidence; not a fiscal year | [AGENTS.md](../../AGENTS.md) |
 | Chunk | A tenant-owned piece of a document with groups, publication date and text | [models.py](../../services/engine/src/ledger_rag/core/models.py) |

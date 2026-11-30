@@ -42,7 +42,7 @@ Also read [index contracts](../ARCHITECTURE.md#3-retrieval-and-index-contracts) 
 | Validated-answer streaming | Medium | [ADR 0009](../adr/0009-validated-answer-streaming.md) | [README](../../README.md#what-actually-runs), [AGENTS.md](../../AGENTS.md) | Deciders and date unknown |
 | Phone call through `ledger-voice` | High | Partly in [ARCHITECTURE.md](../ARCHITECTURE.md#4-voice-lifecycle) (not verified) | [ADR 0006](../adr/0006-voice-channel-service.md), [voice lifecycle](../ARCHITECTURE.md#4-voice-lifecycle) | No handbook journey; live calls unverified |
 | Bulk index build and publication | High | [INGESTION.md](../INGESTION.md) (not verified) | [INGESTION.md](../INGESTION.md), [ADR 0007](../adr/0007-corpus-pipeline.md) | No handbook data lifecycle page |
-| Document write, ACL change and erasure | Medium | Not covered | [app.py](../../services/engine/src/ledger_rag/api/app.py#L230-L292) | Lease, reconciliation and deletion proof not traced |
+| Document write, ACL change and erasure | Medium | Not covered | [app.py](../../services/engine/src/ledger_rag/api/app.py#L247-L313) | Lease, reconciliation and deletion proof not traced |
 | MCP tools | Medium | [MCP.md](../MCP.md) (not verified) | [MCP.md](../MCP.md), [ADR 0004](../adr/0004-mcp-adapter.md) | Not traced |
 | Secrets delivery | Medium | [SECRETS.md](../SECRETS.md) (not verified) | [SECRETS.md](../SECRETS.md), [ADR 0005](../adr/0005-sops-age-secrets.md) | Not traced |
 | Observability and recovery | Medium | Partly in [chat-query-stream.md](runtime/chat-query-stream.md#observability-and-recovery) | [OPERATIONS.md](../OPERATIONS.md) | No alert rules or dashboards exist |
