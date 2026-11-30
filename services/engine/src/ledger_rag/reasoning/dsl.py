@@ -127,7 +127,11 @@ class _Scanner:
                 raise ProgramParseError("program has too many steps")
         return found
 
-    def call(self) -> _Call:
+    def call(self, depth: int = 0) -> _Call:
+        # Each nested call is a step, so a program can never nest deeper than MAX_STEPS;
+        # bounding it here turns a degenerate reply into a parse error, not RecursionError.
+        if depth >= MAX_STEPS:
+            raise ProgramParseError("program has too many steps")
         match = _OP_AT.match(self.text, self.pos)
         if match is None:
             raise ProgramParseError("expected an operation")
@@ -139,7 +143,7 @@ class _Scanner:
         while True:
             self._skip_space()
             if _OP_AT.match(self.text, self.pos):
-                args.append(self.call())
+                args.append(self.call(depth + 1))
             else:
                 args.append(self._atom())
             self._skip_space()
