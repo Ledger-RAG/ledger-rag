@@ -35,7 +35,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import httpx
@@ -58,6 +58,9 @@ class RetrievalError(RuntimeError):
 WRITE_LEASE_KEY = "ledger_write_lease"
 # Corpus build status and lineage (ledger_rag.corpus), kept beside the index it describes.
 BUILD_RECORD_KEY = "ledger_build"
+# ``chunk_index`` reports this single group for a document whose chunks disagree on
+# ``allowed_groups``; it never equals a real ACL, so a diff flags the document.
+INCONSISTENT_ACL = "\x00inconsistent-acl"
 logger = structlog.get_logger(__name__)
 
 
@@ -521,6 +524,7 @@ class QdrantRetriever:
         )
         index: dict[str, dict[str, str]] = {}
         acls: dict[str, list[str]] = {}
+        disagreeing: set[str] = set()
         offset: Any = None
         async with self._gate.read():
             while True:
@@ -541,20 +545,29 @@ class QdrantRetriever:
                             version if isinstance(version, str) else ""
                         )
                         groups = payload.get("allowed_groups")
-                        acls[document] = (
+                        current = (
                             [g for g in groups if isinstance(g, str)]
                             if isinstance(groups, list)
                             else []
                         )
+                        if document not in acls:
+                            acls[document] = current
+                        elif sorted(acls[document]) != sorted(current):
+                            disagreeing.add(document)
                 if offset is None:
+                    for document in disagreeing:
+                        acls[document] = [INCONSISTENT_ACL]
                     return index, acls
 
-    async def read_dense(self, source: str, chunk_ids: Sequence[str]) -> dict[str, list[float]]:
+    async def read_dense(
+        self, source: str, chunk_ids: Sequence[str], tenant_id: str
+    ) -> dict[str, list[float]]:
         """Stored dense vectors of ``chunk_ids`` in collection ``source`` (incremental builds).
 
         The source must share this store's embedding identity and chunk profile, and
-        every requested chunk must exist for this tenant; otherwise reuse would mix
-        vector spaces, so it raises instead of falling back to partial data.
+        every requested chunk must exist, belong to ``tenant_id`` and hold a finite
+        vector of the configured dimensions; otherwise reuse would mix vector spaces
+        or tenants, so it raises instead of falling back to partial data.
         """
         async with self._gate.read():
             info = await self._client.get_collection(source)
@@ -567,16 +580,26 @@ class QdrantRetriever:
             points = await self._client.retrieve(
                 source,
                 ids=[str(uuid5(NAMESPACE_URL, chunk_id)) for chunk_id in chunk_ids],
-                with_payload=["id"],
+                with_payload=["id", "tenant_id"],
                 with_vectors=["dense"],
             )
+        dimensions = self._settings.embedding_dimensions
         found: dict[str, list[float]] = {}
         for point in points:
+            payload = point.payload or {}
+            if payload.get("tenant_id") != tenant_id:
+                raise RetrievalError("Source chunk belongs to a different tenant")
             vectors = point.vector if isinstance(point.vector, dict) else {}
             stored = vectors.get("dense")
-            chunk_id = (point.payload or {}).get("id")
-            if isinstance(chunk_id, str) and isinstance(stored, list):
-                found[chunk_id] = [float(v) for v in stored if isinstance(v, int | float)]
+            chunk_id = payload.get("id")
+            if not isinstance(chunk_id, str) or not isinstance(stored, list):
+                raise RetrievalError("Source collection has an unreadable dense vector")
+            if len(stored) != dimensions or not all(
+                isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
+                for v in stored
+            ):
+                raise RetrievalError("Source collection has an invalid dense vector")
+            found[chunk_id] = [float(v) for v in cast(list[float], stored)]
         if set(found) != set(chunk_ids):
             raise RetrievalError("Source collection is missing chunks selected for reuse")
         return found
@@ -616,7 +639,9 @@ class QdrantRetriever:
             embeddings = await self._embed([contextual_text(chunk) for chunk in chunks])
         else:
             fresh = [chunk for chunk in chunks if chunk.id not in reuse]
-            computed = iter(await self._embed([contextual_text(chunk) for chunk in fresh]))
+            computed = iter(
+                await self._embed([contextual_text(chunk) for chunk in fresh]) if fresh else []
+            )
             embeddings = [reuse[c.id] if c.id in reuse else next(computed) for c in chunks]
         points = []
         documents: dict[tuple[str, str], list[str]] = defaultdict(list)

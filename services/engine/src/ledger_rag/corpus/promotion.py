@@ -45,6 +45,7 @@ from ledger_rag.ingestion.context import document_hash
 
 log = structlog.get_logger(__name__)
 CONCURRENCY = 4
+MAX_TOP_K = 10  # QueryRequest.top_k ceiling; metrics use the same k
 METRICS = ("ndcg", "mrr", "recall")
 
 
@@ -240,10 +241,12 @@ class GoldenResult:
 
 async def evaluate_golden(retriever: Retriever, golden: GoldenSet, k: int) -> GoldenResult:
     """Run every case through ``retriever``; retrieval errors propagate (no silent skip)."""
+    if not 1 <= k <= MAX_TOP_K:
+        raise ValueError(f"k must be between 1 and {MAX_TOP_K}")
     semaphore = asyncio.Semaphore(CONCURRENCY)
 
     async def run(case: GoldenCase) -> list[Hit]:
-        request = QueryRequest(question=case.question, as_of=case.as_of, top_k=min(k, 10))
+        request = QueryRequest(question=case.question, as_of=case.as_of, top_k=k)
         async with semaphore:
             return await retriever.search(request, case.principal)
 

@@ -4,6 +4,7 @@ import json
 from datetime import date
 from pathlib import Path
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 import pytest
@@ -33,7 +34,7 @@ from ledger_rag.corpus.promotion import (
 )
 from ledger_rag.corpus.spec import CorpusSpec, GateSpec
 from ledger_rag.retrieval.memory import MemoryRetriever
-from ledger_rag.retrieval.qdrant import QdrantRetriever, RetrievalError
+from ledger_rag.retrieval.qdrant import INCONSISTENT_ACL, QdrantRetriever, RetrievalError
 
 MODEL = "test-org/test-embedding"
 DIMS = 32
@@ -203,6 +204,14 @@ async def test_evaluate_golden_perfect_and_isolated() -> None:
     assert result.violations == []
 
 
+async def test_evaluate_golden_rejects_k_above_the_retrieval_ceiling() -> None:
+    store = await memory_store(CORPUS)
+    with pytest.raises(ValueError, match="k must be between"):
+        await evaluate_golden(store, GOLDEN, 11)
+    with pytest.raises(ValueError, match="k must be between"):
+        await evaluate_golden(store, GOLDEN, 0)
+
+
 class Leaky(MemoryRetriever):
     """A retriever that ignores the ACL: the gate must catch it independently."""
 
@@ -341,6 +350,78 @@ async def test_incremental_build_carries_acl_change_and_drops_deleted(
     payloads = [p for p, _ in await store.sample_points(10)]
     assert {p["document_id"] for p in payloads} == {"doc-1"}
     assert all(p["allowed_groups"] == ["legal"] for p in payloads)
+
+
+async def test_chunk_index_flags_documents_whose_chunks_disagree_on_acl(
+    client: AsyncQdrantClient,
+) -> None:
+    spec, embedder = make_spec(gate=None), Embedder()
+    long_text = " ".join(f"Sentence {i} about revenue and margin." for i in range(400))
+    docs = [doc(1, text=long_text), doc(2)]
+    await build_id(spec, client, embedder, "20261101t000000_aaaaaa", docs)
+    name = "filings_idx__20261101t000000_aaaaaa"
+    store = await make_store(spec, name, client, embedder)
+    index, acls = await store.chunk_index(name, "acme")
+    assert len(index["doc-1"]) > 1 and acls["doc-1"] == []
+    victim = sorted(index["doc-1"])[0]
+    point = str(uuid5(NAMESPACE_URL, victim))
+    await client.set_payload(name, payload={"allowed_groups": ["legal"]}, points=[point])
+    index, acls = await store.chunk_index(name, "acme")
+    assert acls["doc-1"] == [INCONSISTENT_ACL] and acls["doc-2"] == []
+    diff = diff_documents(docs, index, base_acl=acls)
+    assert diff.acl_changed == ("doc-1",) and diff.changed
+
+
+async def test_read_dense_is_tenant_scoped_and_validates_vectors(
+    client: AsyncQdrantClient,
+) -> None:
+    spec, embedder = make_spec(gate=None), Embedder()
+    await build_id(spec, client, embedder, "20261101t000000_aaaaaa", [doc(1)])
+    name = "filings_idx__20261101t000000_aaaaaa"
+    store = await make_store(spec, name, client, embedder)
+    index, _ = await store.chunk_index(name, "acme")
+    ids = sorted(index["doc-1"])
+    vectors = await store.read_dense(name, ids, "acme")
+    assert set(vectors) == set(ids) and all(len(v) == DIMS for v in vectors.values())
+    with pytest.raises(RetrievalError, match="different tenant"):
+        await store.read_dense(name, ids, "other-tenant")
+    real = store._client.retrieve
+
+    for bad in ([1.0] * (DIMS - 1), [float("nan")] * DIMS, ["x"] * DIMS, [1.0] * DIMS + [2.0]):
+
+        async def corrupted(*args: Any, bad: list[Any] = bad, **kwargs: Any) -> Any:
+            points = await real(*args, **kwargs)
+            points[0].vector = {"dense": bad}
+            return points
+
+        store._client.retrieve = corrupted  # type: ignore[method-assign]
+        with pytest.raises(RetrievalError, match="invalid dense vector"):
+            await store.read_dense(name, ids, "acme")
+
+
+async def test_append_staging_with_every_chunk_reused_embeds_nothing(
+    client: AsyncQdrantClient,
+) -> None:
+    spec, embedder = make_spec(gate=None), Embedder()
+    await build_id(spec, client, embedder, "20261101t000000_aaaaaa", [doc(1), doc(2)])
+    base = "filings_idx__20261101t000000_aaaaaa"
+    store = await make_store(
+        spec, spec.build_collection("20261102t000000_bbbbbb"), client, embedder
+    )
+    index, _ = await store.chunk_index(base, "acme")
+    ids = [chunk for chunks in index.values() for chunk in chunks]
+    dense = await store.read_dense(base, ids, "acme")
+    chunks = [chunk for p in plan(spec, [doc(1), doc(2)]).chunks.values() for chunk in p]
+    await store.create_empty_collection()
+    embedder.texts = 0
+
+    async def forbidden(texts: list[str]) -> list[list[float]]:
+        raise AssertionError("nothing should be embedded")
+
+    store._embed = forbidden  # type: ignore[method-assign]
+    await store.append_staging(chunks, dense=dense)
+    assert embedder.texts == 0
+    assert await store.count_document("acme", "doc-1") > 0
 
 
 async def test_unchanged_corpus_creates_no_collection(client: AsyncQdrantClient) -> None:

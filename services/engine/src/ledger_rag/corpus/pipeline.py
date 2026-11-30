@@ -148,8 +148,10 @@ async def build(
                 "base": base,
                 "diff": diff_summary,
             }
-        await store.read_dense(base, [])  # embedding identity must match before any write
-        reuse = Reuse(diff.reusable_chunks, lambda ids: store.read_dense(base, ids))
+        await store.read_dense(
+            base, [], spec.tenant
+        )  # embedding identity must match before any write
+        reuse = Reuse(diff.reusable_chunks, lambda ids: store.read_dense(base, ids, spec.tenant))
     started = datetime.now(UTC)
     clock = time.monotonic()
     record: dict[str, Any] = {
