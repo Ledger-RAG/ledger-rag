@@ -68,7 +68,7 @@ NORMALIZATION = (
 Severity = Literal["fail", "warn", "info"]
 MAX_EXAMPLES = 10
 # Datasets whose every document is a table-bearing report page or context.
-TABLE_DATASETS = frozenset({"tatqa", "convfinqa"})
+TABLE_DATASETS = frozenset({"finqa", "tatqa", "convfinqa"})
 EVAL_SPLITS = frozenset({"dev", "test", "validation", "open_source"})
 _NUMERIC = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 
@@ -89,7 +89,8 @@ def parse_numeric_answer(answer: str) -> float | None:
     """One finite number from a gold answer (``$1,234.5``, ``(12)``, ``12.5%``), else None."""
     text = unicodedata.normalize("NFKC", answer).strip()
     text = text.replace("−", "-").replace("–", "-").replace(",", "")
-    text = re.sub(r"[$€£¥%]|\b(?:usd|percent)\b", " ", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"[$€£¥%]|\b(?:usd|percent)\b", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"([-+(])\s+", r"\1", text).strip()
     negative = bool(re.fullmatch(r"\(\s*[^()]+\s*\)", text))
     text = text.strip("()").strip()
     if not _NUMERIC.fullmatch(text):
@@ -245,7 +246,11 @@ def _audit_item(
     if len({document.tenant_id for document in gold}) > 1:
         checks["cross_tenant_gold"].hit(item.id)
     units = {unit.unit_id: unit for document in gold for unit in document.units}
-    if any(key not in units for key in item.gold_unit_ids):
+    # Connectors that drop unresolvable gold keys (FinQA) record how many they dropped.
+    dropped = item.metadata.get("unknown_gold_units")
+    if any(key not in units for key in item.gold_unit_ids) or (
+        isinstance(dropped, int) and dropped > 0
+    ):
         checks["missing_gold_units"].hit(item.id)
     if not item.gold_unit_ids:
         checks["items_without_unit_evidence"].hit(item.id)

@@ -130,8 +130,11 @@ def _run(args: argparse.Namespace) -> int:
     _warn_held_out(dataset)
     if args.dry_run:
         tasks = matrix.plan_tasks(dataset, config)
-        checkpoint = matrix.Checkpoint(args.run_dir / "responses.jsonl")
-        plan = matrix.planned_calls(config, dataset, tasks, checkpoint)
+        checkpoint = matrix.Checkpoint(args.run_dir / "responses.jsonl", repair=False)
+        contexts = matrix.ContextBuilder(dataset, config.principal_groups, config.seed)
+        plan, _ = asyncio.run(
+            matrix.plan_run(config, dataset, tasks, checkpoint, contexts, os.environ)
+        )
         print(json.dumps({"tasks": len(tasks), "new_calls": plan}, indent=2))
         return 0
 
@@ -176,7 +179,11 @@ def _score(args: argparse.Namespace) -> int:
     tasks = matrix.plan_tasks(dataset, config)
     contexts = matrix.ContextBuilder(dataset, config.principal_groups, config.seed)
     artifact = matrix.build_artifact(
-        config, dataset, tasks, matrix.Checkpoint(checkpoint_path).records, contexts.groups
+        config,
+        dataset,
+        tasks,
+        matrix.Checkpoint(checkpoint_path, repair=False).records,
+        contexts.groups,
     )
     json_path, markdown_path = matrix.write_outputs(artifact, args.run_dir)
     print(_brief(artifact), file=sys.stderr)

@@ -56,13 +56,19 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from ledger_rag.core.models import Principal, QueryRequest
 from ledger_rag.evaluation import models
-from ledger_rag.evaluation.datasets.quality import finqa_build, normalize_text, parse_numeric_answer
+from ledger_rag.evaluation.datasets.quality import (
+    FINQA_SPLITS,
+    finqa_build,
+    normalize_text,
+    parse_numeric_answer,
+)
 from ledger_rag.evaluation.datasets.schema import CorpusDocument, QAItem, read_jsonl
 from ledger_rag.evaluation.llm import (
     RETRYABLE_STATUS,
     ChatClient,
     Completion,
     GenerationConfig,
+    validate_endpoint,
     validate_extra_body,
 )
 from ledger_rag.evaluation.scoring import StructuredAnswer, parse_structured, score
@@ -110,6 +116,7 @@ DEFAULT_ENV: dict[str, tuple[str | None, str | None]] = {
     "replay-gold": (None, None),
 }
 ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com/v1"
+INVOCATION_ONLY = frozenset({"allow_test", "retry_failed"})
 _LABEL = re.compile(r"[A-Za-z0-9._:@+=-]{1,80}")
 _ENV = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 _PROFILE = re.compile(r"^(closed-book|oracle|oracle\+(\d{1,2})|retrieved@(\d{1,2}))$")
@@ -234,6 +241,8 @@ class Arm(BaseModel):
             reserved = sorted({"system", "output_config", "stop_sequences"} & set(self.extra_body))
             if reserved:
                 raise ValueError(f"extra_body may not set {', '.join(reserved)}")
+            if self.temperature is not None and self.top_p is not None:
+                raise ValueError("Anthropic arms may set temperature or top_p, not both")
         if self.provider == "openai" and self.concurrency > 8:
             raise ValueError("Hosted arms are capped at concurrency 8")
         if self.provider == "vllm" and self.requests_per_minute is not None:
@@ -266,7 +275,11 @@ class Arm(BaseModel):
         )
 
     def fingerprint(self) -> str:
-        """Everything that changes a response; labels, prices and secrets names do not."""
+        """Everything that changes a response; labels, prices and variable names do not.
+
+        The endpoint itself is not part of the fingerprint: each checkpoint record stores
+        a digest of the resolved base URL and resume refuses to re-use it elsewhere.
+        """
         identity = self.model_dump(
             mode="json",
             exclude={
@@ -276,6 +289,7 @@ class Arm(BaseModel):
                 "concurrency",
                 "requests_per_minute",
                 "key_env",
+                "base_url_env",
             },
         )
         identity["prompt_version"] = PROMPT_VERSION
@@ -368,6 +382,10 @@ def load_config(path: Path, models_dir: Path = models.MODELS_DIR, **overrides: A
     except json.JSONDecodeError as exc:
         raise ValueError(f"Arms file is not valid JSON: {exc.msg}") from None
     settings: dict[str, Any] = {"arms": raw} if isinstance(raw, list) else dict(raw)
+    # Unsealing a held-out split or re-spending on failures is a per-invocation decision.
+    invocation_only = sorted(INVOCATION_ONLY & set(settings))
+    if invocation_only:
+        raise ValueError(f"Set {', '.join(invocation_only)} on the command line, not in arms files")
     specs = settings.pop("arms", None)
     if not isinstance(specs, list) or not all(isinstance(spec, dict) for spec in specs):
         raise ValueError("Arms must be a JSON list of objects")
@@ -390,7 +408,7 @@ class DatasetSplit:
 
     @property
     def held_out(self) -> bool:
-        return self.split in HELD_OUT_SPLITS
+        return self.split.casefold() in HELD_OUT_SPLITS
 
 
 def file_sha256(path: Path) -> str:
@@ -401,11 +419,16 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _version(name: str, split: str, files: Mapping[str, str]) -> str:
+def _version(name: str, split: str, corpus: Mapping[str, str], items: Sequence[QAItem]) -> str:
+    """Corpus file digests plus the canonical split items (other splits do not count)."""
+    items_digest = hashlib.sha256()
+    for item in items:
+        items_digest.update(item.model_dump_json().encode() + b"\n")
     identity: dict[str, Any] = {
         "dataset": name,
         "split": split,
-        "files": dict(sorted(files.items())),
+        "corpus": dict(sorted(corpus.items())),
+        "items_sha256": items_digest.hexdigest(),
     }
     if name == "finqa":
         identity["loader_version"] = FINQA_LOADER_VERSION
@@ -419,11 +442,14 @@ def load_dataset(
     if name not in DATASETS:
         raise ValueError(f"Unknown dataset {name!r}; registered: {', '.join(DATASETS)}")
     if name == "finqa":
+        if split not in FINQA_SPLITS:
+            raise ValueError(f"FinQA splits are {', '.join(FINQA_SPLITS)}")
         directory = dataset_dir or data_root / "finqa"
         path = directory / f"{split}.json"
         if not path.is_file():
             raise ValueError(f"FinQA split file {path.name} not found; fetch finqa first")
         files = {path.name: file_sha256(path)}
+        corpus = dict(files)
         documents, items = finqa_build({split: json.loads(path.read_text(encoding="utf-8"))})
     else:
         directory = dataset_dir or data_root / name / "normalized"
@@ -431,6 +457,7 @@ def load_dataset(
         if not all(path.is_file() for path in paths):
             raise ValueError(f"{name} is not normalized; run the dataset build command first")
         files = {path.name: file_sha256(path) for path in paths}
+        corpus = {paths[0].name: files[paths[0].name]}
         documents = read_jsonl(paths[0], CorpusDocument)
         all_items = read_jsonl(paths[1], QAItem)
         items = [item for item in all_items if item.split == split]
@@ -440,7 +467,11 @@ def load_dataset(
     by_id = {document.id: document for document in documents}
     if len(by_id) != len(documents):
         raise ValueError("Document ids must be unique within an evaluation dataset")
-    return DatasetSplit(name, split, _version(name, split, files), by_id, items, files)
+    if len({item.id for item in items}) != len(items):
+        raise ValueError("Item ids must be unique within a split; run the dataset audit")
+    if any(key not in by_id for item in items for key in item.gold_document_ids):
+        raise ValueError("Items cite gold documents absent from the corpus; run the audit")
+    return DatasetSplit(name, split, _version(name, split, corpus, items), by_id, items, files)
 
 
 # --- Tasks and contexts --------------------------------------------------------------
@@ -464,8 +495,13 @@ class Block:
 
 
 def cluster_of(item: QAItem) -> str:
-    """Resampling unit: explicit cluster, conversation, else the first gold document."""
-    for key in ("cluster", "conversation_id"):
+    """Resampling unit: explicit cluster (FinQA report), filing, else the first gold page.
+
+    Questions sharing a source succeed or fail together, so the unit is the source:
+    FinanceBench's ``doc_name`` filing, ConvFinQA's page (conversations on one page share
+    it), TAT-QA's context.
+    """
+    for key in ("cluster", "doc_name"):
         value = item.metadata.get(key)
         if isinstance(value, str) and value:
             return value
@@ -653,8 +689,7 @@ class AnthropicClient:
         rng: random.Random | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        if not base_url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
-            raise ValueError("LLM endpoint must use HTTPS outside loopback")
+        validate_endpoint(base_url)
         if not 1 <= concurrency <= 8:
             raise ValueError("Hosted concurrency must be between 1 and 8")
         self._url = base_url.rstrip("/") + "/messages"
@@ -793,7 +828,7 @@ class AnthropicClient:
                 except (httpx.TransportError, ValueError) as exc:
                     error = type(exc).__name__
                 wait = max(delay or 0.0, self._rng.uniform(0, min(30.0, 2.0**attempt)))
-                if time.perf_counter() + wait >= deadline:
+                if attempt >= self._max_attempts or time.perf_counter() + wait >= deadline:
                     break
                 await asyncio.sleep(wait)
             return Completion(
@@ -847,6 +882,16 @@ def make_reader(arm: Arm, environ: Mapping[str, str]) -> Reader:
     )
 
 
+def endpoint_digest(arm: Arm, environ: Mapping[str, str] | None) -> str | None:
+    """SHA-256 of the resolved base URL (never stored in clear); None when unknown."""
+    if arm.provider == "replay-gold" or environ is None:
+        return None
+    base_url = environ.get(arm.base_url_env or "", "")
+    if not base_url and arm.provider == "anthropic":
+        base_url = ANTHROPIC_DEFAULT_BASE_URL
+    return hashlib.sha256(base_url.rstrip("/").encode()).hexdigest() if base_url else None
+
+
 def replay_gold(task: Task, blocks: Sequence[Block]) -> Completion:
     """Gold answer citing the gold blocks: an offline pipeline check (fixture)."""
     item = task.item
@@ -871,7 +916,9 @@ def cache_key(dataset_version: str, item_id: str, arm_fingerprint: str) -> str:
 class Checkpoint:
     """Append-only JSONL of responses; the last record per key wins on reload."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, repair: bool = True) -> None:
+        """``repair=False`` (dry runs, re-scoring) ignores a torn last line without
+        touching the file, which a concurrent run may still be writing."""
         self.path = path
         self.records: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()
@@ -879,7 +926,7 @@ class Checkpoint:
             return
         data = path.read_bytes()
         complete = data.rfind(b"\n") + 1
-        if complete < len(data):
+        if complete < len(data) and repair:
             # A write interrupted mid-line: drop the fragment (that call is re-made) so the
             # next append starts on a fresh line instead of corrupting the file.
             with path.open("r+b") as stream:
@@ -918,20 +965,54 @@ class Execution:
     retried_failures: dict[str, int] = field(default_factory=dict)
 
 
-def planned_calls(
-    config: MatrixConfig, dataset: DatasetSplit, tasks: Sequence[Task], checkpoint: Checkpoint
-) -> dict[str, int]:
-    """New (uncached) network calls per arm; replay-gold arms make none."""
+@dataclass(frozen=True)
+class Prepared:
+    blocks: list[Block]
+    retrieval_ms: float
+    messages_sha256: str
+
+
+async def plan_run(
+    config: MatrixConfig,
+    dataset: DatasetSplit,
+    tasks: Sequence[Task],
+    checkpoint: Checkpoint,
+    contexts: ContextBuilder,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[dict[str, int], dict[tuple[str, str], Prepared]]:
+    """Build every context and verify the checkpoint before anything is spent.
+
+    Returns new (uncached) network calls per arm (replay-gold arms make none) and the
+    prepared contexts. A cached response whose prompt digest or endpoint differs
+    from this run's stops the run here, not after paid calls have started.
+    """
     plan: dict[str, int] = {}
+    prepared: dict[tuple[str, str], Prepared] = {}
     for arm in config.arms:
         fingerprint = arm.fingerprint()
+        endpoint = endpoint_digest(arm, environ)
         count = 0
         for task in tasks:
+            blocks, retrieval_ms = await contexts.build(task, arm.profile)
+            digest = messages_sha256(build_messages(task.item, blocks))
+            prepared[(arm.label, task.id)] = Prepared(blocks, retrieval_ms, digest)
             record = checkpoint.records.get(cache_key(dataset.version, task.id, fingerprint))
+            if record is not None:
+                if record.get("messages_sha256") != digest:
+                    raise ValueError(
+                        f"Checkpoint prompt mismatch for {arm.label}/{task.id} (seed, groups "
+                        "or corpus changed); use a new run directory"
+                    )
+                stored = record.get("endpoint_sha256")
+                if endpoint is not None and stored is not None and stored != endpoint:
+                    raise ValueError(
+                        f"Checkpoint endpoint mismatch for {arm.label}; cached responses came "
+                        "from another endpoint; use a new run directory"
+                    )
             if record is None or (config.retry_failed and record.get("error")):
                 count += 1
         plan[arm.label] = 0 if arm.provider == "replay-gold" else count
-    return plan
+    return plan, prepared
 
 
 async def _run_arm(
@@ -939,27 +1020,27 @@ async def _run_arm(
     reader: Reader | None,
     tasks: Sequence[Task],
     dataset: DatasetSplit,
-    contexts: ContextBuilder,
+    prepared: Mapping[tuple[str, str], Prepared],
     checkpoint: Checkpoint,
     config: MatrixConfig,
     execution: Execution,
+    endpoint: str | None,
 ) -> None:
     fingerprint = arm.fingerprint()
     generation = arm.generation()
-    profile = arm.profile
     semaphore = asyncio.Semaphore(arm.concurrency)
 
     async def one(task: Task) -> None:
-        blocks, retrieval_ms = await contexts.build(task, profile)
+        context = prepared[(arm.label, task.id)]
+        blocks, retrieval_ms, digest = (
+            context.blocks,
+            context.retrieval_ms,
+            context.messages_sha256,
+        )
         messages = build_messages(task.item, blocks)
-        digest = messages_sha256(messages)
         key = cache_key(dataset.version, task.id, fingerprint)
         previous = checkpoint.records.get(key)
         if previous is not None:
-            if previous["messages_sha256"] != digest:
-                raise ValueError(
-                    f"Checkpoint prompt mismatch for {arm.label}/{task.id}; start a new run dir"
-                )
             if not (config.retry_failed and previous.get("error")):
                 execution.reused[arm.label] = execution.reused.get(arm.label, 0) + 1
                 return
@@ -982,6 +1063,7 @@ async def _run_arm(
                 "arm": arm.label,
                 "arm_fingerprint": fingerprint,
                 "messages_sha256": digest,
+                "endpoint_sha256": endpoint,
                 "context_document_ids": [block.document_id for block in blocks],
                 "response_tail": completion.text[-RESPONSE_TAIL_CHARS:],
                 "finish_reason": completion.finish_reason,
@@ -998,7 +1080,10 @@ async def _run_arm(
         )
         execution.new_calls[arm.label] = execution.new_calls.get(arm.label, 0) + 1
 
-    await asyncio.gather(*(one(task) for task in tasks))
+    # A TaskGroup cancels in-flight calls of this arm if one task raises.
+    async with asyncio.TaskGroup() as group:
+        for task in tasks:
+            group.create_task(one(task))
 
 
 def check_split(dataset: DatasetSplit, allow_test: bool) -> None:
@@ -1025,7 +1110,8 @@ async def run_matrix(
     if not tasks:
         raise ValueError("No tasks to evaluate")
     checkpoint = Checkpoint(run_dir / "responses.jsonl")
-    plan = planned_calls(config, dataset, tasks, checkpoint)
+    contexts = ContextBuilder(dataset, config.principal_groups, config.seed)
+    plan, prepared = await plan_run(config, dataset, tasks, checkpoint, contexts, environ)
     if max_new_calls is not None and sum(plan.values()) > max_new_calls:
         raise ValueError(
             f"Run needs {sum(plan.values())} new calls, above the cap of {max_new_calls}"
@@ -1036,27 +1122,26 @@ async def run_matrix(
             await pending
     factory = reader_factory or (lambda arm: make_reader(arm, environ or {}))
     readers: dict[str, Reader | None] = {}
-    contexts = ContextBuilder(dataset, config.principal_groups, config.seed)
     execution = Execution()
     try:
         for arm in config.arms:
             needs_reader = arm.provider != "replay-gold" and plan[arm.label] > 0
             readers[arm.label] = factory(arm) if needs_reader else None
-        await asyncio.gather(
-            *(
-                _run_arm(
-                    arm,
-                    readers[arm.label],
-                    tasks,
-                    dataset,
-                    contexts,
-                    checkpoint,
-                    config,
-                    execution,
+        async with asyncio.TaskGroup() as group:
+            for arm in config.arms:
+                group.create_task(
+                    _run_arm(
+                        arm,
+                        readers[arm.label],
+                        tasks,
+                        dataset,
+                        prepared,
+                        checkpoint,
+                        config,
+                        execution,
+                        endpoint_digest(arm, environ),
+                    )
                 )
-                for arm in config.arms
-            )
-        )
     finally:
         for reader in readers.values():
             if reader is not None:
@@ -1092,7 +1177,12 @@ def score_answer(parsed: StructuredAnswer, item: QAItem, rel_tol: float) -> tupl
             return False, False
         stated = item.metadata.get("answer_text")
         stated_text = stated if isinstance(stated, str) and stated else item.answer
-        if _percent_units(item):
+        stated_value = parse_numeric_answer(stated_text) if "%" in stated_text else None
+        if stated_value is not None and math.isclose(stated_value, gold, rel_tol=0.01):
+            # FinQA sometimes executes percent programs on the percent scale (exe_ans
+            # 14.1 for "14.1%"); compare on the ratio scale like every other percent.
+            gold /= 100
+        elif _percent_units(item):
             gold /= 100
             stated_text = item.answer if "%" in item.answer else f"{item.answer}%"
         result = score(parsed, gold, stated_text, rel_tol=rel_tol)
@@ -1288,8 +1378,12 @@ def paired_deltas(
 def pareto_front(summaries: Mapping[str, Mapping[str, Any]]) -> list[str]:
     """Arms not dominated on (exact up, p50 latency down, cost per 1k down).
 
-    Cost joins the comparison only when both arms are priced.
+    Cost joins the comparison only when both arms are priced. Fixture (replay-gold)
+    arms are excluded whenever a measured arm exists: gold replay would dominate.
     """
+    measured = [label for label, s in summaries.items() if s.get("evidence") != "fixture"]
+    if measured and len(measured) < len(summaries):
+        summaries = {label: summaries[label] for label in measured}
 
     def point(label: str) -> tuple[float, float, float | None]:
         summary = summaries[label]

@@ -94,6 +94,10 @@ def test_clean_dataset_passes_and_report_has_no_text() -> None:
         ("12 and 13", None),
         ("", None),
         ("nan", None),
+        ("-$5", -5.0),
+        ("−$1,234", -1234.0),
+        ("(−$5)", -5.0),
+        ("$ (5)", -5.0),
     ],
 )
 def test_parse_numeric_answer(answer: str, expected: float | None) -> None:
@@ -262,6 +266,11 @@ def test_finqa_connector_maps_pages_and_keeps_stated_precision() -> None:
     assert dev.metadata["answer_text"] == "20%"
     assert dev.metadata["unknown_gold_units"] == 1
     assert dev.license == "MIT"
+    # The dropped unknown gold key is still reported by the audit.
+    assert (
+        "finqa/dev/d-1"
+        in audit(documents, items, today=TODAY)["checks"]["missing_gold_units"]["examples"]
+    )
     report = audit(documents, items, today=TODAY)
     # Same question on the same page in train and dev is exact cross-split leakage.
     assert report["checks"]["cross_split_exact_question"]["count"] == 1

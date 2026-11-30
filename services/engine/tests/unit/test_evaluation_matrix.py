@@ -586,8 +586,8 @@ def test_paired_deltas_pareto_cost_and_markdown(dataset_dir: Path, tmp_path: Pat
     # cheap: ACME, GAMMA, DELTA right; BETA wrong; percent item wrong (no % sign).
     assert delta["delta"] == pytest.approx(-0.4)
     assert delta["significant"] in {True, False}
-    # gold dominates on accuracy and latency; cost is compared only between priced arms.
-    assert "gold" in artifact["pareto_front"] and "dear" not in artifact["pareto_front"]
+    # Fixture arms never sit on the front beside measured arms; dear is dominated by cheap.
+    assert artifact["pareto_front"] == ["cheap"]
     json_path, markdown_path = matrix.write_outputs(artifact, tmp_path / "run")
     markdown = markdown_path.read_text()
     assert "| `cheap` | measured | vllm / m |" in markdown
@@ -863,3 +863,134 @@ def test_cli_audit_exit_code(
     write_jsonl(clean / "documents.jsonl", documents)
     write_jsonl(clean / "questions.jsonl", [_item(1, "ACME", "dev", 100)])
     assert matrix_cli.main(["audit", "--dataset", "tatqa", "--dataset-dir", str(clean)]) == 0
+
+
+# --- Regression tests from review -------------------------------------------------------
+
+
+def test_held_out_guard_is_case_insensitive_and_finqa_splits_are_fixed(tmp_path: Path) -> None:
+    held = matrix.DatasetSplit("x", "Test", "v", {}, [], {})
+    with pytest.raises(matrix.HeldOutSplitError):
+        matrix.check_split(held, allow_test=False)
+    with pytest.raises(ValueError, match="FinQA splits"):
+        matrix.load_dataset("finqa", "Test", dataset_dir=tmp_path)
+
+
+def test_arms_file_cannot_unseal_test_or_retry(tmp_path: Path) -> None:
+    for flag in ("allow_test", "retry_failed"):
+        path = tmp_path / f"{flag}.json"
+        path.write_text(
+            json.dumps(
+                {flag: True, "arms": [{"label": "g", "provider": "replay-gold", "model": "g"}]}
+            )
+        )
+        with pytest.raises(ValueError, match="command line"):
+            matrix.load_config(path)
+
+
+def test_prompt_drift_is_detected_before_any_call(dataset_dir: Path, tmp_path: Path) -> None:
+    data = dataset(dataset_dir)
+    arm = Arm(label="m", provider="vllm", model="m", retrieval_profile="oracle+2")
+    run(MatrixConfig(arms=[arm], seed=1), data, tmp_path / "run")
+    readers = {"m": FakeReader()}
+    plans: list[dict[str, int]] = []
+    with pytest.raises(ValueError, match="prompt mismatch"):
+        run(MatrixConfig(arms=[arm], seed=2), data, tmp_path / "run", readers, on_plan=plans.append)
+    assert plans == [] and readers["m"].calls == []
+
+
+def test_endpoint_change_refuses_cached_responses(dataset_dir: Path, tmp_path: Path) -> None:
+    data = dataset(dataset_dir)
+    arm = Arm(label="m", provider="vllm", model="m")
+    first = {"LEDGER_LLM_SERVE_URL": "https://a.modal.run/v1"}
+    run(MatrixConfig(arms=[arm]), data, tmp_path / "run", environ=first)
+    record = json.loads((tmp_path / "run" / "responses.jsonl").read_text().splitlines()[0])
+    assert record["endpoint_sha256"] and "a.modal.run" not in json.dumps(record)
+    run(MatrixConfig(arms=[arm]), data, tmp_path / "run", environ=first)  # same: reused
+    with pytest.raises(ValueError, match="endpoint mismatch"):
+        run(
+            MatrixConfig(arms=[arm]),
+            data,
+            tmp_path / "run",
+            environ={"LEDGER_LLM_SERVE_URL": "https://b.modal.run/v1"},
+        )
+
+
+def test_dataset_version_ignores_other_splits(dataset_dir: Path) -> None:
+    before = dataset(dataset_dir).version
+    path = dataset_dir / "questions.jsonl"
+    path.write_text(path.read_text() + _item(77, "ACME", "train", 100).model_dump_json() + "\n")
+    assert dataset(dataset_dir).version == before
+
+
+def test_load_dataset_rejects_duplicate_ids_and_missing_gold(dataset_dir: Path) -> None:
+    path = dataset_dir / "questions.jsonl"
+    original = path.read_text()
+    path.write_text(original + _item(0, "ACME", "dev", 100).model_dump_json() + "\n")
+    with pytest.raises(ValueError, match="unique"):
+        dataset(dataset_dir)
+    missing = _item(50, "ACME", "dev", 1, gold_document_ids=["nowhere"], gold_unit_ids=[])
+    path.write_text(original + missing.model_dump_json() + "\n")
+    with pytest.raises(ValueError, match="absent"):
+        dataset(dataset_dir)
+
+
+def test_clusters_follow_the_source_filing() -> None:
+    fb = _item(1, "ACME", "open_source", 1, metadata={"doc_name": "ACME_2019_10K"})
+    assert matrix.cluster_of(fb) == "ACME_2019_10K"
+    turn = _item(2, "ACME", "dev", 1, metadata={"conversation_id": "c1"})
+    assert matrix.cluster_of(turn) == "bench/acme"
+    assert matrix.cluster_of(_item(3, "ACME", "dev", 1, metadata={"cluster": "r"})) == "r"
+
+
+def test_finqa_percent_scale_gold_is_scored_on_ratio_scale() -> None:
+    item = _item(
+        1, "ACME", "dev", 0, answer="14.1", answer_type="number", metadata={"answer_text": "14.1%"}
+    )
+    assert matrix.score_answer(parse_structured("ANSWER: 14.1%"), item, 0.01) == (True, True)
+    ratio = _item(
+        2, "ACME", "dev", 0, answer="0.141", answer_type="number", metadata={"answer_text": "14.1%"}
+    )
+    assert matrix.score_answer(parse_structured("ANSWER: 14.1%"), ratio, 0.01) == (True, True)
+
+
+def test_anthropic_rejects_temperature_with_top_p_and_bad_loopback() -> None:
+    with pytest.raises(ValidationError, match="not both"):
+        Arm(label="a", provider="anthropic", model="m", temperature=0.0, top_p=0.9)
+    with pytest.raises(ValueError, match="HTTPS"):
+        AnthropicClient("http://localhost.evil.test/v1", "k")
+    client = AnthropicClient("http://localhost:8080/v1", "k")
+    asyncio.run(client.close())
+
+
+def test_anthropic_gives_up_without_waiting_after_last_attempt() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(529, headers={"retry-after": "60"})
+
+    async def call() -> Completion:
+        client = AnthropicClient(
+            "https://a.test/v1", "k", max_attempts=1, transport=httpx.MockTransport(handler)
+        )
+        try:
+            return await asyncio.wait_for(
+                client.complete(GenerationConfig(model="m"), [{"role": "user", "content": "q"}]),
+                timeout=5,
+            )
+        finally:
+            await client.close()
+
+    result = asyncio.run(call())
+    assert result.error == "http_529" and calls == 1
+
+
+def test_read_only_checkpoint_does_not_truncate(tmp_path: Path) -> None:
+    path = tmp_path / "responses.jsonl"
+    path.write_text('{"key": "a"}\n{"key": "b"')
+    assert set(Checkpoint(path, repair=False).records) == {"a"}
+    assert path.read_text().endswith('{"key": "b"')
+    Checkpoint(path)
+    assert path.read_text() == '{"key": "a"}\n'
