@@ -98,5 +98,14 @@ def make_retriever(settings: Settings) -> Retriever:
     if settings.reranker_url:
         from ledger_rag.retrieval.reranking import RerankingRetriever
 
-        return RerankingRetriever(store, settings)
+        store = RerankingRetriever(store, settings)
+    if settings.table_boost_enabled:
+        # Outermost: it only reorders, and keeps each hit's own (reranker) score.
+        from ledger_rag.retrieval.table_boost import TableBoostRetriever
+
+        store = TableBoostRetriever(
+            store,
+            candidates=settings.table_boost_candidates,
+            apply_to_voice=settings.table_boost_apply_to_voice,
+        )
     return store

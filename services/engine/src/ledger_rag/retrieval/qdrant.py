@@ -49,6 +49,7 @@ from ledger_rag.core.models import Chunk, Hit, Principal, QueryRequest
 from ledger_rag.core.retry import RetryPolicy, send_with_retries
 from ledger_rag.generation.providers import _endpoint
 from ledger_rag.ingestion.chunking import contextual_text
+from ledger_rag.retrieval import ann
 
 
 class RetrievalError(RuntimeError):
@@ -160,7 +161,9 @@ class QdrantRetriever:
             ["reason"],
             registry=None,
         )
-        self._identity: dict[str, str | int] = {
+        self._ann_profile: ann.AnnProfile | None = None
+        self._ann_params: models.VectorParams | None = None
+        self._identity: dict[str, str | int | float] = {
             "ledger_schema": 2,
             "chunk_text": CHUNK_TEXT[settings.chunk_profile],
             "embedding_model": settings.embedding_model,
@@ -177,17 +180,33 @@ class QdrantRetriever:
             self._identity["chunk_profile"] = settings.chunk_profile
         if settings.chunk_summary_version:
             self._identity["chunk_summary_version"] = settings.chunk_summary_version
+        if settings.qdrant_ann_strategy != "legacy":
+            # Index settings are part of the identity: switching strategy needs an explicit
+            # migration, and readiness only compares, it never rewrites.
+            self._ann_profile = ann.get_profile(settings.qdrant_ann_strategy)
+            self._ann_params = ann.vector_params(
+                self._ann_profile,
+                settings.embedding_dimensions,
+                tenant_partitioned=settings.qdrant_tenant_partitioned,
+                disable_global_graph=settings.qdrant_disable_global_graph,
+            )
+            self._identity.update(
+                ann.ann_identity(self._ann_profile, settings.embedding_dimensions)
+            )
+
+    def _dense_vector_params(self) -> models.VectorParams:
+        if self._ann_params is not None:
+            return self._ann_params
+        return models.VectorParams(
+            size=self._settings.embedding_dimensions,
+            distance=models.Distance.COSINE,
+            on_disk=True if self._settings.qdrant_quantization != "none" else None,
+        )
 
     async def _create_collection(self) -> None:
         created = await self._client.create_collection(
             collection_name=self._collection,
-            vectors_config={
-                "dense": models.VectorParams(
-                    size=self._settings.embedding_dimensions,
-                    distance=models.Distance.COSINE,
-                    on_disk=True if self._settings.qdrant_quantization != "none" else None,
-                )
-            },
+            vectors_config={"dense": self._dense_vector_params()},
             sparse_vectors_config={
                 "sparse": models.SparseVectorParams(modifier=models.Modifier.IDF)
             },
@@ -210,9 +229,7 @@ class QdrantRetriever:
 
     async def _create_payload_indexes(self) -> None:
         indexes: dict[str, models.PayloadSchemaType | models.KeywordIndexParams] = {
-            "tenant_id": models.KeywordIndexParams(
-                type=models.KeywordIndexType.KEYWORD, is_tenant=True
-            ),
+            "tenant_id": ann.tenant_index_schema(),
             "document_id": models.PayloadSchemaType.KEYWORD,
             "allowed_groups": models.PayloadSchemaType.KEYWORD,
             "published_day": models.PayloadSchemaType.INTEGER,
@@ -371,7 +388,14 @@ class QdrantRetriever:
             or any(metadata.get(key) != value for key, value in self._identity.items())
         ):
             raise RetrievalError("Qdrant collection embedding/schema identity is incompatible")
-        if self._settings.qdrant_quantization != "none":
+        if self._ann_params is not None:
+            drift = ann.diff_vector_params(self._ann_params, vectors["dense"])
+            if drift:
+                raise RetrievalError(
+                    f"Qdrant ANN configuration differs ({', '.join(drift)}); "
+                    "provision or migrate the collection explicitly"
+                )
+        elif self._settings.qdrant_quantization != "none":
             quantization = vectors["dense"].quantization_config
             if quantization is None:
                 quantization = info.config.quantization_config
@@ -743,27 +767,49 @@ class QdrantRetriever:
         prefetch: list[models.Prefetch] = []
         if fusion in {"hybrid", "dense"}:
             dense = (await self._embed([self._settings.embedding_query_prefix + query.question]))[0]
-            params = models.SearchParams(
-                quantization=models.QuantizationSearchParams(
-                    ignore=self._settings.qdrant_quantization == "none",
-                    rescore=True,
-                    oversampling=self._settings.qdrant_oversampling,
+            if self._ann_profile is not None:
+                prefetch.append(
+                    ann.dense_prefetch(
+                        dense,
+                        query_filter=query_filter,
+                        tenant_id=principal.tenant_id,
+                        profile=self._ann_profile,
+                        limit=limit,
+                    )
                 )
-            )
-            prefetch.append(
-                models.Prefetch(
-                    query=dense, using="dense", filter=query_filter, limit=limit, params=params
+            else:
+                params = models.SearchParams(
+                    quantization=models.QuantizationSearchParams(
+                        ignore=self._settings.qdrant_quantization == "none",
+                        rescore=True,
+                        oversampling=self._settings.qdrant_oversampling,
+                    )
                 )
-            )
+                prefetch.append(
+                    models.Prefetch(
+                        query=dense, using="dense", filter=query_filter, limit=limit, params=params
+                    )
+                )
         if fusion in {"hybrid", "sparse"}:
-            prefetch.append(
-                models.Prefetch(
-                    query=_sparse(query.question, document=False),
-                    using="sparse",
-                    filter=query_filter,
-                    limit=limit,
+            sparse = _sparse(query.question, document=False)
+            if self._ann_profile is not None:
+                prefetch.append(
+                    ann.sparse_prefetch(
+                        sparse,
+                        query_filter=query_filter,
+                        tenant_id=principal.tenant_id,
+                        limit=limit,
+                    )
                 )
-            )
+            else:
+                prefetch.append(
+                    models.Prefetch(query=sparse, using="sparse", filter=query_filter, limit=limit)
+                )
+        fusion_query: models.FusionQuery | models.RrfQuery = (
+            ann.fusion_query(self._settings.qdrant_fusion_method)
+            if self._ann_profile is not None
+            else models.FusionQuery(fusion=models.Fusion.RRF)
+        )
         hits: list[Hit] = []
         rejected: Counter[str] = Counter()
         offset = 0
@@ -774,7 +820,7 @@ class QdrantRetriever:
             result = await self._client.query_points(
                 self._collection,
                 prefetch=prefetch,
-                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                query=fusion_query,
                 query_filter=query_filter,
                 limit=page,
                 offset=offset,
