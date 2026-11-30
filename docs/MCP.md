@@ -14,8 +14,9 @@ execution, voice or answer generation.
 2. `lookup_company_facts`: the existing bounded SEC schema plus optional `as_of`.
 3. `lookup_macro_series`: the existing bounded FRED schema plus optional `as_of`.
 
-Every HTTP request authenticates independently, spends one token from the chat
-quota and then requires `reader`. The verified principal is carried in request-local context; no mutable user/session
+Every HTTP request authenticates independently, requires `reader` and only then
+spends one token from the chat quota
+([request gate](../services/engine/src/ledger_rag/mcp_adapter/server.py#L265-L346)). The verified principal is carried in request-local context; no mutable user/session
 state is reused. Search accepts no tenant, role or ACL override: authenticated
 tenant and group filters apply before retrieval, and returned evidence is
 checked again. External calls additionally enforce the external group/tenant
@@ -25,8 +26,8 @@ and cannot extend beyond today.
 
 When `LEDGER_PII_MODE` is not `off`, `search_evidence` screens its question:
 `redact` rewrites it and `block` returns `isError=true`. With
-`LEDGER_PII_SCAN_RESPONSES` (default true), it also redacts citation titles and
-quotes, and `block` drops flagged citations. With `LEDGER_AUDIT_LOG_PATH` set, it
+`LEDGER_PII_SCAN_RESPONSES` (default true), it also redacts citation titles,
+quotes and sources, and `block` drops flagged citations. With `LEDGER_AUDIT_LOG_PATH` set, it
 writes a `query` audit record (channel `mcp`) before it returns citations; a failed
 write returns the fixed service error. The SEC and FRED tools are not PII-screened
 or audited ([search handler](../services/engine/src/ledger_rag/mcp_adapter/server.py#L117-L174)).
@@ -69,8 +70,9 @@ if a browser client needs it.
 ## Limits and errors
 
 HTTP requests share the REST API's per-principal and per-tenant chat token
-buckets and its concurrency slots. Authentication, quota and role rejections
-write bounded audit records, as on the REST routes.
+buckets and its concurrency slots. Authentication, role and quota rejections
+write bounded audit records through the same `FailureAuditGate` as the REST routes
+([FailureAuditGate](../services/engine/src/ledger_rag/security/boundary.py#L114-L180)).
 Tool work uses the query deadline and external provider budgets, breakers,
 response limits and rate limits. MCP body size is limited to 64 KiB; serialized
 tool results are bounded to the backend's 900,000-byte UTF-8 response limit.

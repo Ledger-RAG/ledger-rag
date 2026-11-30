@@ -50,6 +50,7 @@ from ledger_rag.security.boundary import (
     audit_evidence,
     audit_query,
     authenticate_audited,
+    flush_failures,
     make_audit_logger,
     make_redactor,
     record_failure,
@@ -202,6 +203,11 @@ def create_app(
                     app.state.mcp = adapter
                     await stack.enter_async_context(adapter.manager.run())
                 yield
+            # Suppressed rejection counts are written before the process exits.
+            try:
+                await flush_failures(audit, app.state.runtime.failure_gate, everything=True)
+            except AuditWriteError:
+                logger.error("audit_write_failure", phase="shutdown")
         finally:
             if service is not None:
                 await service.close()
@@ -243,8 +249,18 @@ def create_app(
                 request_id=request_id,
                 gate=state.failure_gate,
             )
-            # Admission before the role check: a caller without the role still spends its
-            # quota, so repeated 403s are throttled like any other request.
+            # Role before quota: a caller without the role must not spend the role's
+            # tenant-wide bucket. Its rejections are bounded by the failure-audit gate.
+            if role not in principal.roles:
+                await record_failure(
+                    state.audit,
+                    state.failure_gate,
+                    AuditEventType.AUTH_FAILURE,
+                    outcome="missing_role",
+                    principal=principal,
+                    request_id=request_id,
+                )
+                raise HTTPException(403, f"{role} role required")
             decision = await state.limiter.acquire(bucket, principal.tenant_id, principal.subject)
             request.state.rate_limit_headers = decision.headers()
             if not decision.allowed:
@@ -258,16 +274,6 @@ def create_app(
                     decisions={"bucket": decision.bucket.value, "scope": decision.scope},
                 )
                 decision.raise_if_denied()
-            if role not in principal.roles:
-                await record_failure(
-                    state.audit,
-                    state.failure_gate,
-                    AuditEventType.AUTH_FAILURE,
-                    outcome="missing_role",
-                    principal=principal,
-                    request_id=request_id,
-                )
-                raise HTTPException(403, f"{role} role required")
             return principal
 
         return dependency
@@ -398,13 +404,16 @@ def create_app(
     async def screen_documents(
         state: Runtime, documents: list[Document], principal: Principal, request: Request
     ) -> list[Document]:
-        """Redact title and text (or, in block mode, reject the whole batch) before chunking
+        """Redact title, text and source (or, in block mode, reject the whole batch) before chunking
         and embedding. Redacted documents are validated again: placeholders can outgrow a
         bound, and that is a client error, not a silently truncated document."""
         pii = state.pii
         if pii is None or pii.policy.mode is PiiMode.OFF:
             return documents
-        screens = [(pii.process(doc.title), pii.process(doc.text)) for doc in documents]
+        screens = [
+            (pii.process(doc.title), pii.process(doc.text), pii.process(doc.source))
+            for doc in documents
+        ]
         totals: dict[str, int] = {}
         flagged: list[str] = []
         blocked = False
@@ -423,11 +432,16 @@ def create_app(
             try:
                 redacted = [
                     Document.model_validate(
-                        {**doc.model_dump(), "title": title.text, "text": text.text}
+                        {
+                            **doc.model_dump(),
+                            "title": title.text,
+                            "text": text.text,
+                            "source": source.text,
+                        }
                     )
-                    if title.total or text.total
+                    if title.total or text.total or source.total
                     else doc
-                    for doc, (title, text) in zip(documents, screens, strict=True)
+                    for doc, (title, text, source) in zip(documents, screens, strict=True)
                 ]
             except ValidationError:
                 redacted = []

@@ -105,6 +105,17 @@ async def _authenticate(state: "Runtime", authorization: str) -> Principal:
         principal = await authenticate_audited(
             state.auth, state.audit, authorization, request_id=None, gate=state.failure_gate
         )
+        if "reader" not in principal.roles:
+            await record_failure(
+                state.audit,
+                state.failure_gate,
+                AuditEventType.AUTH_FAILURE,
+                outcome="missing_role",
+                principal=principal,
+                request_id=None,
+                decisions={"channel": "voice"},
+            )
+            raise _Reject(status.WS_1008_POLICY_VIOLATION, "reader role required", "forbidden")
         decision = await state.limiter.acquire(Bucket.VOICE, principal.tenant_id, principal.subject)
         if not decision.allowed:
             await record_failure(
@@ -117,17 +128,6 @@ async def _authenticate(state: "Runtime", authorization: str) -> Principal:
                 decisions={"bucket": decision.bucket.value, "scope": decision.scope},
             )
         decision.raise_if_denied()
-        if "reader" not in principal.roles:
-            await record_failure(
-                state.audit,
-                state.failure_gate,
-                AuditEventType.AUTH_FAILURE,
-                outcome="missing_role",
-                principal=principal,
-                request_id=None,
-                decisions={"channel": "voice"},
-            )
-            raise _Reject(status.WS_1008_POLICY_VIOLATION, "reader role required", "forbidden")
     except AuditWriteError:
         # The audit log is down: fail closed with the same controlled close as an outage.
         raise _Reject(

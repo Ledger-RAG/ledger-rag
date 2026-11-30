@@ -454,6 +454,26 @@ def test_w1_redact_mode_rewrites_citation_titles_and_quotes(document: Document) 
     assert "[REDACTED:EMAIL]" in evidence["citations"][0]["quote"]
 
 
+def test_w1_citation_source_is_screened_at_ingest_and_on_egress(document: Document) -> None:
+    sourced = document.model_copy(update={"id": "doc-src", "source": f"mailto:{EMAIL}"})
+    seeded = seeded_store(document.model_copy(update={"source": f"mailto:{EMAIL}"}))
+    provider = FakeProvider([{"content": "Revenue was 120 in 2024 [C1]."}] * 4)
+    blocked = create_app(make_settings(pii_mode="block"), seeded, provider)
+    with TestClient(blocked) as client:
+        ingest = client.post(
+            "/v1/documents", json={"documents": [sourced.model_dump(mode="json")]}, headers=AUTH
+        )
+        rest = client.post("/v1/query", json={"question": "Revenue"}, headers=AUTH)
+    assert ingest.status_code == 400 and rest.json()["abstained"]
+    assert EMAIL not in rest.text
+    redacting = create_app(make_settings(pii_mode="redact"), seeded, provider)
+    with TestClient(redacting) as client:
+        stream = client.post("/v1/query/stream", json={"question": "Revenue"}, headers=AUTH)
+        rest = client.post("/v1/query", json={"question": "Revenue"}, headers=AUTH)
+    assert EMAIL not in stream.text and EMAIL not in rest.text
+    assert rest.json()["citations"][0]["source"] == "mailto:[REDACTED:EMAIL]"
+
+
 def test_w2_verification_diagnostics_do_not_restore_redacted_values(document: Document) -> None:
     card = "4111 1111 1111 1111"
     provider = FakeProvider([{"content": f"Revenue was 120 in 2024 [C1]. Card {card}."}])
@@ -468,34 +488,74 @@ def test_w2_verification_diagnostics_do_not_restore_redacted_values(document: Do
     assert "4111" not in response.text and "1111" not in response.text
 
 
-def test_w5_rejected_role_traffic_spends_quota_and_bounds_audit_writes(
+def test_w5_role_rejections_never_drain_the_role_quota_and_audit_is_bounded(
     tmp_path: Path, document: Document
 ) -> None:
     path = tmp_path / "audit.jsonl"
-    settings = make_settings(rate_limit_admin_principal_per_minute=3)
-    app = create_app(settings, seeded_store(document), FakeProvider([]), audit=file_logger(path))
+    app = create_app(
+        make_settings(), seeded_store(document), FakeProvider([]), audit=file_logger(path)
+    )
+
+    from fastapi import HTTPException
 
     from ledger_rag.core.models import Principal
+    from ledger_rag.security.auth import Authenticator
 
-    class ReaderOnly:
+    real: Authenticator | None = None
+
+    class Mixed:
         async def authenticate(self, authorization: str | None) -> Principal:
             if not authorization:
-                from fastapi import HTTPException
-
                 raise HTTPException(401, "missing")
-            return Principal(subject="reader-only", tenant_id="demo", roles=["reader"])
+            if authorization.startswith("Bearer reader-"):
+                return Principal(subject=authorization[7:], tenant_id="demo", roles=["reader"])
+            assert real is not None
+            return await real.authenticate(authorization)
 
     with TestClient(app) as client:
-        app.state.runtime.auth = ReaderOnly()
-        codes = [client.get("/metrics", headers=AUTH).status_code for _ in range(40)]
+        real = app.state.runtime.auth
+        app.state.runtime.auth = Mixed()
+        readers = [
+            client.get("/metrics", headers={"Authorization": f"Bearer reader-{n}"}).status_code
+            for n in range(4)
+            for _ in range(40)
+        ]
         anonymous = [client.get("/metrics").status_code for _ in range(40)]
-    # The quota applies before the role check: three 403s, then 429s.
-    assert codes[:3] == [403, 403, 403] and set(codes[3:]) == {429}
-    assert set(anonymous) == {401}
+        # The tenant's real admin is not throttled by other principals' role failures.
+        admin = client.get("/metrics", headers=AUTH)
+    assert set(readers) == {403} and set(anonymous) == {401}
+    assert admin.status_code == 200
     entries = audit_lines(path)
-    # Durable failure records are bounded per outcome and scope, not one per request.
-    assert len(entries) <= 3 * 10
+    # Durable failure records are bounded per key (10 each for 4 readers and anonymous);
+    # the rest are counted, and the counts are written as summaries at shutdown.
+    summaries = [e for e in entries if e["decisions"].get("summary") == "window"]
+    assert len(entries) - len(summaries) == 5 * 10
+    assert sum(e["decisions"]["suppressed"] for e in summaries) == 4 * 30 + 30
     assert verify_audit_file(path, hmac_key=HMAC_KEY.encode()).valid
+
+
+async def test_w5_failure_gate_keeps_suppressed_counts_until_written() -> None:
+    from ledger_rag.observability.audit import AuditEventType
+    from ledger_rag.security.boundary import FailureAuditGate, flush_failures, record_failure
+
+    sink = FlakySink()
+    audit = AuditLogger(sink)
+    gate = FailureAuditGate(per_window=2, window_seconds=0.05)
+    for _ in range(10):
+        await record_failure(
+            audit, gate, AuditEventType.AUTH_FAILURE, outcome="invalid_credentials", request_id=None
+        )
+    assert len(sink.lines) == 2  # bounded
+    # A failed summary write keeps the count for the next attempt.
+    sink.failing = True
+    with pytest.raises(AuditWriteError):
+        await flush_failures(audit, gate, everything=True)
+    sink.failing = False
+    await flush_failures(audit, gate, everything=True)
+    summary = json.loads(sink.lines[-1])
+    assert summary["decisions"] == {"suppressed": 8, "summary": "window"}
+    await flush_failures(audit, gate, everything=True)
+    assert len(sink.lines) == 3  # nothing left to report
 
 
 def test_w6_email_shaped_subjects_are_pseudonymized_not_rejected(
@@ -520,7 +580,8 @@ def test_w6_email_shaped_subjects_are_pseudonymized_not_rejected(
         response = client.post("/v1/query", json={"question": "Revenue"}, headers=AUTH)
     assert response.status_code == 200
     assert EMAIL not in path.read_text()
-    assert audit_lines(path)[-1]["subject"].startswith("sha256-")
+    # Keyed: a log reader cannot confirm a guessed subject by hashing it.
+    assert audit_lines(path)[-1]["subject"].startswith("hmac-")
 
 
 def test_w7_redaction_that_outgrows_the_request_contract_is_a_client_error(

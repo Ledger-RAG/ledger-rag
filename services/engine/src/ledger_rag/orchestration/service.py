@@ -363,12 +363,13 @@ class RagService:
         screen = OutboundScreen(pii)
         answer = screen.scan(content)
         screened = [screen.citation(citation) for citation in citations]
-        operands = any(screen.calculation(calculation) for calculation in calculations)
+        # A full pass, not any(): every finding is counted in the audit record.
+        operands = [screen.calculation(calculation) for calculation in calculations]
         if not screen.counts:
             return content, citations, verification
         blocked = (
             screen.blocked
-            or operands
+            or any(operands)
             or any(citation is None for citation in screened)
             or len(answer.text) > MAX_ANSWER_CHARS
         )

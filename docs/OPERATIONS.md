@@ -28,7 +28,7 @@ the synthetic `demo` tenant only.
 it is **not model-token streaming**. `POST /v1/documents` ingests documents as
 admin. The admin-only `PATCH /v1/documents/{id}/acl` and `DELETE /v1/documents/{id}`
 change or erase one tenant document without re-embedding
-([routes](../services/engine/src/ledger_rag/api/app.py#L454-L520)).
+([routes](../services/engine/src/ledger_rag/api/app.py#L468-L534)).
 `/metrics` also requires an admin bearer identity. Health endpoints are
 unauthenticated and must not be exposed beyond a trusted ingress.
 
@@ -373,21 +373,25 @@ always on and adds per-tenant ceilings that the earlier limiter did not have:
   per-principal token buckets separated by `chat`, `voice` and `admin` scopes
   (`LEDGER_RATE_LIMIT_PER_MINUTE`, `LEDGER_RATE_LIMIT_CHAT_TENANT_PER_MINUTE`,
   `LEDGER_RATE_LIMIT_VOICE_*`, `LEDGER_RATE_LIMIT_ADMIN_*`, `LEDGER_RATE_LIMIT_CAPACITY`).
-  A request spends one principal and one tenant token before the role check, so
-  callers without the role are throttled too. An empty bucket returns 429; a full key
-  table returns 503. REST, SSE and MCP spend the `chat` bucket, even for
-  `profile=voice`; only the in-process voice gateway spends `voice`. Rejections write
-  at most 10 audit records per outcome and principal per minute per process; the
-  rest are counted as `suppressed`
-  ([identity](../services/engine/src/ledger_rag/api/app.py#L233-L273),
-  [FailureAuditGate](../services/engine/src/ledger_rag/security/boundary.py#L103-L141)).
+  A request must hold the route's role before it spends one principal and one tenant
+  token, so callers without the role never drain the role's buckets. An empty bucket
+  returns 429; a full key table returns 503. REST, SSE and MCP spend the `chat` bucket, even for
+  `profile=voice`; only the in-process voice gateway spends `voice`. Role, auth and
+  rate-limit rejections write at most 10 audit records per (event, outcome, principal)
+  per 60 s window per process. The rest are counted and written as `summary` records
+  (`suppressed=N`) when the window ends, on key eviction and at API shutdown
+  ([identity](../services/engine/src/ledger_rag/api/app.py#L239-L279),
+  [FailureAuditGate](../services/engine/src/ledger_rag/security/boundary.py#L114-L180),
+  [flush_failures](../services/engine/src/ledger_rag/security/boundary.py#L189-L205)).
   After admission, `RequestMiddleware` emits `X-RateLimit-Limit`,
   `X-RateLimit-Remaining`, `X-RateLimit-Reset` and, on denial, `Retry-After`.
 - **Financial-safe PII policy (`security/pii.py`):** `LEDGER_PII_MODE` (`off`,
   `redact`, `block`), `LEDGER_PII_KINDS`, `LEDGER_PII_ALLOW_EMAIL_DOMAINS`,
   `LEDGER_PII_SCAN_RESPONSES`. Applied at query ingress (REST, SSE, MCP, voice),
-  document ingestion (`POST /v1/documents`; the corpus pipeline does not screen), and
-  egress: the SSE `evidence` event, MCP search citations and the final answer. `block`
+  document ingestion (title, text and source of `POST /v1/documents`; the corpus
+  pipeline does not screen), and egress: the SSE `evidence` event, MCP search citations
+  and the final answer. Citation title, quote and source are screened; an external
+  citation whose source would change is withheld. `block`
   drops flagged citations and turns a flagged answer into an abstention, while preserving
   financial figures, percentages, CIKs, CUSIP/ISIN/SEDOL and space-separated table
   numbers. Raw PII values are never logged or echoed.
@@ -397,11 +401,14 @@ always on and adds per-tenant ceilings that the earlier limiter did not have:
   JSONL log (`verify_audit_file`) for `AUTH_FAILURE`, `RATE_LIMITED`, `PII_REDACTION`,
   `QUERY` (an `evidence_disclosed` record before the SSE `evidence` event and one
   before every answer or MCP search result), `DOCUMENT_INGEST`, `ACL_CHANGE` and
-  `DOCUMENT_DELETE`. Admin mutations write a `pending` record before the change and
+  `DOCUMENT_DELETE`. Principal subject, tenant and roles that are not plain tokens are
+  recorded as `hmac-` pseudonyms with the HMAC key, else as `sha256-` digests
+  ([pseudonymize_identifier](../services/engine/src/ledger_rag/observability/audit.py#L123-L136)).
+  Admin mutations write a `pending` record before the change and
   the outcome after it; a missing outcome means the operator must reconcile. Fails
   closed on sink error: REST returns HTTP 500 `"Audit log unavailable"`, SSE sends
   `error`, MCP returns its fixed service error and voice closes the session
-  ([record_mutation](../services/engine/src/ledger_rag/api/app.py#L375-L396)).
+  ([record_mutation](../services/engine/src/ledger_rag/api/app.py#L381-L402)).
 - **Failover LLM router (`generation/router.py`):** Configure
   `LEDGER_LLM_FALLBACK_{PROVIDER,BASE_URL,API_KEY,MODEL,EXTRA_BODY}`,
   `LEDGER_LLM_{PRIMARY,FALLBACK}_{RPM,TPM,RPD}`, and `LEDGER_LLM_BREAKER_*`. Fails

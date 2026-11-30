@@ -71,20 +71,20 @@ lock. It can block queries during replacement. It is not a durable asynchronous
 ingestion API; use [Modal ingestion](INGESTION.md) for bulk builds. The admin-only
 `PATCH /v1/documents/{id}/acl` and `DELETE /v1/documents/{id}` share the same
 admission slot and write lock; they change or erase one tenant document without
-re-embedding ([ingest](../services/engine/src/ledger_rag/api/app.py#L347-L373),
-[ACL update](../services/engine/src/ledger_rag/api/app.py#L454-L492),
-[delete](../services/engine/src/ledger_rag/api/app.py#L494-L520)).
+re-embedding ([ingest](../services/engine/src/ledger_rag/api/app.py#L353-L379),
+[ACL update](../services/engine/src/ledger_rag/api/app.py#L468-L506),
+[delete](../services/engine/src/ledger_rag/api/app.py#L508-L534)).
 With auditing on, each of these routes writes a `pending` audit record before it
 changes the index and the outcome after it, so an audit outage changes nothing
-([record_mutation](../services/engine/src/ledger_rag/api/app.py#L375-L396)).
-With PII screening on, ingestion redacts or rejects document titles and text
-before chunking ([screen_documents](../services/engine/src/ledger_rag/api/app.py#L398-L448)).
+([record_mutation](../services/engine/src/ledger_rag/api/app.py#L381-L402)).
+With PII screening on, ingestion redacts or rejects document titles, text and
+sources before chunking ([screen_documents](../services/engine/src/ledger_rag/api/app.py#L404-L462)).
 The ingest route chunks with the served `LEDGER_CHUNK_PROFILE`, so API writes
 match the collection's index identity. A v3 collection returns 409, because only
 the corpus pipeline produces its cached summaries
-([api_chunks](../services/engine/src/ledger_rag/api/app.py#L76-L86)).
+([api_chunks](../services/engine/src/ledger_rag/api/app.py#L77-L87)).
 Development seed loading uses the same profile and fails startup under v3
-([seed load](../services/engine/src/ledger_rag/api/app.py#L152-L170)).
+([seed load](../services/engine/src/ledger_rag/api/app.py#L153-L171)).
 
 ## 2. Query execution and evidence boundary
 
@@ -98,7 +98,7 @@ sequenceDiagram
     participant Rank as TEI reranker
     participant LLM
     Client->>API: Query and bearer identity
-    API->>API: Verify identity, quota, role and deadline; optional PII screen
+    API->>API: Verify identity, role, quota and deadline; optional PII screen
     API->>RAG: Query with authenticated principal
     RAG->>Search: Dense + lexical candidates with tenant / ACL / date filters
     Search-->>RAG: Authorized evidence
@@ -153,18 +153,25 @@ Sources: [API](../services/engine/src/ledger_rag/api/app.py),
 **Boundary controls on this path.** Each is per process; the rate limiter is always
 on and the others are off by default.
 
-- *Quotas:* a request spends one principal and one tenant token-bucket token before
-  the role check. REST, SSE and MCP use the `chat` bucket; the in-process voice
+- *Quotas:* a request must hold the route's role before it spends one principal and
+  one tenant token-bucket token, so a caller without the role cannot drain the bucket.
+  REST, SSE and MCP use the `chat` bucket; the in-process voice
   gateway uses `voice`; admin routes use `admin`
-  ([ratelimit.py](../services/engine/src/ledger_rag/security/ratelimit.py), [identity](../services/engine/src/ledger_rag/api/app.py#L233-L273)).
+  ([ratelimit.py](../services/engine/src/ledger_rag/security/ratelimit.py), [identity](../services/engine/src/ledger_rag/api/app.py#L239-L279)).
 - *PII:* deterministic regex and checksum detectors screen the question and history
   on the way in, and the SSE evidence, MCP citations and the final answer on the way
-  out. `block` rejects input and withholds output; a withheld answer is an ordinary
-  abstention ([boundary.py](../services/engine/src/ledger_rag/security/boundary.py),
-  [_screen_response](../services/engine/src/ledger_rag/orchestration/service.py#L343-L392)).
+  out. Citation screening covers title, quote and `source`; an external citation
+  whose source would change is withheld. `block` rejects input and withholds output;
+  a withheld answer is an ordinary
+  abstention ([OutboundScreen.citation](../services/engine/src/ledger_rag/security/boundary.py#L363-L383),
+  [_screen_response](../services/engine/src/ledger_rag/orchestration/service.py#L343-L393)).
 - *Audit:* a hash-chained JSONL log records the evidence release before the SSE
   `evidence` event and each answer before it is sent. A failed write releases
   nothing ([audit.py](../services/engine/src/ledger_rag/observability/audit.py)).
+  Principal identifiers that are not plain tokens become `hmac-` pseudonyms with the
+  audit HMAC key, else `sha256-` ([pseudonymize_identifier](../services/engine/src/ledger_rag/observability/audit.py#L123-L136)).
+  `FailureAuditGate` bounds 401, 403 and 429 records and writes the remainder as
+  `summary` counts ([FailureAuditGate](../services/engine/src/ledger_rag/security/boundary.py#L114-L180)).
 - *LLM failover:* with `LEDGER_LLM_FALLBACK_PROVIDER`, a router moves to the fallback
   only for local quota exhaustion, an open breaker or a retryable upstream error.
   Authentication, bad-request and invalid-response errors are not failed over, and

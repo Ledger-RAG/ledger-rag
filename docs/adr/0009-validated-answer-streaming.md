@@ -25,7 +25,7 @@ The same rule keeps chat and voice on one validation path.
 
 | Option | Benefits | Costs and risks | Evidence | Outcome |
 |---|---|---|---|---|
-| Activity and evidence events, then one validated answer | Nothing unvalidated reaches a client or speaker | The client waits for the full draft and validation | [app.py](../../services/engine/src/ledger_rag/api/app.py#L562-L636), [CHAT_API.md](../CHAT_API.md#sse-wire-contract) | Selected |
+| Activity and evidence events, then one validated answer | Nothing unvalidated reaches a client or speaker | The client waits for the full draft and validation | [app.py](../../services/engine/src/ledger_rag/api/app.py#L576-L650), [CHAT_API.md](../CHAT_API.md#sse-wire-contract) | Selected |
 | Raw model token streaming | Lowest time to first visible text | Clients would show or speak text that may later abstain | [AGENTS.md](../../AGENTS.md), [README](../../README.md#what-actually-runs) | Rejected by recorded intent |
 | Validated-sentence streaming as an additive event | Voice could start speech on the first validated sentence | Needs per-sentence validation as a stable contract | [ADR 0006](0006-voice-channel-service.md) | Proposed follow-up; not evaluated |
 
@@ -34,7 +34,7 @@ The same rule keeps chat and voice on one validation path.
 - Clients accept an answer only after `done` ([api.ts](../../services/web/src/api.ts#L57-L162)).
 - Time to first answer text includes generation and validation. No latency measurement for this path was found.
 - An abstention never shows a rejected draft ([service.py](../../services/engine/src/ledger_rag/orchestration/service.py#L310-L315)).
-- With auditing on, the API records the evidence release and the answer before it sends each event. A failed write sends `error` instead ([app.py](../../services/engine/src/ledger_rag/api/app.py#L591-L621)).
+- With auditing on, the API records the evidence release and the answer before it sends each event. A failed write sends `error` instead ([app.py](../../services/engine/src/ledger_rag/api/app.py#L605-L635)).
 
 ## Reversal cost
 
@@ -54,5 +54,5 @@ User-perceived latency is unmeasured.
 
 ## Links
 
-- Implementation: [stream route](../../services/engine/src/ledger_rag/api/app.py#L562-L636).
+- Implementation: [stream route](../../services/engine/src/ledger_rag/api/app.py#L576-L650).
 - Journey: [chat query](../architecture/runtime/chat-query-stream.md).

@@ -48,7 +48,7 @@ Modal batch jobs reuse engine code and write new Qdrant collections.
 | `ledgerctl` | Store, inject and push secrets by a routing manifest | Python standard library, SOPS, age | CLI | [cli.py](../../tools/ledgerctl/src/ledgerctl/cli.py), [secrets.toml](../../config/secrets.toml), [SECRETS.md](../SECRETS.md) |
 | Qdrant | Persist chunks with dense and sparse vectors and access payloads | Qdrant 1.20.0 in Compose; managed cluster otherwise | Qdrant HTTP API | [qdrant.py](../../services/engine/src/ledger_rag/retrieval/qdrant.py), [compose.yaml](../../compose.yaml) |
 | Observability stack | Receive traces and serve metrics, logs, a starter dashboard and alert rules | OpenTelemetry Collector, Prometheus, Tempo, Loki, Grafana | OTLP; Prometheus scrapes the Collector and loads `alerts/*.yml`; Grafana provisions `dashboards/` | [deploy/observability](../../deploy/observability/), [prometheus.yaml](../../deploy/observability/prometheus.yaml), [OPERATIONS.md](../OPERATIONS.md#observability-data-flow) |
-| Audit log (optional) | Hold the hash-chained compliance record of queries, evidence releases, admin changes, PII findings and rejections | JSONL file under a `flock`, optional HMAC key | `LEDGER_AUDIT_LOG_PATH`; `verify_audit_file`. Compose sets no path, so auditing is off there | [audit.py](../../services/engine/src/ledger_rag/observability/audit.py#L1-L29), [make_audit_logger](../../services/engine/src/ledger_rag/security/boundary.py#L63-L70) |
+| Audit log (optional) | Hold the hash-chained compliance record of queries, evidence releases, admin changes, PII findings and rejections | JSONL file under a `flock`, optional HMAC key | `LEDGER_AUDIT_LOG_PATH`; `verify_audit_file`. Compose sets no path, so auditing is off there | [audit.py](../../services/engine/src/ledger_rag/observability/audit.py#L1-L29), [make_audit_logger](../../services/engine/src/ledger_rag/security/boundary.py#L64-L71) |
 
 `contracts/` is a generated artifact, not a running unit ([contracts README](../../contracts/README.md)).
 No owner is recorded for any unit.
@@ -73,7 +73,7 @@ No owner is recorded for any unit.
 
 - The token-bucket rate limiter, admission slots, failure-audit bounds, LLM router state and write coordination are per process.
   More engine replicas need shared quotas and durable coordination ([release gates](../ARCHITECTURE.md#6-release-and-scaling-constraints)).
-- `POST /v1/documents` shares query capacity and can block queries during replacement ([app.py](../../services/engine/src/ledger_rag/api/app.py#L347-L373)).
+- `POST /v1/documents` shares query capacity and can block queries during replacement ([app.py](../../services/engine/src/ledger_rag/api/app.py#L353-L379)).
 
 ## Evidence and gaps
 

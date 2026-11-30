@@ -6,6 +6,7 @@ way out. Audit entries carry kinds, counts, fixed codes and normalized identifie
 matched values, prompts and answers never reach the log (AGENTS.md).
 """
 
+import hashlib
 import re
 import threading
 import time
@@ -100,14 +101,26 @@ def auth_failure_code(error: HTTPException, *, had_credentials: bool = True) -> 
     return None
 
 
+FailureKey = tuple[str, str, str]  # (event type, outcome, scope digest)
+
+
+@dataclass
+class _Window:
+    started: float
+    written: int = 0
+    suppressed: int = 0
+
+
 class FailureAuditGate:
     """Bounds durable audit writes caused by rejected traffic (401/403/429).
 
     Rejections arrive before or without quota, so recording each one would make the audit
-    disk an unbounded sink. Per (outcome, scope) key at most ``per_window`` records are
-    written per window; the rest are counted and reported as ``suppressed`` on the next
-    admitted record, so denials stay accountable without one fsync per request. Keys are
-    LRU-capped. Process-local, like the rate limiter.
+    disk an unbounded sink. Per (event, outcome, scope) key at most ``per_window`` records
+    are written per window; the rest are counted. A count is cleared only after a record
+    carrying it is written: it rides on the key's next record, or on a ``summary`` record
+    once its window has ended (written on the next rejection anywhere), on LRU eviction,
+    and at shutdown (``drain``). Process-local, like the rate limiter; a crash loses only
+    the counts of the current window.
     """
 
     def __init__(
@@ -118,33 +131,78 @@ class FailureAuditGate:
         self.per_window = per_window
         self.window_seconds = window_seconds
         self.max_keys = max_keys
-        self._keys: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
+        self._keys: OrderedDict[FailureKey, _Window] = OrderedDict()
+        self._orphans: dict[FailureKey, int] = {}
         self._lock = threading.Lock()
 
-    def admit(self, outcome: str, scope: str) -> int | None:
-        """Suppressed count to report when this record should be written, else None."""
-        key = (outcome, scope)
+    def admit(self, key: FailureKey) -> int | None:
+        """Pending suppressed count to report with this record, or None to skip writing."""
         now = time.monotonic()
         with self._lock:
-            # [window start, written in window, suppressed since last written record]
-            state = self._keys.pop(key, None) or [now, 0.0, 0.0]
-            if now - state[0] >= self.window_seconds:
-                state[0], state[1] = now, 0.0
-            self._keys[key] = state
+            window = self._keys.pop(key, None) or _Window(now)
+            if now - window.started >= self.window_seconds:
+                window.started, window.written = now, 0
+            self._keys[key] = window
             while len(self._keys) > self.max_keys:
-                self._keys.popitem(last=False)
-            if state[1] >= self.per_window:
-                state[2] += 1
+                evicted, old = self._keys.popitem(last=False)
+                if old.suppressed:
+                    self._orphans[evicted] = self._orphans.get(evicted, 0) + old.suppressed
+            if window.written >= self.per_window:
+                window.suppressed += 1
                 return None
-            state[1] += 1
-            suppressed, state[2] = int(state[2]), 0.0
-            return suppressed
+            window.written += 1
+            return window.suppressed
+
+    def reported(self, key: FailureKey, count: int) -> None:
+        """A record carrying ``count`` suppressed rejections was written."""
+        with self._lock:
+            window = self._keys.get(key)
+            if window is not None:
+                window.suppressed = max(0, window.suppressed - count)
+
+    def due(self, *, everything: bool = False) -> list[tuple[FailureKey, int]]:
+        """Take counts that need a summary record: evicted keys and ended windows (all
+        pending counts with ``everything``). Call ``restore`` if writing them fails."""
+        now = time.monotonic()
+        with self._lock:
+            taken = list(self._orphans.items())
+            self._orphans.clear()
+            for key, window in self._keys.items():
+                ended = now - window.started >= self.window_seconds
+                if window.suppressed and (everything or ended):
+                    taken.append((key, window.suppressed))
+                    window.suppressed = 0
+            return taken
+
+    def restore(self, taken: Iterable[tuple[FailureKey, int]]) -> None:
+        with self._lock:
+            for key, count in taken:
+                self._orphans[key] = self._orphans.get(key, 0) + count
 
 
 def _failure_scope(principal: Principal | None) -> str:
     if principal is None:
         return "anonymous"
-    return pseudonymize_identifier(f"{principal.tenant_id}/{principal.subject}")
+    return hashlib.sha256(f"{principal.tenant_id}/{principal.subject}".encode()).hexdigest()
+
+
+async def flush_failures(
+    audit: AuditLogger | None, gate: FailureAuditGate | None, *, everything: bool = False
+) -> None:
+    """Write ``summary`` records for suppressed rejections; counts survive a failed write."""
+    if audit is None or gate is None:
+        return
+    taken = gate.due(everything=everything)
+    for index, ((event, outcome, _), count) in enumerate(taken):
+        try:
+            await audit.arecord(
+                AuditEventType(event),
+                outcome=outcome,
+                decisions={"suppressed": count, "summary": "window"},
+            )
+        except BaseException:
+            gate.restore(taken[index:])
+            raise
 
 
 async def record_failure(
@@ -160,15 +218,17 @@ async def record_failure(
     """Write a rejection record through ``gate`` (unbounded when ``gate`` is None)."""
     if audit is None:
         return
-    suppressed = 0
+    pending = 0
+    key: FailureKey = (event_type.value, outcome, _failure_scope(principal))
     if gate is not None:
-        admitted = gate.admit(outcome, _failure_scope(principal))
+        await flush_failures(audit, gate)
+        admitted = gate.admit(key)
         if admitted is None:
             return
-        suppressed = admitted
+        pending = admitted
     merged: dict[str, str | int] = dict(decisions or {})
-    if suppressed:
-        merged["suppressed"] = suppressed
+    if pending:
+        merged["suppressed"] = pending
     await audit.arecord(
         event_type,
         principal=principal,
@@ -176,6 +236,8 @@ async def record_failure(
         outcome=outcome,
         decisions=merged,
     )
+    if gate is not None and pending:
+        gate.reported(key, pending)
 
 
 async def authenticate_audited(
@@ -301,15 +363,24 @@ class OutboundScreen:
     def citation(self, citation: Citation) -> Citation | None:
         """Redacted copy, the original when clean, or None when it must be withheld."""
         title, quote = self.scan(citation.title), self.scan(citation.quote)
-        if not title.total and not quote.total:
+        source = self.scan(citation.source)
+        if not title.total and not quote.total and not source.total:
             return citation
-        if title.blocked or quote.blocked:
+        if title.blocked or quote.blocked or source.blocked:
             return None
-        if len(title.text) > MAX_TITLE_CHARS or len(quote.text) > MAX_QUOTE_CHARS:
-            # Placeholders outgrew the wire bound; never truncate evidence to fit.
+        if (
+            len(title.text) > MAX_TITLE_CHARS
+            or len(quote.text) > MAX_QUOTE_CHARS
+            or len(source.text) > MAX_SOURCE_CHARS
+            # External citations must keep the source URL their provenance names.
+            or (source.total and citation.provenance is not None)
+        ):
+            # A rewrite would break a bound or provenance; never truncate evidence to fit.
             self.blocked = True
             return None
-        return citation.model_copy(update={"title": title.text, "quote": quote.text})
+        return citation.model_copy(
+            update={"title": title.text, "quote": quote.text, "source": source.text}
+        )
 
     def calculation(self, calculation: Calculation) -> bool:
         """True when an operand quote carries PII; calculations are withheld, never edited,
@@ -361,17 +432,31 @@ async def screen_evidence(
     *,
     request_id: str | None,
 ) -> Evidence:
-    """``screen_citations`` for the streaming evidence event, sources included."""
-    citations = await screen_citations(
-        pii, audit, evidence.citations, principal, request_id=request_id
-    )
+    """``screen_citations`` for the streaming evidence event, sources included; every
+    finding is counted in one ``PII_REDACTION`` record."""
+    screen = OutboundScreen(pii)
+    citations = [
+        c for c in (screen.citation(citation) for citation in evidence.citations) if c is not None
+    ]
     sources: list[str] = []
     for source in evidence.sources:
-        result = pii.process(source)
+        result = screen.scan(source)
         if not result.total:
             sources.append(source)
         elif not result.blocked and len(result.text) <= MAX_SOURCE_CHARS:
             sources.append(result.text)
+    if screen.counts:
+        await record_pii(
+            audit,
+            pii,
+            principal,
+            screen.counts,
+            blocked=len(citations) < len(evidence.citations)
+            or len(sources) < len(evidence.sources),
+            boundary="response",
+            request_id=request_id,
+            doc_ids=[c.document_id for c in evidence.citations],
+        )
     return Evidence.model_validate(
         {
             **evidence.model_dump(),

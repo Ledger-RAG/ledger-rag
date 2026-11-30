@@ -285,6 +285,17 @@ class MCPAdapter:
                 request_id=request_id,
                 gate=state.failure_gate,
             )
+            if "reader" not in principal.roles:
+                await record_failure(
+                    state.audit,
+                    state.failure_gate,
+                    AuditEventType.AUTH_FAILURE,
+                    outcome="missing_role",
+                    principal=principal,
+                    request_id=request_id,
+                    decisions={"channel": "mcp"},
+                )
+                raise HTTPException(403, "reader role required")
             decision = await state.limiter.acquire(
                 Bucket.CHAT, principal.tenant_id, principal.subject
             )
@@ -299,17 +310,6 @@ class MCPAdapter:
                     decisions={"bucket": decision.bucket.value, "scope": decision.scope},
                 )
                 decision.raise_if_denied()
-            if "reader" not in principal.roles:
-                await record_failure(
-                    state.audit,
-                    state.failure_gate,
-                    AuditEventType.AUTH_FAILURE,
-                    outcome="missing_role",
-                    principal=principal,
-                    request_id=request_id,
-                    decisions={"channel": "mcp"},
-                )
-                raise HTTPException(403, "reader role required")
             try:
                 await asyncio.wait_for(state.slots.acquire(), timeout=0.01)
             except TimeoutError:

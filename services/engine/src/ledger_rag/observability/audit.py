@@ -117,14 +117,22 @@ def is_audit_token(value: str) -> bool:
     return True
 
 
-def pseudonymize_identifier(value: str) -> str:
-    """``value`` when it is a valid audit token, else a deterministic ``sha256-<hex>`` digest.
+_PSEUDONYM_PREFIXES = ("sha256-", "hmac-")
+
+
+def pseudonymize_identifier(value: str, key: bytes | None = None) -> str:
+    """``value`` when it is a plain audit token, else a stable digest.
 
     Email-shaped OIDC subjects and similar claims are valid identities but not loggable
-    identifiers; the digest keeps them correlatable without writing the raw value.
+    identifiers; the digest keeps them correlatable without writing the raw value. With a
+    ``key`` the digest is an HMAC (``hmac-<hex>``), so a log reader cannot confirm a guessed
+    identity by hashing it. A raw value that already looks like a pseudonym is digested
+    too, so it can never pass as one.
     """
-    if is_audit_token(value):
+    if is_audit_token(value) and not value.startswith(_PSEUDONYM_PREFIXES):
         return value
+    if key is not None:
+        return f"hmac-{hmac.new(key, value.encode(), hashlib.sha256).hexdigest()[:32]}"
     return f"sha256-{hashlib.sha256(value.encode()).hexdigest()[:24]}"
 
 
@@ -382,9 +390,10 @@ class AuditLogger:
             # Authenticated claims may legitimately be email-shaped (OIDC ``sub``); they are
             # recorded as stable digests. Explicit ``tenant_id``/``subject`` arguments stay
             # strict, so content passed by mistake is still rejected, never hashed.
-            tenant_id = pseudonymize_identifier(principal.tenant_id)
-            subject = pseudonymize_identifier(principal.subject)
-            roles = [pseudonymize_identifier(role) for role in principal.roles]
+            key = self._hmac_key
+            tenant_id = pseudonymize_identifier(principal.tenant_id, key)
+            subject = pseudonymize_identifier(principal.subject, key)
+            roles = [pseudonymize_identifier(role, key) for role in principal.roles]
         with self._lock, self._exclusive() if self._exclusive else contextlib.nullcontext():
             # After a failed append the write may or may not have landed (fsync EIO), and
             # another process may have extended the file: trust the sink, not our counters.
