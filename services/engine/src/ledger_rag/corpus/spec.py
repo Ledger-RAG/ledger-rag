@@ -95,6 +95,26 @@ class IndexSpec(_Strict):
     keep_builds: int = Field(default=2, ge=1, le=10)
 
 
+class GateSpec(_Strict):
+    """Retrieval-quality gate that must pass before the serving alias moves."""
+
+    # Golden cases (JSON, see ``corpus.promotion.GoldenSet``), relative to the data root.
+    golden: str = Field(min_length=1, max_length=512)
+    k: int = Field(default=5, ge=1, le=10)
+    min_ndcg: float = Field(default=0.0, ge=0, le=1)
+    min_mrr: float = Field(default=0.0, ge=0, le=1)
+    min_recall: float = Field(default=0.0, ge=0, le=1)
+    # Largest allowed absolute drop of any metric against the serving build.
+    max_regression: float = Field(default=0.02, ge=0, le=1)
+
+    @field_validator("golden")
+    @classmethod
+    def relative(cls, value: str) -> str:
+        if Path(value).is_absolute() or ".." in Path(value).parts:
+            raise ValueError("The golden set path must be relative to the data root")
+        return value
+
+
 class CorpusSpec(_Strict):
     id: str = Field(pattern=NAME)
     description: str = Field(min_length=1, max_length=300)
@@ -104,6 +124,7 @@ class CorpusSpec(_Strict):
     processing: ProcessingSpec = ProcessingSpec()
     embedding: EmbeddingSpec
     index: IndexSpec
+    gate: GateSpec | None = None
 
     def build_collection(self, build_id: str) -> str:
         return f"{self.index.alias}__{build_id}"

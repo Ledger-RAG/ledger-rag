@@ -9,8 +9,10 @@ from typing import Any
 import structlog
 
 from ledger_rag.core.config import Settings
+from ledger_rag.core.contracts import Retriever
 from ledger_rag.core.models import Chunk, Document
 from ledger_rag.corpus.index import IndexRegistry
+from ledger_rag.corpus.promotion import GoldenSet, diff_documents, promote_gated
 from ledger_rag.corpus.sources import apply_access_policy
 from ledger_rag.corpus.spec import CorpusSpec
 from ledger_rag.corpus.validate import (
@@ -19,7 +21,7 @@ from ledger_rag.corpus.validate import (
     validate_documents,
     validate_readback,
 )
-from ledger_rag.ingestion.bulk import ingest_documents
+from ledger_rag.ingestion.bulk import Reuse, ingest_documents
 from ledger_rag.ingestion.chunking import chunk_document
 from ledger_rag.ingestion.context import document_hash
 from ledger_rag.retrieval.qdrant import QdrantRetriever
@@ -102,17 +104,52 @@ async def build(
     sample_size: int = 64,
     summaries: Mapping[str, str] | None = None,
     git_sha: str = "",
+    base: str = "",
+    golden: tuple[GoldenSet, str] | None = None,
+    baseline: Retriever | None = None,
 ) -> dict[str, Any]:
     """Write ``planned`` into the store's new, empty collection and verify it.
 
     Returns the build record, which is also stored in the collection metadata. The
     serving alias moves only when ``promote`` is set and every gate passed.
+
+    ``base`` names an earlier build collection (same embedding identity and chunk
+    profile) for an incremental build: unchanged documents reuse its stored vectors,
+    and when nothing changed no collection is created (``status: "unchanged"``).
+    A spec with a ``[gate]`` promotes only through the retrieval-quality gate, which
+    needs ``golden`` and, to detect regressions, ``baseline`` (a retriever on the
+    serving index); a missing golden set is an error, never a skipped gate.
     """
     spec = planned.spec
     if not planned.passed:
         raise BuildRejected(
             f"{spec.id}: input gates failed", [r.summary() for r in planned.reports]
         )
+    if promote and spec.gate is not None and golden is None:
+        raise ValueError(f"{spec.id}: promotion needs the golden set its [gate] requires")
+    reuse: Reuse | None = None
+    diff_summary: dict[str, Any] | None = None
+    if base:
+        index, acls = await store.chunk_index(base, spec.tenant)
+        diff = diff_documents(
+            planned.documents,
+            index,
+            base_acl=acls,
+            profile=spec.processing.chunk_profile,
+            summaries=summaries,
+        )
+        diff_summary = diff.summary()
+        if not diff.changed:
+            log.info("corpus.build_unchanged", corpus=spec.id, base=base)
+            return {
+                "corpus": spec.id,
+                "build_id": build_id,
+                "status": "unchanged",
+                "base": base,
+                "diff": diff_summary,
+            }
+        await store.read_dense(base, [])  # embedding identity must match before any write
+        reuse = Reuse(diff.reusable_chunks, lambda ids: store.read_dense(base, ids))
     started = datetime.now(UTC)
     clock = time.monotonic()
     record: dict[str, Any] = {
@@ -127,6 +164,8 @@ async def build(
         "git_sha": git_sha,
         "started_at": started.isoformat(timespec="seconds"),
     }
+    if base:
+        record.update(base=base, diff=diff_summary)
     await store.create_empty_collection()
     await store.set_build_record(record)
     log.info("corpus.build_started", corpus=spec.id, build_id=build_id)
@@ -139,6 +178,7 @@ async def build(
             chunk_profile=spec.processing.chunk_profile,
             summaries=summaries,
             build_id=build_id,
+            reuse=reuse,
         )
         expected = {
             chunk.id: chunk.model_copy(update={"build_id": build_id})
@@ -168,6 +208,7 @@ async def build(
     record.update(
         documents=result.documents,
         chunks=result.chunks,
+        reused_chunks=result.reused_chunks,
         corpus_sha256=result.corpus_sha256,
         reports=reports,
         finished_at=datetime.now(UTC).isoformat(timespec="seconds"),
@@ -183,7 +224,20 @@ async def build(
     if promote:
         if registry is None:
             raise ValueError("Promotion needs an IndexRegistry")
-        previous = await registry.promote(spec.index.alias, spec.build_collection(build_id))
+        collection = spec.build_collection(build_id)
+        if spec.gate is not None and golden is not None:
+            previous, report = await promote_gated(
+                registry,
+                spec,
+                collection,
+                golden=golden[0],
+                golden_sha256=golden[1],
+                candidate=store,
+                baseline=baseline,
+            )
+            record.update(gate=report.summary())
+        else:
+            previous = await registry.promote(spec.index.alias, collection)
         record.update(status="promoted", previous=previous)
     return record
 

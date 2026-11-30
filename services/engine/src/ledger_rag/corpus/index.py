@@ -14,6 +14,7 @@ from qdrant_client import AsyncQdrantClient, models
 from ledger_rag.retrieval.qdrant import BUILD_RECORD_KEY
 
 PROMOTABLE = {"verified", "superseded", "promoted"}
+GATE_FAILED = "gate_failed"
 
 
 class PromotionError(RuntimeError):
@@ -31,6 +32,19 @@ class Build:
 class IndexRegistry:
     def __init__(self, client: AsyncQdrantClient) -> None:
         self._client = client
+
+    @property
+    def client(self) -> AsyncQdrantClient:
+        return self._client
+
+    async def annotate(self, collection: str, **fields: Any) -> None:
+        """Merge ``fields`` into a collection's build record (status, gate report)."""
+        record = await self.record(collection)
+        if record is None:
+            raise PromotionError(f"{collection!r} has no build record")
+        await self._client.update_collection(
+            collection, metadata={BUILD_RECORD_KEY: {**record, **fields}}
+        )
 
     async def current(self, alias: str) -> str | None:
         response = await self._client.get_aliases()
@@ -97,9 +111,15 @@ class IndexRegistry:
         await self._set_status(collection, "promoted")
         return previous
 
-    async def rollback(self, alias: str) -> str:
-        """Re-point ``alias`` at the newest earlier promotable build; return it."""
+    async def rollback(self, alias: str, to: str = "") -> str:
+        """Re-point ``alias`` at the newest earlier promotable build (or ``to``); return it."""
         current = await self.current(alias)
+        if to:
+            target = to if to.startswith(f"{alias}__") else f"{alias}__{to}"
+            if target == current:
+                raise PromotionError(f"{target!r} is already serving")
+            await self.promote(alias, target)
+            return target
         candidates = [
             build
             for build in await self.builds(alias)
