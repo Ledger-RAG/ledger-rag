@@ -506,3 +506,44 @@ def test_graph_shape() -> None:
         "self_verify",
         "validation",
     } <= set(graph.nodes)
+
+
+async def test_uninformative_question_consults_grader_and_deadline_abstains_before_generate(
+    settings: Settings, principal: Principal
+) -> None:
+    query = QueryRequest(question="Tell me how the company is doing")
+    verdicts = [GraderVerdict(sufficient=False)]
+
+    class Grader:
+        async def grade(self, question: str, contexts: Any) -> GraderVerdict:
+            return verdicts[0]
+
+    seed = make_hit("The cafeteria serves lunch daily.")
+    state = await run_crag(
+        initial_state(query, [seed]),
+        context(
+            FakeProvider([]),
+            Recorder(),
+            principal,
+            query,
+            settings,
+            grader=Grader(),
+            config=CragConfig(max_retrieval_refinements=0),
+        ),
+    )
+    assert state["abstain_reason"] == "evidence_insufficient"
+    # A sufficient grade after the deadline abstains instead of raising in generate.
+    state = await run_crag(
+        initial_state(query, [make_hit(REVENUE)]),
+        context(
+            FakeProvider([]),
+            Recorder(),
+            principal,
+            QueryRequest(question="What was ACME revenue in 2024?"),
+            settings,
+            deadline=0.1,
+            clock=lambda: 0.0,
+            config=CragConfig(min_step_seconds=1.0),
+        ),
+    )
+    assert state["abstain_reason"] == "deadline_exceeded" and state["content"] == ""

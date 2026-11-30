@@ -15,8 +15,9 @@ tool executor, citation validation and numeric verifier, and adds two bounded lo
   numeric spans over the authorized evidence, deterministically. An optional
   ``EvidenceGrader`` (for example ``ProviderEvidenceGrader``) is consulted only when the
   deterministic grade is insufficient, so it can rescue a false negative (an alias the
-  gazetteer lacks) but never overrules a sufficient grade. Coverage thresholds are
-  uncalibrated until fitted on dev data.
+  gazetteer lacks), or uninformative (the question named no entity, period or metric, so
+  coverage proves nothing); it never overrules a sufficient, informative grade. Coverage
+  thresholds are uncalibrated until fitted on dev data.
 * ``refine_query`` issues one targeted sub-query through the same authorized ``Retrieve``
   callable with the **original** principal and a copy of the request in which only
   ``question`` differs, so tenant, groups, ``as_of``, profile and ``top_k`` are never
@@ -24,8 +25,8 @@ tool executor, citation validation and numeric verifier, and adds two bounded lo
 * ``self_verify`` checks citation markers and numeric provenance on the draft. On failure
   with repair budget left, one structured, sanitized diagnostic goes back to ``generate``.
 * ``validation`` applies the same final citation and numeric validation as the chat graph.
-  Insufficient evidence (or an exhausted deadline) abstains explicitly: no model call,
-  no citations, ``abstain_reason`` recorded.
+  Insufficient evidence (or a deadline with no time left for a new step) abstains
+  explicitly: no model call, no citations, ``abstain_reason`` recorded.
 
 Failures are never swallowed: provider, grader, refiner and retriever errors propagate.
 Deadlines are absolute (``context.deadline`` on ``context.clock``): optional steps that
@@ -121,7 +122,11 @@ class CragConfig:
 
 @dataclass(frozen=True)
 class Grade:
-    """Client-safe evidence grade: fractions and closed, bounded labels, never text."""
+    """Evidence grade: fractions and short labels, never evidence text.
+
+    ``missing_*`` hold query-derived labels; ``missing_metrics`` may also carry up to
+    eight sanitized, 64-character hints from an optional model grader.
+    """
 
     sufficient: bool
     coverage: float
@@ -132,6 +137,8 @@ class Grade:
     missing_periods: tuple[str, ...] = ()
     missing_metrics: tuple[str, ...] = ()
     llm_graded: bool = False
+    # False when the question named no entity, period or metric, so coverage says nothing.
+    informative: bool = True
 
 
 @dataclass(frozen=True)
@@ -311,6 +318,7 @@ def grade_deterministic(
     parts = [score for score in (entity_score, period_score, number_score) if score is not None]
     coverage = sum(parts) / len(parts) if parts else 1.0
     return Grade(
+        informative=bool(parts),
         sufficient=coverage >= min_coverage,
         coverage=round(coverage, 4),
         entities=entity_score,
@@ -393,7 +401,9 @@ def build_refined_question(question: str, grade: Grade, tried: Sequence[str]) ->
     """A deterministic targeted sub-query from the grade, or None when nothing new remains.
 
     One missing facet is pursued per round: the first uncovered company, the metrics asked
-    for and the first uncovered period. The text only reuses terms of the user's question.
+    for and the first uncovered period. The deterministic text reuses only terms of the
+    user's question; a model refiner or grader hint is validated and bounded but free
+    text. Neither can alter access scope.
     """
     analysis = analyze(question)
     companies = list(grade.missing_entities[:1] or analysis.companies[:1])
@@ -445,7 +455,7 @@ async def grade_evidence(state: CragState, runtime: Runtime[CragContext]) -> Cra
             gazetteer=context.gazetteer,
         )
         if (
-            not grade.sufficient
+            (not grade.sufficient or not grade.informative)
             and context.grader is not None
             and state["citations"]
             and _has_time(context)
@@ -470,17 +480,11 @@ async def grade_evidence(state: CragState, runtime: Runtime[CragContext]) -> Cra
         rounds = state.get("retrieval_rounds", 0)
         step: NextStep
         reason: AbstainReason | None = None
-        if grade.sufficient:
+        if not _has_time(context):
+            # No new step may start: abstain explicitly rather than time out in generate.
+            step, reason = "abstain", "deadline_exceeded"
+        elif grade.sufficient:
             step = "generate"
-        elif not _has_time(context):
-            step, reason = (
-                ("abstain", "deadline_exceeded")
-                if config.abstain_on_insufficient
-                else (
-                    "generate",
-                    None,
-                )
-            )
         elif (
             context.principal is not None
             and rounds < config.max_retrieval_refinements

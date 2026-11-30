@@ -359,3 +359,11 @@ def test_mmr_is_deterministic(access: AccessContext) -> None:
     hits = [hit(name, 1.0, f"distinct {name} words about topic {name} here") for name in "dcba"]
     first = mmr_select(hits, access=access, top_k=4)
     assert first == mmr_select(list(reversed(hits)), access=access, top_k=4)
+
+
+def test_explicit_rrf_k_reaches_qdrant_and_mmr_input_is_bounded(access: AccessContext) -> None:
+    query = fusion_query("rrf", k=10)
+    assert isinstance(query, models.RrfQuery) and query.rrf.k == 10
+    many = [hit(f"c{i:04d}", 1.0 - i / 1000) for i in range(201)]
+    with pytest.raises(AnnConfigError, match="at most"):
+        mmr_select(many, access=access, top_k=3)

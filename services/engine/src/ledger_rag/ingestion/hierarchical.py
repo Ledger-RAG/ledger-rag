@@ -64,13 +64,14 @@ _ITEM = re.compile(r"^item\s+(\d{1,2}[a-c]?)\b[\s.:—–-]*(.*)$", re.IGNORECAS
 _SCALE = re.compile(r"\bin\s+(thousands|millions|billions|trillions)\b", re.IGNORECASE)
 _SCALE_LINE = re.compile(
     r"^\(?\s*(?:u\.?s\.?\s*)?(?:\$|usd|dollars|amounts)?\s*\(?\s*in\s+"
-    r"(?:thousands|millions|billions|trillions)\b[^\n]{0,60}$",
+    r"(?:thousands|millions|billions|trillions)\b[^\n\d]{0,60}$",
     re.IGNORECASE,
 )
 _SEPARATOR = re.compile(r"\s*\|[\s:|-]+\|\s*")
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")
 _CAPTION_CUE = re.compile(r"\btables?\b|\bin (?:thousands|millions|billions)\b", re.IGNORECASE)
 _SMALL_WORDS = frozenset({"of", "and", "the", "in", "on", "for", "to", "a", "an"})
+_PROSE_MARK = re.compile(r"[$%€£¥]")
 _PART_LEVEL, _ITEM_LEVEL, _TEXT_LEVEL = 1, 2, 3
 
 
@@ -113,8 +114,12 @@ def _heading(line: str) -> tuple[int, str] | None:
     """``(level, title)`` for a heading line; deeper headings have larger levels."""
     if match := _MARKDOWN.match(line):
         return _TEXT_LEVEL + len(match.group(1)) - 1, _clip(match.group(2), CRUMB_CHARS)
+    if _PROSE_MARK.search(line):
+        return None  # figures or currency mean evidence text, never a title
     if match := _PART.match(line):
         rest = match.group(2).strip()
+        if len(line) > 100:
+            return None
         return _PART_LEVEL, _clip(
             f"Part {match.group(1).upper()}" + (f". {rest}" if rest else ""), 80
         )
@@ -124,7 +129,13 @@ def _heading(line: str) -> tuple[int, str] | None:
         # A long "Item" line is a sentence that happens to start with the word.
         return (_ITEM_LEVEL, _clip(title, 80)) if len(line) <= 100 else None
     letters = [c for c in line if c.isalpha()]
-    if 4 <= len(line) <= 80 and len(letters) >= 4 and line.isupper() and not line.endswith("."):
+    if (
+        4 <= len(line) <= 80
+        and len(letters) >= 4
+        and line.isupper()
+        and not line.endswith(".")
+        and not any(c.isdigit() for c in line)
+    ):
         return _TEXT_LEVEL, _clip(_title_case(line), CRUMB_CHARS)
     return None
 
@@ -156,19 +167,30 @@ def _is_separator(line: str) -> bool:
 
 def _parse(text: str) -> list[_Block]:
     blocks: list[_Block] = []
-    stack: list[tuple[int, str]] = []
-    state: dict[str, str | None] = {"scale": None, "last": None}
+    # (level, title, unit scale, all-caps heading); the sentinel root carries the scale
+    # of text before any heading. A scale lives and dies with the heading that set it.
+    stack: list[tuple[int, str, str | None, bool]] = [(0, "", None, False)]
+    state: dict[str, str | None] = {"last": None}
+    fresh = [False]  # the innermost heading has no content yet
     prose: list[str] = []
     table: list[str] = []
 
     def path() -> tuple[str, ...]:
-        return tuple(title for _, title in stack)
+        return tuple(title for _, title, _, _ in stack[1:])
+
+    def scale() -> str | None:
+        return stack[-1][2]
+
+    def set_scale(value: str | None) -> None:
+        level, title, _, caps = stack[-1]
+        stack[-1] = (level, title, value, caps)
 
     def flush_prose() -> None:
         if prose:
             paragraph = " ".join(" ".join(prose).split())
-            blocks.append(_Block("prose", paragraph, path(), state["scale"]))
+            blocks.append(_Block("prose", paragraph, path(), scale()))
             state["last"] = paragraph
+            fresh[0] = False
             prose.clear()
 
     def flush_table() -> None:
@@ -179,17 +201,12 @@ def _parse(text: str) -> list[_Block]:
         else:
             header_scale = _SCALE.search(table[0])
             if header_scale:
-                state["scale"] = _scale_text(header_scale)
+                set_scale(_scale_text(header_scale))
             blocks.append(
-                _Block(
-                    "table",
-                    "\n".join(table),
-                    path(),
-                    state["scale"],
-                    _caption_crumb(state["last"]),
-                )
+                _Block("table", "\n".join(table), path(), scale(), _caption_crumb(state["last"]))
             )
             state["last"] = None
+            fresh[0] = False
         table.clear()
 
     for raw in text.splitlines():
@@ -206,19 +223,26 @@ def _parse(text: str) -> list[_Block]:
         if heading := _heading(line):
             flush_prose()
             level, title = heading
-            while stack and stack[-1][0] >= level:
+            caps = level == _TEXT_LEVEL and title == _title_case(line)
+            top = stack[-1]
+            if caps and top[3]:
+                # A caps line right after a caps line nests (statement > subsection); after
+                # content it is a sibling of that caps heading, never of its parents.
+                level = top[0] + 1 if fresh[0] else top[0]
+            while len(stack) > 1 and stack[-1][0] >= level:
                 stack.pop()
-            stack.append((level, title))
-            state["scale"] = None
+            inherited = stack[-1][2]
+            stack.append((level, title, inherited, caps))
             state["last"] = None
+            fresh[0] = True
             continue
         if _SCALE_LINE.match(line):
             flush_prose()
             found = _SCALE.search(line)
-            state["scale"] = _scale_text(found) if found else None
+            set_scale(_scale_text(found) if found else None)
             continue
         if (found := _SCALE.search(line)) and len(line) <= 160 and not prose:
-            state["scale"] = _scale_text(found)  # "The following table (in millions):"
+            set_scale(_scale_text(found))  # "The following table (in millions):"
         prose.append(line)
     flush_table()
     flush_prose()
@@ -381,7 +405,7 @@ def chunk_hierarchical(
                     tenant_id=document.tenant_id,
                     title=document.title,
                     text=child_text,
-                    parent_text=text,
+                    parent_text=child_text,
                     source=document.source,
                     published_at=document.published_at,
                     allowed_groups=document.allowed_groups,
@@ -536,7 +560,8 @@ class ParentChildExpander:
         remaining = self._budget.char_limit
         for group in groups.values():
             if len(selected) >= self._budget.max_hits:
-                break
+                counts["over"] += 1
+                continue
             child = group.first.chunk
             chunk, mode = child, "kept"
             if group.parent_id is not None:
@@ -600,17 +625,15 @@ def _window(parent: Chunk, child: Chunk, limit: int) -> Chunk | None:
     if len(parent.text) <= limit:
         return parent
     blocks = parent.text.split("\n\n")
-    header = _header(
-        parent.metadata.get(META_BREADCRUMB, ""), parent.metadata.get(META_SCALE) or None
-    )
-    start = 1 if header and blocks[0] == header else 0
+    # The header block exists exactly when the parent carries a breadcrumb or unit scale.
+    start = 1 if parent.metadata.get(META_BREADCRUMB) or parent.metadata.get(META_SCALE) else 0
     body = blocks[start:]
-    lines = [line for line in child.text.splitlines() if line.strip()]
-    probe = lines[-1].strip() if lines else ""
-    anchor = next((i for i, block in enumerate(body) if probe and probe in block), 0)
+    anchor = _anchor(body, child)
+    if anchor is None:
+        return None
     prefix = blocks[:start]
     size = sum(len(b) + 2 for b in prefix) + len(body[anchor])
-    if not body or size > limit:
+    if size > limit:
         return None
     low = high = anchor
     while True:
@@ -626,6 +649,8 @@ def _window(parent: Chunk, child: Chunk, limit: int) -> Chunk | None:
         if not grew:
             break
     text = "\n\n".join([*prefix, *body[low : high + 1]])
+    if any(line.strip() not in text for line in child.text.splitlines()):
+        return None  # never return a window that lacks the retrieved evidence
     return parent.model_copy(
         update={
             "text": text,
@@ -633,3 +658,20 @@ def _window(parent: Chunk, child: Chunk, limit: int) -> Chunk | None:
             "metadata": {**parent.metadata, META_TRUNCATED: "1"},
         }
     )
+
+
+def _anchor(body: list[str], child: Chunk) -> int | None:
+    """Index of the block holding the child: all its lines for a table, its first paragraph
+    otherwise. ``None`` when no block matches, so the caller keeps the child itself."""
+    lines = [line.strip() for line in child.text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    first = child.text.split("\n\n")[0].strip()
+    for index, block in enumerate(body):
+        if lines[0].startswith("|"):
+            block_lines = {line.strip() for line in block.splitlines()}
+            if all(line in block_lines for line in lines):
+                return index
+        elif first in block:
+            return index
+    return None

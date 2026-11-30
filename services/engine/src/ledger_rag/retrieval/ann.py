@@ -48,6 +48,7 @@ Normalization = Literal["dbsf", "minmax"]
 Similarity = Callable[[Chunk, Chunk], float]
 RRF_K = 60
 MAX_CANDIDATE_POOL = 1000
+MAX_MMR_CANDIDATES = 200
 TENANT_FIELD = "tenant_id"
 
 
@@ -328,9 +329,13 @@ def fusion_query(
         return models.FusionQuery(fusion=models.Fusion.DBSF)
     if k < 1:
         raise AnnConfigError("RRF k must be positive")
-    if weights is None:
+    if weights is None and k == RRF_K:
         return models.FusionQuery(fusion=models.Fusion.RRF)
-    return models.RrfQuery(rrf=models.Rrf(k=k, weights=[float(w) for w in weights]))
+    # An explicit k (or weights) needs the parameterized form; the plain query would let
+    # the server pick its own k and diverge from the local ``weighted_rrf``.
+    return models.RrfQuery(
+        rrf=models.Rrf(k=k, weights=[float(w) for w in weights] if weights is not None else None)
+    )
 
 
 def ann_identity(profile: AnnProfile, dimensions: int) -> dict[str, str | int | float]:
@@ -495,7 +500,12 @@ def _shingles(chunk: Chunk) -> frozenset[tuple[str, ...]]:
 
 def lexical_similarity(a: Chunk, b: Chunk) -> float:
     """Word-trigram Jaccard, or containment (scaled 0.9) when one chunk sits inside the other."""
-    left, right = _shingles(a), _shingles(b)
+    return _shingle_similarity(_shingles(a), _shingles(b))
+
+
+def _shingle_similarity(
+    left: frozenset[tuple[str, ...]], right: frozenset[tuple[str, ...]]
+) -> float:
     if not left or not right:
         return 0.0
     overlap = len(left & right)
@@ -546,10 +556,19 @@ def mmr_select(
     """
     if top_k < 1 or not 0.0 <= diversity <= 1.0 or not 0.0 < duplicate_threshold <= 1.0:
         raise AnnConfigError("Invalid MMR parameters")
+    if len(hits) > MAX_MMR_CANDIDATES:
+        raise AnnConfigError(f"MMR accepts at most {MAX_MMR_CANDIDATES} candidates")
     prepared, _ = _prepare([hits], None, access)
     candidates = list(prepared[0].values())
     if not candidates:
         return []
+    if similarity is lexical_similarity:
+        # Tokenize each candidate once instead of on every pairwise comparison.
+        shingles = {hit.chunk.id: _shingles(hit.chunk) for hit in candidates}
+
+        def similarity(a: Chunk, b: Chunk) -> float:
+            return _shingle_similarity(shingles[a.id], shingles[b.id])
+
     low = min(hit.score for hit in candidates)
     high = max(hit.score for hit in candidates)
     relevance = {
