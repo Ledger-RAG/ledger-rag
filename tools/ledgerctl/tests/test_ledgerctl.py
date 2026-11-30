@@ -245,7 +245,12 @@ def test_plan_adds_revision_and_refuses_non_remote_targets() -> None:
         plan(manifest, "dev", values, "abc123", ["local"])
 
 
-def test_cloudflare_publisher_replaces_secrets_via_stdin() -> None:
+def test_cloudflare_publisher_replaces_secrets_via_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    # npx runs downloaded code: the age identity and Modal tokens must not reach it.
+    monkeypatch.setenv("SOPS_AGE_KEY", SECRET_KEY)
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "modal-secret")
+    monkeypatch.setenv("LEDGER_LLM_API_KEY", "llm-secret")
+    monkeypatch.setenv("PATH", "/usr/bin")
     manifest = parse_manifest(manifest_data())
     runner = FakeRunner(
         {"npx --yes wrangler": Result(0, b'[{"name": "A"}, {"name": "STALE"}]', b"")}
@@ -260,6 +265,8 @@ def test_cloudflare_publisher_replaces_secrets_via_stdin() -> None:
     assert json.loads(stdin or b"") == {"STALE": None, "A": "secret-a", REVISION_KEY: "r"}
     assert all("secret-a" not in arg and "cf-token" not in arg for arg in bulk_args)
     assert env is not None and env["CLOUDFLARE_API_TOKEN"] == "cf-token"
+    assert env["PATH"] == "/usr/bin"
+    assert not {"SOPS_AGE_KEY", "MODAL_TOKEN_SECRET", "LEDGER_LLM_API_KEY"} & set(env)
 
 
 def test_modal_publisher_replaces_named_secret(monkeypatch: pytest.MonkeyPatch) -> None:

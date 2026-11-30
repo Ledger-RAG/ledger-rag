@@ -97,6 +97,39 @@ class ModalPublisher:
             ) from None
 
 
+_NODE_VARIABLES = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "TERM",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "NODE_EXTRA_CA_CERTS",
+        "SSL_CERT_FILE",
+    }
+)
+_NODE_PREFIXES = ("LC_", "XDG_", "NPM_CONFIG_", "NVM_")
+
+
+def _node_variable(name: str) -> bool:
+    upper = name.upper()
+    return upper in _NODE_VARIABLES or upper.startswith(_NODE_PREFIXES)
+
+
 class CloudflarePublisher:
     """Replaces a Worker's secrets with ``wrangler secret bulk`` (JSON on stdin)."""
 
@@ -104,8 +137,10 @@ class CloudflarePublisher:
         for name in ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"):
             if not credentials.get(name):
                 raise OpsError(f"{name} is not set for this environment; add it with ledgerctl set")
+        # npx downloads and runs third-party code: hand it only what npm/node need plus
+        # the two Cloudflare credentials, never the age identity or Modal tokens.
         self._env = {
-            **os.environ,
+            **{name: value for name, value in os.environ.items() if _node_variable(name)},
             "CLOUDFLARE_API_TOKEN": credentials["CLOUDFLARE_API_TOKEN"],
             "CLOUDFLARE_ACCOUNT_ID": credentials["CLOUDFLARE_ACCOUNT_ID"],
         }
