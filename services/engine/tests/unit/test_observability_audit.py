@@ -149,6 +149,16 @@ def test_hmac_chain_rejects_unkeyed_recompute() -> None:
         AuditLogger(InMemoryAuditSink(), hmac_key=b"short")
 
 
+# Synthetic credential-shaped values, assembled at runtime so the source holds no
+# secret-shaped literal; they exist only to prove the audit log rejects them.
+FAKE_OPENAI = "sk-" + "abcdefghijklmnop"
+FAKE_AWS = "AKIA" + "IOSFODNN7EXAMPLE"
+FAKE_GITHUB = "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
+FAKE_GITLAB = "glpat-" + "abcdefghijklmnopqrst"
+FAKE_SLACK = "xoxb-" + "1234-5678-abcdef"
+FAKE_JWT_HEADER = "eyJ" + "hbGciOiJIUzI1NiJ9"
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -158,25 +168,25 @@ def test_hmac_chain_rejects_unkeyed_recompute() -> None:
         {"decisions": {"note": "free text with spaces"}},
         {"decisions": {"api_key": "x"}},
         {"decisions": {"Bad Key": "x"}},
-        {"outcome": "Bearer sk-abcdefghijklmnop"},
-        {"outcome": "eyJhbGciOiJSUzI1NiJ9.payload.sig"},
+        {"outcome": f"Bearer {FAKE_OPENAI}"},
+        {"outcome": f"{FAKE_JWT_HEADER}.payload.sig"},
         {"pii_counts": {"ssn": -1}},
         {"request_id": "req-1 with spaces"},
         {"request_id": "not-hex-zzzz"},
         {"outcome": "Answered"},
         {"outcome": "x" * 41},
         {"outcome": "has-dash"},
-        {"subject": "sk-abcdefghijklmnop"},
-        {"subject": "AKIAIOSFODNN7EXAMPLE"},
-        {"subject": "ghp_abcdefghijklmnopqrstuvwxyz0123456789"},
-        {"subject": "glpat-abcdefghijklmnopqrst"},
-        {"subject": "xoxb-1234-5678-abcdef"},
-        {"subject": "eyJhbGciOiJIUzI1NiJ9"},
+        {"subject": FAKE_OPENAI},
+        {"subject": FAKE_AWS},
+        {"subject": FAKE_GITHUB},
+        {"subject": FAKE_GITLAB},
+        {"subject": FAKE_SLACK},
+        {"subject": FAKE_JWT_HEADER},
         {"subject": "jane.doe@example.com"},
         {"subject": "078-05-1120"},
-        {"doc_ids": ["sk-abcdefghijklmnop"]},
+        {"doc_ids": [FAKE_OPENAI]},
         {"doc_ids": ["jane.doe@example.com"]},
-        {"decisions": {"profile": "xoxb-1234-5678-abcdef"}},
+        {"decisions": {"profile": FAKE_SLACK}},
         {"decisions": {"owner": "078-05-1120"}},
         {"decisions": {"owner": "jane@example.com"}},
         {"decisions": {"user_query": "x"}},

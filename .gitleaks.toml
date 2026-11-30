@@ -1,0 +1,28 @@
+# Gitleaks configuration: every default rule stays enabled.
+#
+# One narrow exception. Commit 4c132ea added synthetic, credential-shaped strings to the
+# audit-log unit test to prove the audit trail rejects secrets; none is a real credential
+# (AKIAIOSFODNN7EXAMPLE is AWS's documented example key). The test now assembles them at
+# runtime, but the history scan still sees the old literals. The exception requires BOTH
+# that exact file AND one of these exact values, so a real secret anywhere else, or a
+# different value in that file, is still reported.
+
+title = "ledger_rag"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic credential-shaped audit-test fixtures (not real credentials)"
+condition = "AND"
+paths = ['''^services/engine/tests/unit/test_observability_audit\.py$''']
+regexTarget = "line"
+regexes = [
+  '''sk-abcdefghijklmnop''',
+  '''AKIAIOSFODNN7EXAMPLE''',
+  '''ghp_abcdefghijklmnopqrstuvwxyz0123456789''',
+  '''glpat-abcdefghijklmnopqrst''',
+  '''xoxb-1234-5678-abcdef''',
+  '''eyJhbGciOiJIUzI1NiJ9''',
+  '''eyJhbGciOiJSUzI1NiJ9\.payload\.sig''',
+]
