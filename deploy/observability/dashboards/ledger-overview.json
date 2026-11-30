@@ -946,7 +946,7 @@
       "id": 18,
       "type": "timeseries",
       "title": "Reranker latency p50 / p95 / p99 (needs ledger_reranker_seconds)",
-      "description": "NOT EMITTED YET: no reranker histogram exists in the engine. Panel is populated once the metric is instrumented.",
+      "description": "Reranker call latency by profile (ledger_reranker_seconds), observed for successful and failed calls.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1020,7 +1020,7 @@
       "id": 19,
       "type": "timeseries",
       "title": "Citation validation failures (needs ledger_citation_validation_failures_total)",
-      "description": "NOT EMITTED YET: citation failures are not counted as a Prometheus metric. Populated once instrumented.",
+      "description": "Citation validation failures by reason (ledger_citation_validation_failures_total).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

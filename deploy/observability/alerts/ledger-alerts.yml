@@ -99,14 +99,14 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: Citation validation failures are elevated
-          description: Requires ledger_citation_validation_failures_total (not emitted yet).
+          description: Counted by reason in generation/evidence.py validate_citations().
       - alert: LedgerRerankerSlow
         expr: histogram_quantile(0.95, sum by (le) (rate(ledger_reranker_seconds_bucket[5m]))) > 3
         for: 10m
         labels: {severity: warning}
         annotations:
           summary: Reranker p95 above 3s
-          description: Requires ledger_reranker_seconds (not emitted yet); the default reranker timeout is 3s.
+          description: Observed per profile around each reranker call, failures included; the default reranker timeout is 3s.
 
   - name: ledger-security
     rules:
