@@ -46,12 +46,12 @@ def _table(item: Any, document: Any, caption: str | None) -> Table | None:
         text = clean(str(cell.text))
         if getattr(cell, "column_header", False):
             header_rows = max(header_rows, int(cell.end_row_offset_idx))
-        for r in range(int(cell.start_row_offset_idx), min(int(cell.end_row_offset_idx), rows)):
-            for c in range(
-                int(cell.start_col_offset_idx), min(int(cell.end_col_offset_idx), columns)
-            ):
+        first_row = max(0, int(cell.start_row_offset_idx))
+        first_col = max(0, int(cell.start_col_offset_idx))
+        for r in range(first_row, min(int(cell.end_row_offset_idx), rows)):
+            for c in range(first_col, min(int(cell.end_col_offset_idx), columns)):
                 # A spanning cell fills its first slot; repeats would duplicate its value.
-                if r == int(cell.start_row_offset_idx) and c == int(cell.start_col_offset_idx):
+                if r == first_row and c == first_col:
                     grid[r][c] = text
     return normalize_table(grid, header_rows=header_rows or None, caption=caption)
 

@@ -21,6 +21,7 @@ from ledger_rag.evaluation.datasets.build import NORMALIZED, run
 from ledger_rag.evaluation.datasets.fetch import fetch_verified
 from ledger_rag.evaluation.datasets.schema import CorpusDocument
 from ledger_rag.ingestion.parsers import ParseError, ParserRegistry, default_registry
+from ledger_rag.ingestion.parsers.base import MAX_BYTES
 from ledger_rag.ingestion.parsers.documents import parse_document
 
 
@@ -108,6 +109,10 @@ def _file_documents(
             path = (root / entry.file).resolve()
             if not path.is_relative_to(root) or not path.is_file():
                 raise SourceError(f"Manifest line {number} names a file outside the source")
+            if path.stat().st_size > MAX_BYTES:
+                raise SourceError(
+                    f"Manifest line {number}: document exceeds {MAX_BYTES // 1_000_000} MB"
+                )
             try:
                 document, _ = parse_document(
                     registry,

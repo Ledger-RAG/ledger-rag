@@ -119,6 +119,56 @@ def test_markdown_headings_tables_fences() -> None:
         NativeParser().parse(b"| a |\n|---|\n| 1 | 2 |", fmt="markdown", filename="r.md")
 
 
+def test_html_rowspan_keeps_later_columns_aligned() -> None:
+    html = (
+        b"<table><thead><tr><th>Segment</th><th>Region</th><th>2024</th></tr></thead>"
+        b'<tr><td rowspan="2">Americas</td><td>US</td><td>10</td></tr>'
+        b"<tr><td>Canada</td><td>5</td></tr>"
+        b"<tr><td>Europe</td><td>UK</td><td>7</td></tr></table>"
+    )
+    table = NativeParser().parse(html, fmt="html", filename="r.html").tables[0]
+    assert table.header == ("Segment", "Region", "2024")
+    assert table.rows == (
+        ("Americas", "US", "10"),
+        ("Americas", "Canada", "5"),
+        ("Europe", "UK", "7"),
+    )
+
+
+def test_html_rowspan_is_bounded_and_never_repeats_numbers() -> None:
+    rows = b"".join(b"<tr><td>%d</td></tr>" % n for n in range(60))
+    html = (
+        b"<table><tr><th>Label</th><th>Value</th></tr>"
+        b'<tr><td rowspan="999999">Stub</td><td>1</td></tr>' + rows + b"</table>"
+    )
+    table = NativeParser().parse(html, fmt="html", filename="r.html").tables[0]
+    assert table.rows[0] == ("Stub", "1") and table.rows[49] == ("Stub", "48")
+    assert table.rows[50][0] != "Stub"  # the span stops after MAX_ROWSPAN rows
+    numbers = (
+        b'<table><tr><th>A</th><th>B</th></tr><tr><td rowspan="2">5</td><td>x</td></tr>'
+        b"<tr><td>y</td></tr></table>"
+    )
+    rows = NativeParser().parse(numbers, fmt="html", filename="n.html").tables[0].rows
+    assert rows == (("5", "x"), ("", "y"))
+
+
+def test_html_head_text_does_not_leak_into_the_body() -> None:
+    html = (
+        b"<html><head><title>T</title>stray head text<meta charset=x></head>"
+        b"<body><p>Body</p></body></html>"
+    )
+    parsed = NativeParser().parse(html, fmt="html", filename="h.html")
+    assert parsed.title == "T" and "stray" not in parsed.text and "Body" in parsed.text
+
+
+def test_delimited_cell_cap_matches_html(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ledger_rag.ingestion.parsers import native
+
+    monkeypatch.setattr(native, "MAX_TABLE_CELLS", 5)
+    with pytest.raises(ParseError, match="too large"):
+        NativeParser().parse(b"a,b\n1,2\n3,4\n", fmt="csv", filename="big.csv")
+
+
 def test_csv_tsv_strict() -> None:
     csv_data = b'Metric,2024,2023\nRevenue,10,9\nCost,"4,5",4\n'
     parsed = NativeParser().parse(csv_data, fmt="csv", filename="dir/fin.csv")
@@ -254,6 +304,26 @@ def test_docling_adapter_maps_items_without_importing_docling() -> None:
     assert block.page == 3 and block.section == ("ACME Annual Report", "Business")
 
 
+def test_docling_negative_offsets_are_clamped() -> None:
+    from ledger_rag.ingestion.parsers.docling import _table
+
+    item = SimpleNamespace(
+        data=SimpleNamespace(
+            num_rows=2,
+            num_cols=2,
+            table_cells=[
+                _cell("Name", -1, 1, -2, 1, True),
+                _cell("Value", 0, 1, 1, 2, True),
+                _cell("Rev", 1, 2, 0, 1),
+                _cell("5", 1, 2, 1, 2),
+            ],
+        )
+    )
+    table = _table(item, None, None)
+    assert table is not None and table.header == ("Name", "Value")
+    assert table.rows == (("Rev", "5"),)
+
+
 def test_docling_conversion_error_is_sanitized() -> None:
     class Boom:
         def convert(self, path: str) -> Any:
@@ -318,7 +388,9 @@ def test_oversized_table_chunks_repeat_header() -> None:
     assert all("| Metric | Value |" in c.text for c in chunks)
 
 
-def test_files_source_builds_documents_through_the_corpus_pipeline(tmp_path: Path) -> None:
+def test_files_source_builds_documents_through_the_corpus_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from ledger_rag.corpus.pipeline import plan
     from ledger_rag.corpus.sources import SourceError, load_documents
     from ledger_rag.corpus.spec import CorpusSpec
@@ -368,6 +440,14 @@ def test_files_source_builds_documents_through_the_corpus_pipeline(tmp_path: Pat
     )
     with pytest.raises(SourceError, match="Unsupported document format"):
         list(load_documents(spec(), tmp_path))
+    (root / "huge.txt").write_bytes(b"x")
+    (root / "manifest.jsonl").write_text(
+        '{"file":"huge.txt","id":"x","published_at":"2025-01-01"}\n'
+    )
+    monkeypatch.setattr("ledger_rag.corpus.sources.MAX_BYTES", 0)
+    with pytest.raises(SourceError, match="exceeds"):
+        list(load_documents(spec(), tmp_path))
+    monkeypatch.undo()
     (root / "manifest.jsonl").write_text('{"file":"kpi.csv","id":"x"}\n')
     with pytest.raises(SourceError, match="Invalid manifest entry"):
         list(load_documents(spec(), tmp_path))

@@ -9,6 +9,7 @@ import csv
 import io
 import re
 from html.parser import HTMLParser
+from typing import Any
 
 from ledger_rag.ingestion.parsers.base import ParseError
 from ledger_rag.ingestion.parsers.model import (
@@ -21,6 +22,7 @@ from ledger_rag.ingestion.parsers.model import (
 from ledger_rag.ingestion.parsers.tables import is_value, normalize_table
 
 MAX_TABLE_CELLS = 200_000
+MAX_ROWSPAN = 50
 _SKIP = frozenset({"script", "style", "head", "noscript", "template"})
 _BLOCKS = frozenset(
     {"p", "div", "li", "ul", "ol", "section", "article", "blockquote", "pre", "center",
@@ -59,9 +61,10 @@ def sec_heading_level(text: str) -> int | None:
 
 
 class _Cell:
-    def __init__(self, header: bool, colspan: int) -> None:
+    def __init__(self, header: bool, colspan: int, rowspan: int = 1) -> None:
         self.header = header
         self.colspan = colspan
+        self.rowspan = rowspan
         self.parts: list[str] = []
 
 
@@ -76,6 +79,8 @@ class _HTMLBlocks(HTMLParser):
         self._buffer: list[str] = []
         self._heading: int | None = None
         self._in_title = False
+        self._in_head = False
+        self._spans: dict[int, list[Any]] = {}  # column -> [rows left, propagated text]
         self._table_depth = 0
         self._grid: list[list[str]] = []
         self._header_flags: list[bool] = []
@@ -121,9 +126,13 @@ class _HTMLBlocks(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = {k: v or "" for k, v in attrs}
         if tag in _SKIP:
-            if tag != "head":
+            if tag == "head":
+                self._in_head = True
+            else:
                 self._skip += 1
             return
+        if tag == "body":
+            self._in_head = False  # a document with an unclosed <head> still has a body
         if tag == "title":
             self._in_title = True
         if self._skip:
@@ -138,6 +147,7 @@ class _HTMLBlocks(HTMLParser):
                 self._flush()
                 self._grid, self._header_flags, self._table_caption = [], [], ""
                 self._cells = 0
+                self._spans = {}
             self._table_depth += 1
         elif self._table_depth:
             self._table_tag(tag, values)
@@ -159,19 +169,45 @@ class _HTMLBlocks(HTMLParser):
             self._caption = []
         elif tag == "tr" and not nested:
             self._row, self._row_header = [], self._in_thead
+            self._fill_spans(self._row)
         elif tag in {"td", "th"} and self._row is not None and not nested:
             span = values.get("colspan", "1")
             colspan = min(int(span), 50) if span.isdigit() and int(span) > 0 else 1
-            self._cell = _Cell(tag == "th", colspan)
-            self._cells += colspan
-            if self._cells > MAX_TABLE_CELLS:
-                raise ParseError("HTML table is too large")
+            rows = values.get("rowspan", "1")
+            rowspan = min(int(rows), MAX_ROWSPAN) if rows.isdigit() and int(rows) > 0 else 1
+            self._cell = _Cell(tag == "th", colspan, rowspan)
+            self._count_cells(colspan)
         elif tag == "br" and self._cell is not None:
             self._cell.parts.append(" ")
 
+    def _count_cells(self, count: int) -> None:
+        self._cells += count
+        if self._cells > MAX_TABLE_CELLS:
+            raise ParseError("HTML table is too large")
+
+    def _fill_spans(self, row: list[str], *, through: int = -1) -> None:
+        """Place the values of cells spanning down into ``row`` at their columns.
+
+        Fills every column up to ``through`` (padding with empty text) and any span
+        starting exactly at the next free column, so later cells keep their column.
+        """
+        while self._spans and (len(row) in self._spans or len(row) <= through):
+            column = len(row)
+            held = self._spans.get(column)
+            if held is None:
+                row.append("")
+            else:
+                row.append(held[1])
+                held[0] -= 1
+                if held[0] <= 0:
+                    del self._spans[column]
+            self._count_cells(1)
+
     def handle_endtag(self, tag: str) -> None:
         if tag in _SKIP:
-            if tag != "head" and self._skip:
+            if tag == "head":
+                self._in_head = False
+            elif self._skip:
                 self._skip -= 1
             return
         if tag == "title":
@@ -203,11 +239,19 @@ class _HTMLBlocks(HTMLParser):
             text = clean("".join(cell.parts))
             # A spanning label (a header over several columns) applies to each column.
             fill = text if self._row and not is_value(text) else ""
+            column = len(self._row)
             self._row.append(text)
             self._row.extend([fill] * (cell.colspan - 1))
+            if cell.rowspan > 1:
+                # Labels propagate down the spanned rows; a number is never repeated.
+                carried = "" if is_value(text) else text
+                for offset in range(cell.colspan):
+                    self._spans[column + offset] = [cell.rowspan - 1, carried]
+            self._fill_spans(self._row)
             self._row_header = self._row_header or cell.header
             self._cell = None
         elif tag == "tr" and self._row is not None:
+            self._fill_spans(self._row, through=max(self._spans, default=-1))
             self._grid.append(self._row)
             self._header_flags.append(self._row_header)
             self._row = None
@@ -215,7 +259,7 @@ class _HTMLBlocks(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._in_title and not self._skip:
             self.title += data
-        elif not self._skip:
+        elif not self._skip and not self._in_head:
             self._text(data)
 
     def _finish_table(self) -> None:
@@ -349,8 +393,16 @@ def parse_delimited(
 ) -> ParsedDocument:
     delimiter = "\t" if fmt == "tsv" else ","
     reader = csv.reader(io.StringIO(decode(data), newline=""), delimiter=delimiter, strict=True)
+    rows: list[list[str]] = []
+    cells = 0
     try:
-        rows = [[clean(c) for c in row] for row in reader if any(c.strip() for c in row)]
+        for row in reader:
+            if not any(c.strip() for c in row):
+                continue
+            cells += len(row)
+            if cells > MAX_TABLE_CELLS:
+                raise ParseError("CSV/TSV table is too large")
+            rows.append([clean(c) for c in row])
     except csv.Error:
         raise ParseError("Malformed CSV/TSV") from None
     if len(rows) < 2:
