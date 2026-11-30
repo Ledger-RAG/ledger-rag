@@ -29,21 +29,26 @@ class _Strict(BaseModel):
 
 
 class SourceSpec(_Strict):
-    kind: Literal["dataset", "jsonl"]
+    kind: Literal["dataset", "jsonl", "files"]
     # Dataset registry name (kind = dataset).
     name: str = Field(default="", max_length=64)
-    # JSONL of documents, relative to the data root (kind = jsonl).
+    # JSONL of documents (kind = jsonl) or a directory with manifest.jsonl (kind = files),
+    # relative to the data root.
     path: str = Field(default="", max_length=512)
+    # Parser for kind = files: "auto" picks by file format (native, else Docling).
+    parser: Literal["auto", "native", "docling"] = "auto"
 
     @model_validator(mode="after")
     def complete(self) -> "SourceSpec":
         if self.kind == "dataset" and (not self.name or self.path):
             raise ValueError("A dataset source needs `name` and no `path`")
-        if self.kind == "jsonl":
+        if self.kind != "files" and self.parser != "auto":
+            raise ValueError("`parser` applies only to a files source")
+        if self.kind in {"jsonl", "files"}:
             if not self.path or self.name:
-                raise ValueError("A jsonl source needs `path` and no `name`")
+                raise ValueError("A jsonl or files source needs `path` and no `name`")
             if Path(self.path).is_absolute() or ".." in Path(self.path).parts:
-                raise ValueError("A jsonl path must be relative to the data root")
+                raise ValueError("A source path must be relative to the data root")
         return self
 
 

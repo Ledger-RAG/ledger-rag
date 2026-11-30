@@ -1,21 +1,27 @@
 """Source connectors: every source yields canonical ``Document`` records.
 
 Benchmark datasets come through the pinned, SHA-256-verified dataset registry;
-customer data comes through JSONL of ``Document`` records (one per line). New
+customer data comes through JSONL of ``Document`` records (one per line) or a
+``files`` directory whose ``manifest.jsonl`` lists raw filings (HTML, PDF, Markdown,
+CSV, text) that the parser registry turns into documents. New
 connectors (object storage, SEC EDGAR filings, document stores) implement the same
 generator contract, so validation, chunking, indexing and promotion stay shared.
 """
 
+import json
 from collections.abc import Iterator
+from datetime import date
 from pathlib import Path
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ledger_rag.core.models import Document
 from ledger_rag.corpus.spec import CorpusSpec
 from ledger_rag.evaluation.datasets.build import NORMALIZED, run
 from ledger_rag.evaluation.datasets.fetch import fetch_verified
 from ledger_rag.evaluation.datasets.schema import CorpusDocument
+from ledger_rag.ingestion.parsers import ParseError, ParserRegistry, default_registry
+from ledger_rag.ingestion.parsers.documents import parse_document
 
 
 class SourceError(ValueError):
@@ -67,9 +73,68 @@ def _jsonl_documents(spec: CorpusSpec, data_root: Path) -> Iterator[Document]:
                 raise SourceError(f"Invalid document at JSONL line {number}") from None
 
 
+class ManifestEntry(BaseModel):
+    """One raw file of a ``files`` source; ``published_at`` is never inferred."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    file: str = Field(min_length=1, max_length=512)
+    id: str = Field(min_length=1, max_length=200)
+    published_at: date
+    title: str | None = Field(default=None, max_length=500)
+    source: str | None = Field(default=None, max_length=2048)
+    allowed_groups: list[str] = Field(default_factory=list, max_length=100)
+    metadata: dict[str, str] = Field(default_factory=dict)
+
+
+def _file_documents(
+    spec: CorpusSpec, data_root: Path, registry: ParserRegistry | None = None
+) -> Iterator[Document]:
+    registry = registry or default_registry()
+    root = (data_root / spec.source.path).resolve()
+    if not root.is_relative_to(data_root.resolve()):
+        raise SourceError("Files source must stay inside the data root")
+    manifest = root / "manifest.jsonl"
+    if not manifest.is_file():
+        raise SourceError(f"Files source {spec.source.path} has no manifest.jsonl")
+    with manifest.open() as stream:
+        for number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            try:
+                entry = ManifestEntry.model_validate(json.loads(line))
+            except (ValidationError, ValueError):
+                raise SourceError(f"Invalid manifest entry at line {number}") from None
+            path = (root / entry.file).resolve()
+            if not path.is_relative_to(root) or not path.is_file():
+                raise SourceError(f"Manifest line {number} names a file outside the source")
+            try:
+                document, _ = parse_document(
+                    registry,
+                    path.read_bytes(),
+                    path.name,
+                    document_id=entry.id,
+                    tenant_id=spec.tenant,
+                    published_at=entry.published_at,
+                    source=entry.source or f"file:{entry.file}",
+                    parser=spec.source.parser,
+                    title=entry.title,
+                    allowed_groups=entry.allowed_groups,
+                    metadata=entry.metadata,
+                )
+            except (ParseError, ValidationError) as exc:
+                raise SourceError(
+                    f"Manifest line {number}: {type(exc).__name__}: "
+                    f"{exc if isinstance(exc, ParseError) else 'invalid document'}"
+                ) from None
+            yield document
+
+
 def load_documents(spec: CorpusSpec, data_root: Path) -> Iterator[Document]:
     if spec.source.kind == "dataset":
         return _dataset_documents(spec, data_root)
+    if spec.source.kind == "files":
+        return _file_documents(spec, data_root)
     return _jsonl_documents(spec, data_root)
 
 
