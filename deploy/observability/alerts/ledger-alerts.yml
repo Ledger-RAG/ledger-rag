@@ -1,0 +1,143 @@
+# Prometheus alert rules for the Ledger engine. Metric names match the engine registry
+# (observability/telemetry.py, voice/metrics.py, retrieval/qdrant.py); series arrive through
+# the OTel Collector Prometheus exporter, so rules never filter on the job label.
+# Thresholds are starting points, not measured SLOs: tune them against production traffic.
+groups:
+  - name: ledger-availability
+    rules:
+      - alert: LedgerMetricsScrapeDown
+        expr: up{job="ledger-collector"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: Prometheus cannot scrape the OTel Collector
+          description: No metrics are arriving; every other Ledger alert is blind until this clears.
+      - alert: LedgerEngineMetricsAbsent
+        expr: absent(ledger_http_requests_total)
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: Engine request metrics are missing
+          description: The Collector's authenticated engine scrape is failing or the engine is down.
+      - alert: LedgerHigh5xxRatio
+        expr: |
+          sum(rate(ledger_http_requests_total{status=~"5.."}[5m]))
+            / sum(rate(ledger_http_requests_total[5m])) > 0.05
+          and sum(rate(ledger_http_requests_total[5m])) > 0.05
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: More than 5% of requests fail with 5xx
+          description: 5xx ratio is {{ $value | humanizePercentage }} over 5 minutes.
+
+  - name: ledger-latency
+    rules:
+      - alert: LedgerHttpP95Latency
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(ledger_http_duration_seconds_bucket{route!~".*(health|ready|metrics).*"}[5m]))) > 5
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: HTTP p95 latency above 5s
+          description: p95 is {{ $value | humanizeDuration }}.
+      - alert: LedgerHttpP99Latency
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le) (rate(ledger_http_duration_seconds_bucket{route!~".*(health|ready|metrics).*"}[5m]))) > 15
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: HTTP p99 latency above 15s
+          description: p99 is {{ $value | humanizeDuration }}.
+      - alert: LedgerRetrievalSlow
+        expr: histogram_quantile(0.95, sum by (le, profile) (rate(ledger_retrieval_seconds_bucket[5m]))) > 1.5
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: Retrieval p95 above 1.5s for profile {{ $labels.profile }}
+          description: Check Qdrant, the embedding endpoint and the reranker.
+      - alert: LedgerGenerationSlow
+        expr: histogram_quantile(0.95, sum by (le, profile) (rate(ledger_generation_seconds_bucket[5m]))) > 8
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: LLM generation p95 above 8s for profile {{ $labels.profile }}
+          description: Suspect provider latency or timeouts.
+      - alert: LedgerVoiceFirstAudioSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(ledger_voice_first_audio_seconds_bucket[5m]))) > 2
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: Voice first-audio p95 above 2s
+          description: Callers hear dead air; check STT, retrieval and TTS first-byte panels.
+
+  - name: ledger-quality
+    rules:
+      - alert: LedgerAbstentionRateHigh
+        expr: |
+          sum by (profile) (rate(ledger_abstentions_total[15m]))
+            / sum by (profile) (rate(ledger_generation_seconds_count[15m])) > 0.4
+          and sum by (profile) (rate(ledger_generation_seconds_count[15m])) > 0.02
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: Abstentions exceed 40% for profile {{ $labels.profile }}
+          description: Possible index drift, over-narrow ACL or retrieval regression ({{ $value | humanizePercentage }}).
+      - alert: LedgerQdrantRejectedPoints
+        expr: sum by (reason) (increase(ledger_qdrant_rejected_points_total[10m])) > 0
+        for: 0m
+        labels: {severity: critical}
+        annotations:
+          summary: Qdrant points rejected ({{ $labels.reason }})
+          description: Non-zero means schema corruption or a tenant/ACL/as-of filter bug. Investigate immediately; counts only are logged.
+      # The two rules below need metrics the engine does not emit yet. They stay silent
+      # (no data) until the instrumentation exists and are listed so the contract is explicit.
+      - alert: LedgerCitationValidationFailures
+        expr: sum(rate(ledger_citation_validation_failures_total[15m])) > 0.05
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: Citation validation failures are elevated
+          description: Requires ledger_citation_validation_failures_total (not emitted yet).
+      - alert: LedgerRerankerSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(ledger_reranker_seconds_bucket[5m]))) > 3
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: Reranker p95 above 3s
+          description: Requires ledger_reranker_seconds (not emitted yet); the default reranker timeout is 3s.
+
+  - name: ledger-security
+    rules:
+      - alert: LedgerAuthFailureSpike
+        expr: sum(rate(ledger_http_requests_total{status="401"}[5m])) > 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: Sustained 401 responses
+          description: Possible credential stuffing, expired client tokens or an IdP key rotation problem.
+      - alert: LedgerForbiddenSpike
+        expr: sum(rate(ledger_http_requests_total{status="403"}[5m])) > 0.5
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: Sustained 403 responses
+          description: Principals are probing scopes or documents they cannot access.
+      - alert: LedgerRateLimitingActive
+        expr: |
+          sum(rate(ledger_http_requests_total{status="429"}[5m]))
+            / sum(rate(ledger_http_requests_total[5m])) > 0.1
+          and sum(rate(ledger_http_requests_total[5m])) > 0.05
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: More than 10% of requests are rate limited
+          description: Either a client is abusive or quotas are too tight ({{ $value | humanizePercentage }}).
+      - alert: LedgerRateLimiterUnavailable
+        expr: sum(increase(ledger_http_requests_total{status="503"}[5m])) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 503 responses observed
+          description: Includes rate limiter capacity exhaustion and identity provider outages; correlate with auth logs.
