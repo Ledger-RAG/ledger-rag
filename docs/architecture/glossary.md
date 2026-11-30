@@ -6,7 +6,7 @@ Terms used across this handbook, with the source that defines each one.
 |---|---|---|
 | Abstention | An answer with no content, citations or calculations, plus client-safe reason codes | [abstention.py](../../services/engine/src/ledger_rag/generation/abstention.py) |
 | Activity event | A safe SSE event that names a pipeline stage, tool and outcome; never reasoning text | [CHAT_API.md](../CHAT_API.md#activity-additive) |
-| Admission slot | One permit of the engine's per-process query semaphore | [app.py](../../services/engine/src/ledger_rag/api/app.py#L195-L206) |
+| Admission slot | One permit of the engine's per-process query semaphore | [slot](../../services/engine/src/ledger_rag/api/app.py#L291-L302) |
 | ADR | A numbered architecture decision record in `docs/adr`, such as `0006`; the project's decision format | [docs/adr](../adr/) |
 | `as_of` | Publication-date cutoff for evidence; not a fiscal year | [AGENTS.md](../../AGENTS.md) |
 | Chunk | A tenant-owned piece of a document with groups, publication date and text | [models.py](../../services/engine/src/ledger_rag/core/models.py) |
@@ -16,7 +16,7 @@ Terms used across this handbook, with the source that defines each one.
 | Evidence event | The SSE event that lists retrieved sources before generation; not an answer | [evidence.py](../../services/engine/src/ledger_rag/generation/evidence.py#L71-L78) |
 | Group ACL | `allowed_groups` on a chunk; an empty list allows every group in the tenant | [memory.py](../../services/engine/src/ledger_rag/retrieval/memory.py#L14-L19) |
 | Hit | A chunk with a retrieval score | [models.py](../../services/engine/src/ledger_rag/core/models.py) |
-| Index identity | Embedding model, dimensions and text rendering that bind a collection | [AGENTS.md](../../AGENTS.md), [ARCHITECTURE.md](../ARCHITECTURE.md#3-retrieval-and-index-contracts) |
+| Index identity | Embedding model, dimensions and text rendering that bind a collection; with a non-`legacy` ANN strategy, also the effective HNSW and quantization settings | [AGENTS.md](../../AGENTS.md), [ARCHITECTURE.md](../ARCHITECTURE.md#3-retrieval-and-index-contracts), [qdrant.py](../../services/engine/src/ledger_rag/retrieval/qdrant.py#L166-L200), [ann_identity](../../services/engine/src/ledger_rag/retrieval/ann.py#L339-L359) |
 | `ledgerctl` | Operator CLI that keeps secrets in SOPS + age and delivers them to runtimes | [SECRETS.md](../SECRETS.md) |
 | Principal | The authenticated subject, tenant, roles and groups derived from the token | [auth.py](../../services/engine/src/ledger_rag/security/auth.py) |
 | Profile | `chat` (tools, reranker, history) or `voice` (bounded fast path) | [service.py](../../services/engine/src/ledger_rag/orchestration/service.py#L96-L120) |

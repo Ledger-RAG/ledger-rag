@@ -91,7 +91,13 @@ and upgraded only after the voice regression suite passes.
    that TTS receives only engine-validated text or the fixed abstention.
 2. **Security parity.** Twilio signature and per-call token are checked before
    media; browser-origin WebSockets are rejected; the current frame, session,
-   transcript and deadline bounds are ported with their tests.
+   transcript and deadline bounds are ported with their tests. The in-process
+   gateway also checks the `reader` role before it spends the `voice` quota. It
+   closes with 1008 on failed authentication or a missing role, and with 1013 on an
+   exhausted quota, a server error or an audit-log outage
+   ([_authenticate](../../services/engine/src/ledger_rag/voice/transport.py#L103-L144),
+   [audit-outage test](../../services/engine/tests/integration/test_enterprise_wiring.py#L598-L616)).
+   The engine applies the same role-before-quota order to `POST /v1/query`.
 3. **Barge-in.** Caller speech during playback sends Twilio `clear` and cancels
    in-flight engine and TTS work, releasing session capacity.
 4. **Long sessions on Modal.** A 15-minute WebSocket session survives with the

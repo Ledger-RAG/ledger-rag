@@ -112,6 +112,12 @@ collection metadata. Serving reads `LEDGER_CHUNK_PROFILE` and
 disagrees, naming both profiles in the error. A missing `chunk_profile` key means
 `v1`, so existing v1 collections keep working unchanged.
 
+The engine's `POST /v1/documents` chunks with `LEDGER_CHUNK_PROFILE`, so API writes
+match the served collection's identity. With `v3` it returns 409, because only the
+corpus pipeline has the cached summaries that v3 needs. Startup seed data refuses
+`v3` for the same reason ([api_chunks](../services/engine/src/ledger_rag/api/app.py#L77-L87),
+[seed](../services/engine/src/ledger_rag/api/app.py#L163-L171)).
+
 ```bash
 uv run --locked --group compute modal run compute/ingestion.py \
   --collection finqa_gte_modernbert_v2ctx_1 --chunk-profile v2 \
@@ -320,7 +326,10 @@ coordinator in this implementation.
   text, plus a lazy-imported **Docling** adapter (`docling.py`) for PDF/DOCX/PPTX/XLSX.
   Unsupported formats raise `UnsupportedFormatError` and missing optional `docling`
   raises `ParserUnavailableError` (no silent fallback). `corpus/sources.py` supports
-  `kind = "files"` manifests with explicit `published_at` and path-escape checks.
+  `kind = "files"` sources: a `manifest.jsonl` in the source directory lists each file
+  with an explicit `published_at`, which is never inferred. Files must stay inside the
+  source directory and hold at most 25,000,000 bytes; a parse failure fails the source
+  ([_file_documents](../services/engine/src/ledger_rag/corpus/sources.py#L91-L135)).
 - **Hierarchical chunking (`ingestion/hierarchical.py`):** opt-in parent-child chunker
   preserving complete tables, section breadcrumbs, and verbatim unit/exception lines
   (e.g. `(in millions, except per share amounts)`), with bounded output budgets and
@@ -328,12 +337,23 @@ coordinator in this implementation.
   migration before replacing `v1`/`v2`/`v3`.
 - **Incremental builds & promotion gate (`corpus/promotion.py`, `corpus/cli.py`):**
   `python -m ledger_rag.corpus diff`, `build --base serving|NAME [--promote]`, `gate`,
-  and `rollback [--to BUILD]`. Unchanged chunks reuse stored dense vectors only after
-  verifying tenant ownership, embedding/chunk identity, dimensions and finiteness;
-  ACL disagreements across chunks trigger re-write. When `[gate]` is configured in the
-  corpus spec, promotion requires a golden fixture passing NDCG@k/MRR/Recall@k floors
-  and independent tenant/ACL/`as_of` isolation checks (`gate_failed` builds are never
-  promotable or rollback targets).
+  and `rollback [--to BUILD]`. A document is `unchanged` only when its content version
+  and chunk IDs match the base; a build with no change returns `unchanged` and writes
+  nothing. Unchanged chunks reuse stored dense vectors only after
+  verifying tenant ownership, embedding/chunk identity, dimensions and finiteness.
+  Payloads, including ACLs, are always rewritten from the current documents. An
+  unchanged document whose ACL changed, or whose base chunks disagree on ACLs, is
+  reported as `acl_changed`
+  ([diff_documents](../services/engine/src/ledger_rag/corpus/promotion.py#L79-L131)).
+  When `[gate]` is configured in the
+  corpus spec, promotion requires a golden fixture passing NDCG@k/MRR/Recall@k floors,
+  no metric dropping more than `max_regression` (default 0.02) below the current
+  serving build when one exists,
+  and independent tenant/ACL/`as_of` isolation checks. A missing golden set is an
+  error, not a skipped gate (`gate_failed` builds are never
+  promotable or rollback targets; [check_gate](../services/engine/src/ledger_rag/corpus/promotion.py#L300-L326);
+  missing golden set: [pipeline](../services/engine/src/ledger_rag/corpus/pipeline.py#L128-L129),
+  [cli](../services/engine/src/ledger_rag/corpus/cli.py#L78-L84)).
 
 ## Validation and sources
 

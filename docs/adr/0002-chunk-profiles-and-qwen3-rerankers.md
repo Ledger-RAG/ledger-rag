@@ -355,7 +355,9 @@ Harness wiring:
 - **Qwen3 query embedding:** deploy [inference](../../compute/inference.py) with
   `LEDGER_EMBED_MODEL=Qwen/Qwen3-Embedding-0.6B` and the pinned revision. Pass
   `--embedding-model`, `--embedding-dimensions 1024`, `--embedding-space-id`
-  and `--query-prefix`.
+  and `--query-prefix`. The TEI router receives the `ledger-tei` key as its
+  `API_KEY` environment variable, never in argv, which other processes can read
+  ([_router](../../compute/inference.py#L91-L113)).
 - **Qwen3 rerankers:** `modal deploy compute/reranker.py`, then pass the class web URL
   as `--reranker-url`, with `LEDGER_RERANKER_API_KEY` set to the `ledger-tei` key.
   The default finance instruction is applied server-side.

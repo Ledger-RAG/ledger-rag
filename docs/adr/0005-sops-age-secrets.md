@@ -45,6 +45,11 @@ tokens are operator-only by manifest rule. See [secrets](../SECRETS.md).
 - Changes are reviewable git commits in the private store; `sops set
   --value-stdin` keeps unrelated ciphertexts unchanged.
 - Runtimes hold delivered copies (no keyless access), and reads are not audited.
+- Cloudflare delivery runs third-party `wrangler` code through `npx`, so it gets an
+  allowlisted environment with only the Cloudflare credentials, never the age
+  identity or Modal tokens ([CloudflarePublisher](../../tools/ledgerctl/src/ledgerctl/sync.py#L133-L173)).
+  `ledgerctl set --stdin` strips one trailing LF, CRLF or CR, so a Windows-written file
+  stores no stray `\r` ([_read_value](../../tools/ledgerctl/src/ledgerctl/cli.py#L68-L79)).
 - The age identity is a crown jewel: Keychain plus one offline backup. Its
   compromise exposes every stored revision and requires rotating all providers.
 - The previous Vault artifacts (`deploy/vault`, the production Compose overlay,

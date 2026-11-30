@@ -43,9 +43,16 @@ There is no conversation/session database, conversation cache, or resume API.
   `as_of` limits **publication date**, not financial reporting period.
 - The caller supplies any history on each request. Nothing is saved globally.
 
-Question length, authentication, rate limits, body limits, deadlines, and
-concurrency limits are unchanged. Authentication and request validation failures
-occur before the SSE response and retain ordinary HTTP error statuses.
+Question length, authentication, body limits, deadlines, and concurrency limits
+are unchanged. A caller must hold the `reader` role (403) before it spends one
+token from its principal and tenant `chat` buckets (429)
+([identity](../services/engine/src/ledger_rag/api/app.py#L239-L279)). With PII
+screening on, the API redacts the question and history, rejects them with 400
+in `block` mode, and returns 422 when redaction would push the request past its
+size limits ([screened](../services/engine/src/ledger_rag/api/app.py#L536-L547);
+[boundary controls](ARCHITECTURE.md#2-query-execution-and-evidence-boundary)).
+Authentication, role, quota, PII and request validation failures occur before the
+SSE response and retain ordinary HTTP error statuses.
 
 ## SSE wire contract
 
@@ -181,6 +188,18 @@ add citations later; the final answer's citations are authoritative for the
 answer. Citation quotes are intentionally exposed authorized evidence, unlike
 private tool protocol messages.
 
+Before the API sends `evidence`, two optional gates run
+([stream](../services/engine/src/ledger_rag/api/app.py#L576-L650)):
+
+- With PII response screening on, the API redacts citation titles, quotes and
+  `source` fields and the `sources` list. It drops a citation or source that `block`
+  mode flags or that a redaction would push past a bound. It also drops an external
+  citation whose source would change
+  ([screen_evidence](../services/engine/src/ledger_rag/security/boundary.py#L427-L466)).
+- With auditing on, the API records the release of the remaining document IDs
+  first. A failed audit write produces `error`, and no `evidence` leaves
+  ([audit_evidence](../services/engine/src/ledger_rag/security/boundary.py#L469-L494)).
+
 ### `answer`, `done`, `error`
 
 `answer` carries the `Answer` JSON. The first nine fields are unchanged; the last
@@ -267,6 +286,16 @@ The server validates every `answer` before sending it:
   mentions, so no draft text or evidence leaks through an abstention.
 - Every citation a calculation references (step lineage and operand provenance)
   is present in `citations`.
+- With PII response screening on, the service screens the answer text, citation
+  titles, quotes and sources, and calculation operands. `redact` rewrites the answer
+  and citations, and `verification.unsupported_numbers` keeps only spans still present
+  in the redacted answer. `block` mode, an operand with PII, a broken bound or a
+  changed external source withholds the whole answer as an abstention
+  ([_screen_response](../services/engine/src/ledger_rag/orchestration/service.py#L343-L393)).
+- With auditing on, the API records the answer before it sends it. A failed write
+  produces `error` instead of `answer` on the stream, and HTTP 500
+  `Audit log unavailable` on `/v1/query`
+  ([audit_unavailable](../services/engine/src/ledger_rag/api/app.py#L304-L308)).
 - Sizes are bounded. These are the limits:
 
 | Field | Limit |
@@ -322,8 +351,12 @@ expression evaluator. Each step is `{op, args}` with `op` in `add`, `subtract`,
 
 - `{citation_id, quote}`: an exact span of that citation's text containing one
   complete number. The service parses it (commas, `(1,234)` negatives, currency,
-  `%`/`percent`/`bps`/`percentage points`, `thousand|million|billion` and
-  `k|m|bn`) and records the source value, scale and unit.
+  `%`/`percent`/`bps`/`percentage points`, `thousand|million|billion|trillion` and
+  `mn|bn|tn`) and records the source value, scale and unit. The single letters
+  `k|m|mm|b|t` are a scale only next to a currency (`$5m`, `$5 mm`). Without one,
+  a glued letter (`10b-5`, `3m`) is an identifier, and a spaced letter (`5 m`) is a
+  unit, so the value stays unscaled
+  ([extract_numbers](../services/engine/src/ledger_rag/generation/program.py#L186-L267)).
 - `{ref: "#n"}`: the result of an earlier step (0-based).
 - `{constant}`: one of 1, 2, 4, 12, 100, 1000, 1000000, only as the single
   scaling or offset argument of a step that also has an evidence-backed argument:
@@ -331,6 +364,15 @@ expression evaluator. Each step is `{op, args}` with `op` in `add`, `subtract`,
   `1` in `add`/`subtract` next to a ratio (`1 + growth`). Steps made only of
   constants, constants in table ops, `greater` or `percent_change`, and
   arithmetic on a `greater` result are rejected.
+
+The calculator also probes each step for evidence dependence. It recomputes the
+step at 4 random substitutions of the distinct evidence values. A step whose
+probes all agree, such as `x / x`, `x - x` or `percent_change(a, a)`, does not
+depend on the evidence. It is recorded with `evidence_backed: false`, counts as a
+constant for later steps, and supports no answer number. A probe that leaves the
+real numbers also marks the step as not evidence-backed
+([_probe_step](../services/engine/src/ledger_rag/generation/program.py#L776-L807),
+[run_program](../services/engine/src/ledger_rag/generation/program.py#L861-L947)).
 
 Each step records its own citation lineage and a result kind: evidence
 percentages become ratios (fractions), `percent_change` and `ratio x 100` are
@@ -348,9 +390,13 @@ Numeric verification is deterministic and runs for both profiles (voice adds no
 LLM call). Answers are split into sentences or lines; a sentence without its own
 `[Cn]` markers inherits its paragraph's markers. Every number in a sentence must
 match either a number in that sentence's cited evidence or a step result of a
-program bound to one of those citations. Years without currency or scale,
+program bound to one of those citations. Answer years without currency or scale,
 citation markers, list markers, dates, ordinals, `Item 7`/`Note 12`/`10-K` style
-identifiers and `FY2009`/`Q3` tokens are ignored. Matching:
+identifiers and `FY2009`/`Q3` tokens are ignored. Full dates (`March 3, 2010`,
+`31 December 2023`) are masked with their year in the evidence too, so a date's
+year never supports an amount. A bare year-like value in an evidence table cell
+stays a value ([check_numbers](../services/engine/src/ledger_rag/generation/verification.py#L152-L204)).
+Matching:
 
 - compares scaled values (`$1.2 billion` matches `1,200 million`) and, when one
   side is unscaled, the written mantissa (`120` matches `USD 120 million`);
@@ -364,7 +410,12 @@ identifiers and `FY2009`/`Q3` tokens are ignored. Matching:
   or scaled amount; a percent result supports only percentages; amounts are
   compared at full scale; `greater` results support nothing;
 - checks numbers glued to letters (`3.5x`, `12k`, `40m`) using their mantissa and
-  any known scale, so they cannot slip through unverified;
+  any known scale, so they cannot slip through unverified. Spaced and glued scale
+  letters (`$5 B`, `$5 mm`, `$1.2T`, `$1.2 tn`) are read as scales;
+- counts digit groups that it cannot parse, such as non-US grouping (`87,5%`,
+  `€1.234,5`, `₹12,34,567`), as unsupported. A group copied verbatim from a cited
+  quote is supported as written
+  ([unparsed_numbers](../services/engine/src/ledger_rag/generation/program.py#L270-L283));
 - ignores sign, because answers often say "a loss of $1,234" for `(1,234)`.
 
 `LEDGER_VERIFICATION_MODE` is `enforce` (default: abstain with status `failed`),

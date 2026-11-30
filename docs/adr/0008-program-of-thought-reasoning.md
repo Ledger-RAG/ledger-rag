@@ -57,7 +57,18 @@ Technique evidence that shaped the design:
    (`grounding`), it is executed deterministically, and N samples vote on the
    executed value (`consistency`). Similar *training* problems with gold programs
    are retrieved by BM25 as exemplars (`exemplars`). The DSL is not Python, so no
-   sandbox is needed and tools stay bounded and read-only.
+   sandbox is needed and tools stay bounded and read-only. The parser bounds call
+   nesting at `MAX_STEPS` (16), so a degenerate reply is a parse error, not a
+   `RecursionError` ([_Scanner.call](../../services/engine/src/ledger_rag/reasoning/dsl.py#L130-L157)).
+   A later unit-aware verifier (`verifier`) executes a program once with units
+   attached. It reports scale, percent, sign, period and stated-answer slips as
+   coded diagnostics, and `guard_candidates` demotes samples with error-level
+   diagnostics before voting (warnings do not demote)
+   ([verify_program](../../services/engine/src/ledger_rag/reasoning/verifier.py#L692-L718),
+   [guard_candidates](../../services/engine/src/ledger_rag/reasoning/verifier.py#L743-L770)).
+   Only the deterministic golden fixture runner uses it
+   ([golden.py](../../services/engine/src/ledger_rag/evaluation/benchmarks/golden.py#L151-L157)).
+   The 2026-11-09 measurements predate it, and its thresholds are unmeasured proposals.
 2. **Official metrics only for benchmark claims.** The FinQA executor is vendored
    byte-for-byte (MIT, hash-pinned by a test); it reproduces all 8,281 FinQA gold
    `exe_ans` values and, with the documented bare-number lookup rule, ConvFinQA's.

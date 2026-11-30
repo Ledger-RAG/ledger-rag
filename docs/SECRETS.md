@@ -35,7 +35,7 @@ secret managers, registries) and what this design does not provide are recorded 
 |---|---|
 | `ledgerctl init` | First-time setup, safe to re-run: identity in the Keychain, encrypted store, internal keys; lists what is still missing |
 | `ledgerctl status` | Per environment: `set`, `MISSING`, `optional`, `const`; and whether each runtime has the current revision |
-| `ledgerctl set NAME` | Hidden prompt (or `--stdin`); writes every environment the manifest declares unless `--env` narrows it; commits to the store |
+| `ledgerctl set NAME` | Hidden prompt (or `--stdin`, which strips one trailing LF, CRLF or CR); writes every environment the manifest declares unless `--env` narrows it; commits to the store ([_read_value](../tools/ledgerctl/src/ledgerctl/cli.py#L68-L79)) |
 | `ledgerctl unset NAME` | Removes a value |
 | `ledgerctl rotate [NAME ...]` | Regenerates internal credentials (all generated ones by default) |
 | `ledgerctl run [--env dev] -- CMD` | **Inject**: runs one command with that environment's settings and secrets |
@@ -111,7 +111,13 @@ tool ships with macOS and needs no extra dependency.
 - The API reads settings from `LEDGER_*` environment variables only. The former
   `LEDGER_SECRETS_DIR` secret-file mechanism now fails at startup on purpose.
 - Cloudflare delivery (`wrangler secret bulk` via stdin, stale keys deleted) is
-  implemented but has no target until the Cloudflare Worker exists.
+  implemented but has no target until the Cloudflare Worker exists. `npx` downloads
+  and runs `wrangler`, so `ledgerctl` gives it an allowlisted environment: the
+  variables npm and node need (such as `PATH`, `HOME`, proxy and CA settings) plus
+  `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. The age identity, Modal tokens
+  and other secrets never reach it
+  ([CloudflarePublisher](../tools/ledgerctl/src/ledgerctl/sync.py#L133-L173),
+  [_node_variable](../tools/ledgerctl/src/ledgerctl/sync.py#L128-L130)).
 
 ## Adding a secret
 
