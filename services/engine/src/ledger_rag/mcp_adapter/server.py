@@ -32,8 +32,16 @@ from ledger_rag.external.errors import ExternalDataError
 from ledger_rag.external.service import ExternalSession
 from ledger_rag.external.tools import SCHEMAS, run_external_tool
 from ledger_rag.generation.evidence import citations_from_hits
+from ledger_rag.observability.audit import AuditEventType
 from ledger_rag.orchestration.service import RagService
 from ledger_rag.security.auth import Authenticator
+from ledger_rag.security.boundary import (
+    audit_doc_ids,
+    audit_request_id,
+    authenticate_audited,
+    screen_query,
+)
+from ledger_rag.security.ratelimit import Bucket
 
 
 class SearchArguments(BaseModel):
@@ -48,6 +56,7 @@ class SearchArguments(BaseModel):
 class CallContext:
     service: RagService
     principal: Principal
+    request_id: str | None = None
     task: asyncio.Task[Any] | None = None
     closed: bool = False
 
@@ -108,10 +117,42 @@ async def run_tool(context: CallContext, params: CallToolRequestParams) -> CallT
             if params.name == "search_evidence":
                 parsed = SearchArguments.model_validate(params.arguments or {})
                 query = QueryRequest.model_validate(parsed.model_dump())
-                hits, _ = await context.service.retrieve(query, context.principal)
-                payload: dict[str, Any] = {
-                    "citations": [c.model_dump(mode="json") for c in citations_from_hits(hits)]
-                }
+                service = context.service
+                if service.pii is not None:
+                    screened = await screen_query(
+                        service.pii,
+                        service.audit,
+                        query,
+                        context.principal,
+                        request_id=context.request_id,
+                    )
+                    if screened.blocked:
+                        return CallToolResult(
+                            content=[
+                                TextContent(
+                                    type="text",
+                                    text=json.dumps({"error": "Request blocked by PII policy"}),
+                                )
+                            ],
+                            is_error=True,
+                        )
+                    query = screened.query
+                hits, retrieval_ms = await service.retrieve(query, context.principal)
+                found = citations_from_hits(hits)
+                payload: dict[str, Any] = {"citations": [c.model_dump(mode="json") for c in found]}
+                if service.audit is not None:
+                    await service.audit.arecord(
+                        AuditEventType.QUERY,
+                        principal=context.principal,
+                        request_id=audit_request_id(context.request_id),
+                        as_of=query.as_of,
+                        doc_ids=audit_doc_ids(c.document_id for c in found),
+                        outcome="answered" if found else "abstained",
+                        citation_count=len(found),
+                        abstained=not found,
+                        latency_ms=retrieval_ms,
+                        decisions={"profile": query.profile.value, "channel": "mcp"},
+                    )
             elif params.name in SCHEMAS:
                 data = context.service.external
                 if data is None or not data.entitled(context.principal):
@@ -217,16 +258,41 @@ class MCPAdapter:
             origin = request.headers.get("origin")
             if origin is not None and origin not in self.settings.mcp_allowed_origins:
                 raise HTTPException(403, "Origin is not allowed")
-            principal = await self.auth.authenticate(request.headers.get("authorization"))
+            request_id = scope.get("state", {}).get("request_id")
+            principal = await authenticate_audited(
+                self.auth,
+                state.audit,
+                request.headers.get("authorization"),
+                request_id=request_id,
+            )
             if "reader" not in principal.roles:
+                if state.audit is not None:
+                    await state.audit.arecord(
+                        AuditEventType.AUTH_FAILURE,
+                        principal=principal,
+                        request_id=audit_request_id(request_id),
+                        outcome="missing_role",
+                        decisions={"channel": "mcp"},
+                    )
                 raise HTTPException(403, "reader role required")
-            state.limiter.check(principal)
+            decision = await state.limiter.acquire(
+                Bucket.CHAT, principal.tenant_id, principal.subject
+            )
+            if not decision.allowed and state.audit is not None:
+                await state.audit.arecord(
+                    AuditEventType.RATE_LIMITED,
+                    principal=principal,
+                    request_id=audit_request_id(request_id),
+                    outcome="denied",
+                    decisions={"bucket": decision.bucket.value, "scope": decision.scope},
+                )
+            decision.raise_if_denied()
             try:
                 await asyncio.wait_for(state.slots.acquire(), timeout=0.01)
             except TimeoutError:
                 raise HTTPException(503, "Service is at capacity") from None
             try:
-                context = CallContext(state.service, principal)
+                context = CallContext(state.service, principal, request_id)
                 token = _context.set(context)
                 try:
                     async with request_deadline(self.settings.query_deadline_seconds):

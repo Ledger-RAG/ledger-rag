@@ -108,6 +108,15 @@ def _check_token(value: str) -> str:
     return value
 
 
+def is_audit_token(value: str) -> bool:
+    """True when ``value`` may be recorded as an identifier (no whitespace, credentials, PII)."""
+    try:
+        _check_token(value)
+    except ValueError:
+        return False
+    return True
+
+
 Token = Annotated[str, AfterValidator(_check_token)]
 Code = Annotated[str, StringConstraints(pattern=_CODE_PATTERN)]
 RequestId = Annotated[str, StringConstraints(pattern=_REQUEST_ID_PATTERN)]

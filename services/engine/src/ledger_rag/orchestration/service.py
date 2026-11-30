@@ -8,6 +8,7 @@ from opentelemetry.trace import Span
 from ledger_rag.core.config import Settings
 from ledger_rag.core.contracts import Provider, Retriever
 from ledger_rag.core.models import (
+    MAX_ANSWER_CHARS,
     MAX_CALCULATIONS,
     Answer,
     Calculation,
@@ -17,6 +18,7 @@ from ledger_rag.core.models import (
     QueryRequest,
     Verification,
 )
+from ledger_rag.core.retry import time_remaining
 from ledger_rag.external.service import ExternalData, ExternalSession
 from ledger_rag.generation.abstention import AbstentionPolicy
 from ledger_rag.generation.evidence import (
@@ -32,12 +34,22 @@ from ledger_rag.generation.verification import (
     citation_coverage,
     make_groundedness_verifier,
 )
+from ledger_rag.observability.audit import AuditLogger
 from ledger_rag.observability.spans import safe_span
 from ledger_rag.orchestration.activity import ActivityCallback, activity
 from ledger_rag.orchestration.chat import ChatContext, ChatState, run_chat
+from ledger_rag.orchestration.crag import (
+    CragConfig,
+    CragContext,
+    ProviderEvidenceGrader,
+    initial_state,
+    run_crag,
+)
 from ledger_rag.planning.decomposition import reciprocal_rank_fusion
 from ledger_rag.planning.planner import Planner, make_planner, recall, remember
 from ledger_rag.retrieval.memory import authorized
+from ledger_rag.security.boundary import record_pii
+from ledger_rag.security.pii import PiiMode, PiiRedactor
 
 logger = structlog.get_logger()
 
@@ -51,6 +63,8 @@ class RagService:
         *,
         groundedness: GroundednessVerifier | None = None,
         planner: Planner | None = None,
+        pii: PiiRedactor | None = None,
+        audit: AuditLogger | None = None,
     ) -> None:
         self.settings = settings
         self.retriever = retriever
@@ -61,6 +75,8 @@ class RagService:
         self.abstention = AbstentionPolicy.from_settings(settings)
         self.planner = planner or make_planner(settings, provider)
         self.external = ExternalData.from_settings(settings)
+        self.pii = pii
+        self.audit = audit
 
     async def close(self) -> None:
         """Release clients the service owns: the planner and groundedness verifier.
@@ -165,46 +181,96 @@ class RagService:
             span.set_attribute("gen_ai.request.model", self.provider.model)
             span.set_attribute("rag.profile", query.profile.value)
             if query.profile == Profile.CHAT:
-                state = await run_chat(
-                    ChatState(
-                        messages=messages,
-                        citations=citations,
-                        evidence_ids={hit.chunk.id for hit in hits},
-                        tool_count=0,
-                        pending_calls=[],
-                        content="",
-                        calculations=[],
-                        tool_errors=0,
-                        verification=None,
-                    ),
-                    ChatContext(
-                        query=query.model_copy(deep=True),
-                        principal=principal.model_copy(deep=True) if principal else None,
-                        provider=self.provider,
-                        retrieve=partial(self.retrieve, on_activity=on_activity),
-                        max_tool_calls=self.settings.max_tool_rounds,
-                        on_activity=on_activity,
-                        verifier=self.verifier,
-                        external=(
-                            ExternalSession(
-                                self.external,
-                                principal.model_copy(deep=True),
-                                self.external.as_of(query.as_of),
-                                self.external.providers(principal),
-                            )
-                            if self.external is not None and principal is not None
-                            else None
+                _, recorded = recall(query)
+                external = (
+                    ExternalSession(
+                        self.external,
+                        principal.model_copy(deep=True),
+                        self.external.as_of(query.as_of),
+                        self.external.providers(principal),
+                    )
+                    if self.external is not None and principal is not None
+                    else None
+                )
+                # Voice never enters CRAG; chat does only when enabled, and only for plans that
+                # retrieve (refusals and clarifications keep the chat graph's own handling).
+                if self.settings.crag_enabled and not (recorded and recorded.skip_retrieval):
+                    if recorded is not None:
+                        async with activity(
+                            on_activity,
+                            "planning",
+                            span_name="rag.crag.plan",
+                            plan=recorded.client_summary(),
+                        ):
+                            pass
+                    remaining = time_remaining()
+                    crag = await run_crag(
+                        initial_state(query, hits),
+                        CragContext(
+                            query=query.model_copy(deep=True),
+                            principal=principal.model_copy(deep=True) if principal else None,
+                            provider=self.provider,
+                            retrieve=partial(self.retrieve, on_activity=on_activity),
+                            max_tool_calls=self.settings.max_tool_rounds,
+                            on_activity=on_activity,
+                            verifier=self.verifier,
+                            config=CragConfig(
+                                max_retrieval_refinements=self.settings.crag_max_refinements,
+                                max_generation_repairs=self.settings.crag_max_repairs,
+                                min_coverage=self.settings.crag_min_coverage,
+                                min_step_seconds=self.settings.crag_min_step_seconds,
+                                abstain_on_insufficient=self.settings.crag_abstain_on_insufficient,
+                            ),
+                            grader=(
+                                ProviderEvidenceGrader(self.provider)
+                                if self.settings.crag_llm_grader
+                                else None
+                            ),
+                            gazetteer=self.planner.gazetteer,
+                            external=external,
+                            deadline=None if remaining is None else time.monotonic() + remaining,
                         ),
-                    ),
-                )
-                content, citations, tool_count = (
-                    state["content"],
-                    state["citations"],
-                    state["tool_count"],
-                )
-                calculations, tool_errors = state["calculations"], state["tool_errors"]
-                verification = state["verification"]
-                refused = state.get("refused", False)
+                    )
+                    content, citations, tool_count = (
+                        crag["content"],
+                        crag["citations"],
+                        crag["tool_count"],
+                    )
+                    calculations = crag.get("calculations", [])
+                    tool_errors = crag.get("tool_errors", 0)
+                    verification = crag.get("verification")
+                else:
+                    state = await run_chat(
+                        ChatState(
+                            messages=messages,
+                            citations=citations,
+                            evidence_ids={hit.chunk.id for hit in hits},
+                            tool_count=0,
+                            pending_calls=[],
+                            content="",
+                            calculations=[],
+                            tool_errors=0,
+                            verification=None,
+                        ),
+                        ChatContext(
+                            query=query.model_copy(deep=True),
+                            principal=principal.model_copy(deep=True) if principal else None,
+                            provider=self.provider,
+                            retrieve=partial(self.retrieve, on_activity=on_activity),
+                            max_tool_calls=self.settings.max_tool_rounds,
+                            on_activity=on_activity,
+                            verifier=self.verifier,
+                            external=external,
+                        ),
+                    )
+                    content, citations, tool_count = (
+                        state["content"],
+                        state["citations"],
+                        state["tool_count"],
+                    )
+                    calculations, tool_errors = state["calculations"], state["tool_errors"]
+                    verification = state["verification"]
+                    refused = state.get("refused", False)
             else:
                 content = ""
                 if citations:
@@ -228,6 +294,7 @@ class RagService:
                     and plan.skip_retrieval
                     and not hits
                 )
+            content = await self._screen_response(content, principal, request_id)
             decision = self.abstention.decide(
                 content=content,
                 hits=hits,
@@ -269,3 +336,34 @@ class RagService:
                 "abstention": decision.model_dump(),
             }
         )
+
+    async def _screen_response(
+        self, content: str, principal: Principal | None, request_id: str
+    ) -> str:
+        """Response egress: redact, or withhold in ``block`` mode, then audit the counts.
+
+        Runs after citation and numeric validation. Withholding becomes an ordinary
+        abstention (no validated answer), so nothing unvalidated or unscreened is emitted.
+        """
+        pii = self.pii
+        if (
+            pii is None
+            or not content
+            or not self.settings.pii_scan_responses
+            or pii.policy.mode is PiiMode.OFF
+        ):
+            return content
+        result = pii.process(content)
+        if not result.total:
+            return content
+        blocked = result.blocked or len(result.text) > MAX_ANSWER_CHARS
+        await record_pii(
+            self.audit,
+            pii,
+            principal,
+            result.counts,
+            blocked=blocked,
+            boundary="response",
+            request_id=request_id,
+        )
+        return "" if blocked else result.text

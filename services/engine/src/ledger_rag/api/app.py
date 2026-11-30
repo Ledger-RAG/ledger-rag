@@ -1,10 +1,10 @@
 import asyncio
 import hashlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 import structlog
@@ -30,6 +30,7 @@ from ledger_rag.core.retry import request_deadline
 from ledger_rag.generation.evidence import evidence_event
 from ledger_rag.ingestion.chunking import chunk_document
 from ledger_rag.mcp_adapter.server import MCPAdapter, MCPRoute
+from ledger_rag.observability.audit import AuditEventType, AuditLogger, AuditWriteError
 from ledger_rag.observability.telemetry import (
     BodyTooLarge,
     Metrics,
@@ -38,7 +39,25 @@ from ledger_rag.observability.telemetry import (
 )
 from ledger_rag.orchestration.service import RagService
 from ledger_rag.retrieval.memory import make_retriever
-from ledger_rag.security.auth import Authenticator, RateLimiter
+from ledger_rag.security.auth import Authenticator
+from ledger_rag.security.boundary import (
+    BLOCKED_DETAIL,
+    audit_doc_ids,
+    audit_query,
+    authenticate_audited,
+    make_audit_logger,
+    make_redactor,
+    record_pii,
+    screen_query,
+)
+from ledger_rag.security.pii import PiiMode, PiiRedactor
+from ledger_rag.security.ratelimit import (
+    Bucket,
+    BucketLimits,
+    BucketPolicy,
+    InMemoryRateLimiter,
+    RateLimiter,
+)
 from ledger_rag.voice.speech import SpeechToText, TextToSpeech
 from ledger_rag.voice.transport import VoiceRuntime, make_voice_runtime
 from ledger_rag.voice.transport import router as voice_router
@@ -55,6 +74,26 @@ class Runtime:
     slots: asyncio.Semaphore
     metrics: Metrics
     voice: VoiceRuntime | None = None
+    pii: PiiRedactor | None = None
+    audit: AuditLogger | None = None
+
+
+def rate_limits(settings: Settings) -> dict[Bucket, BucketLimits]:
+    """Quotas per bucket; ``rate_limit_per_minute`` stays the per-principal chat limit."""
+    return {
+        Bucket.CHAT: BucketLimits(
+            BucketPolicy.per_minute(settings.rate_limit_per_minute),
+            BucketPolicy.per_minute(settings.rate_limit_chat_tenant_per_minute),
+        ),
+        Bucket.VOICE: BucketLimits(
+            BucketPolicy.per_minute(settings.rate_limit_voice_principal_per_minute),
+            BucketPolicy.per_minute(settings.rate_limit_voice_tenant_per_minute),
+        ),
+        Bucket.ADMIN: BucketLimits(
+            BucketPolicy.per_minute(settings.rate_limit_admin_principal_per_minute),
+            BucketPolicy.per_minute(settings.rate_limit_admin_tenant_per_minute),
+        ),
+    }
 
 
 def create_app(
@@ -63,7 +102,12 @@ def create_app(
     provider: Provider | None = None,
     stt: SpeechToText | None = None,
     tts: TextToSpeech | None = None,
+    audit: AuditLogger | None = None,
 ) -> FastAPI:
+    """``audit`` injects a logger (for example over an in-memory sink in tests); otherwise
+    one is built from ``LEDGER_AUDIT_LOG_PATH`` and auditing is off when that is unset."""
+    audit_sink = audit
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         resolved = settings or get_settings()
@@ -99,15 +143,21 @@ def create_app(
                 metrics.registry.register(collector)
             if resolved.voice_enabled:
                 voice = make_voice_runtime(resolved, metrics.registry, stt, tts)
-            service = RagService(resolved, store, backend)
+            pii = make_redactor(resolved)
+            audit = audit_sink if audit_sink is not None else make_audit_logger(resolved)
+            service = RagService(resolved, store, backend, pii=pii, audit=audit)
             app.state.runtime = Runtime(
                 settings=resolved,
                 service=service,
                 auth=Authenticator(resolved),
-                limiter=RateLimiter(resolved.rate_limit_per_minute),
+                limiter=InMemoryRateLimiter(
+                    rate_limits(resolved), capacity=resolved.rate_limit_capacity
+                ),
                 slots=asyncio.Semaphore(resolved.max_concurrent_queries),
                 metrics=metrics,
                 voice=voice,
+                pii=pii,
+                audit=audit,
             )
             logger.info(
                 "service_started",
@@ -149,19 +199,42 @@ def create_app(
         state: Runtime = request.app.state.runtime
         return state
 
-    async def identity(
-        request: Request, authorization: Annotated[str | None, Header()] = None
-    ) -> Principal:
-        state = runtime(request)
-        principal = await state.auth.authenticate(authorization)
-        state.limiter.check(principal)
-        return principal
+    def identity(bucket: Bucket, role: str) -> Callable[..., Coroutine[Any, Any, Principal]]:
+        async def dependency(
+            request: Request, authorization: Annotated[str | None, Header()] = None
+        ) -> Principal:
+            state = runtime(request)
+            request_id = request.state.request_id
+            principal = await authenticate_audited(
+                state.auth, state.audit, authorization, request_id=request_id
+            )
+            if role not in principal.roles:
+                if state.audit is not None:
+                    await state.audit.arecord(
+                        AuditEventType.AUTH_FAILURE,
+                        principal=principal,
+                        request_id=request_id,
+                        outcome="missing_role",
+                    )
+                raise HTTPException(403, f"{role} role required")
+            decision = await state.limiter.acquire(bucket, principal.tenant_id, principal.subject)
+            request.state.rate_limit_headers = decision.headers()
+            if not decision.allowed:
+                if state.audit is not None:
+                    await state.audit.arecord(
+                        AuditEventType.RATE_LIMITED,
+                        principal=principal,
+                        request_id=request_id,
+                        outcome="denied",
+                        decisions={"bucket": decision.bucket.value, "scope": decision.scope},
+                    )
+                decision.raise_if_denied()
+            return principal
 
-    Identity = Annotated[Principal, Depends(identity)]
+        return dependency
 
-    def require_role(principal: Principal, role: str) -> None:
-        if role not in principal.roles:
-            raise HTTPException(403, f"{role} role required")
+    Reader = Annotated[Principal, Depends(identity(Bucket.CHAT, "reader"))]
+    Admin = Annotated[Principal, Depends(identity(Bucket.ADMIN, "admin"))]
 
     def observe(state: Runtime, answer: Answer) -> None:
         profile = answer.profile.value
@@ -182,6 +255,12 @@ def create_app(
             yield
         finally:
             state.slots.release()
+
+    @app.exception_handler(AuditWriteError)
+    async def audit_unavailable(request: Request, exc: AuditWriteError) -> JSONResponse:
+        # Fail closed: an unaudited action is not released to the caller.
+        logger.error("audit_write_failure")
+        return JSONResponse(status_code=500, content={"detail": "Audit log unavailable"})
 
     @app.exception_handler(BodyTooLarge)
     async def too_large(request: Request, exc: BodyTooLarge) -> JSONResponse:
@@ -221,45 +300,83 @@ def create_app(
         return {"status": "ready"}
 
     @app.get("/metrics", include_in_schema=False)
-    async def metrics(request: Request, principal: Identity) -> Response:
-        require_role(principal, "admin")
+    async def metrics(request: Request, principal: Admin) -> Response:
         return Response(
             generate_latest(runtime(request).metrics.registry), media_type=CONTENT_TYPE_LATEST
         )
 
     @app.post("/v1/documents", status_code=201)
-    async def ingest(
-        payload: IngestRequest, request: Request, principal: Identity
-    ) -> dict[str, int]:
-        require_role(principal, "admin")
+    async def ingest(payload: IngestRequest, request: Request, principal: Admin) -> dict[str, int]:
+        state = runtime(request)
         if any(doc.tenant_id != principal.tenant_id for doc in payload.documents):
             raise HTTPException(403, "Cross-tenant ingestion is forbidden")
         keys = [(doc.tenant_id, doc.id) for doc in payload.documents]
         if len(keys) != len(set(keys)):
             raise HTTPException(422, "Duplicate document identifiers in batch")
-        chunks = [chunk for document in payload.documents for chunk in chunk_document(document)]
-        state = runtime(request)
+        documents = await screen_documents(state, payload.documents, principal, request)
+        chunks = [chunk for document in documents for chunk in chunk_document(document)]
         async with slot(state):
             try:
                 async with request_deadline(state.settings.query_deadline_seconds):
                     await state.service.retriever.upsert(chunks)
             except TimeoutError as exc:
                 raise HTTPException(504, "Ingestion deadline exceeded") from exc
-        logger.info(
-            "documents_ingested", document_count=len(payload.documents), chunk_count=len(chunks)
+        if state.audit is not None:
+            await state.audit.arecord(
+                AuditEventType.DOCUMENT_INGEST,
+                principal=principal,
+                request_id=request.state.request_id,
+                doc_ids=audit_doc_ids(doc.id for doc in documents),
+                outcome="success",
+                decisions={"documents": len(documents), "chunks": len(chunks)},
+            )
+        logger.info("documents_ingested", document_count=len(documents), chunk_count=len(chunks))
+        return {"documents": len(documents), "chunks": len(chunks)}
+
+    async def screen_documents(
+        state: Runtime, documents: list[Document], principal: Principal, request: Request
+    ) -> list[Document]:
+        """Redact (or, in block mode, reject the whole batch) before chunking and embedding."""
+        pii = state.pii
+        if pii is None or pii.policy.mode is PiiMode.OFF:
+            return documents
+        results = [pii.process(doc.text) for doc in documents]
+        flagged = [
+            (doc, result) for doc, result in zip(documents, results, strict=True) if result.total
+        ]
+        if not flagged:
+            return documents
+        totals: dict[str, int] = {}
+        for _, result in flagged:
+            for kind, count in result.counts.items():
+                totals[kind] = totals.get(kind, 0) + count
+        blocked = any(result.blocked for _, result in flagged)
+        await record_pii(
+            state.audit,
+            pii,
+            principal,
+            totals,
+            blocked=blocked,
+            boundary="ingest",
+            request_id=request.state.request_id,
+            doc_ids=[doc.id for doc, _ in flagged],
         )
-        return {"documents": len(payload.documents), "chunks": len(chunks)}
+        if blocked:
+            raise HTTPException(400, "Document blocked by PII policy")
+        return [
+            doc.model_copy(update={"text": result.text}) if result.total else doc
+            for doc, result in zip(documents, results, strict=True)
+        ]
 
     def _audit_id(document_id: str) -> str:
-        # Correlates audit events without writing document identifiers to logs.
+        # Correlates log lines without writing document identifiers to logs.
         return hashlib.sha256(document_id.encode()).hexdigest()[:12]
 
     @app.patch("/v1/documents/{document_id}/acl")
     async def update_acl(
-        document_id: str, payload: AccessUpdate, request: Request, principal: Identity
+        document_id: str, payload: AccessUpdate, request: Request, principal: Admin
     ) -> dict[str, int]:
         """Change who can retrieve a document, effective immediately, without re-embedding."""
-        require_role(principal, "admin")
         state = runtime(request)
         async with slot(state):
             changed = await state.service.retriever.update_document_acl(
@@ -267,6 +384,15 @@ def create_app(
             )
         if not changed:
             raise HTTPException(404, "Document not found")
+        if state.audit is not None:
+            await state.audit.arecord(
+                AuditEventType.ACL_CHANGE,
+                principal=principal,
+                request_id=request.state.request_id,
+                doc_ids=audit_doc_ids([document_id]),
+                outcome="success",
+                decisions={"groups": len(payload.allowed_groups), "chunks": changed},
+            )
         logger.info(
             "document_acl_updated",
             document=_audit_id(document_id),
@@ -277,10 +403,9 @@ def create_app(
 
     @app.delete("/v1/documents/{document_id}")
     async def delete_document(
-        document_id: str, request: Request, principal: Identity
+        document_id: str, request: Request, principal: Admin
     ) -> dict[str, int]:
         """Erase every chunk of a document in the caller's tenant."""
-        require_role(principal, "admin")
         state = runtime(request)
         async with slot(state):
             deleted = await state.service.retriever.delete_document(
@@ -288,13 +413,35 @@ def create_app(
             )
         if not deleted:
             raise HTTPException(404, "Document not found")
+        if state.audit is not None:
+            await state.audit.arecord(
+                AuditEventType.DOCUMENT_DELETE,
+                principal=principal,
+                request_id=request.state.request_id,
+                doc_ids=audit_doc_ids([document_id]),
+                outcome="success",
+                decisions={"chunks": deleted},
+            )
         logger.info("document_deleted", document=_audit_id(document_id), chunks=deleted)
         return {"chunks": deleted}
 
+    async def screened(
+        state: Runtime, payload: QueryRequest, principal: Principal, request: Request
+    ) -> QueryRequest:
+        """Ingress PII screen: redacted request, or a 400 that never echoes matched spans."""
+        if state.pii is None:
+            return payload
+        result = await screen_query(
+            state.pii, state.audit, payload, principal, request_id=request.state.request_id
+        )
+        if result.blocked:
+            raise HTTPException(400, BLOCKED_DETAIL)
+        return result.query
+
     @app.post("/v1/query", response_model=Answer)
-    async def query(payload: QueryRequest, request: Request, principal: Identity) -> Answer:
-        require_role(principal, "reader")
+    async def query(payload: QueryRequest, request: Request, principal: Reader) -> Answer:
         state = runtime(request)
+        payload = await screened(state, payload, principal, request)
         async with slot(state):
             try:
                 async with request_deadline(
@@ -308,14 +455,22 @@ def create_app(
                 logger.warning("query_deadline_exceeded")
                 raise HTTPException(504, "Query deadline exceeded") from exc
         observe(state, answer)
+        await audit_query(
+            state.audit,
+            principal,
+            answer,
+            payload,
+            request_id=request.state.request_id,
+            channel="rest",
+        )
         return answer
 
     @app.post("/v1/query/stream")
     async def stream(
-        payload: QueryRequest, request: Request, principal: Identity
+        payload: QueryRequest, request: Request, principal: Reader
     ) -> StreamingResponse:
-        require_role(principal, "reader")
         state = runtime(request)
+        payload = await screened(state, payload, principal, request)
 
         async def produce(send: SendEvent) -> None:
             async def on_activity(event: Activity) -> None:
@@ -341,6 +496,16 @@ def create_app(
                             on_activity=on_activity,
                         )
                         observe(state, answer)
+                        # Audit first: a failed write becomes ``event: error``, never an
+                        # unaudited answer.
+                        await audit_query(
+                            state.audit,
+                            principal,
+                            answer,
+                            payload,
+                            request_id=request.state.request_id,
+                            channel="stream",
+                        )
                         await send(f"event: answer\ndata: {answer.model_dump_json()}\n\n")
                         await send("event: done\ndata: {}\n\n")
             except Exception as exc:

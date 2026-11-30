@@ -23,6 +23,9 @@ from prometheus_client import CollectorRegistry
 
 from ledger_rag.core.config import Settings
 from ledger_rag.core.models import Principal
+from ledger_rag.observability.audit import AuditEventType
+from ledger_rag.security.boundary import authenticate_audited
+from ledger_rag.security.ratelimit import Bucket
 from ledger_rag.voice.codec import mulaw_decode, mulaw_encode
 from ledger_rag.voice.gateway import (
     AnswerEvent,
@@ -99,10 +102,27 @@ async def _close(websocket: WebSocket, code: int, reason: str = "") -> None:
 
 async def _authenticate(state: "Runtime", authorization: str) -> Principal:
     try:
-        principal = await state.auth.authenticate(authorization)
+        principal = await authenticate_audited(
+            state.auth, state.audit, authorization, request_id=None
+        )
         if "reader" not in principal.roles:
+            if state.audit is not None:
+                await state.audit.arecord(
+                    AuditEventType.AUTH_FAILURE,
+                    principal=principal,
+                    outcome="missing_role",
+                    decisions={"channel": "voice"},
+                )
             raise _Reject(status.WS_1008_POLICY_VIOLATION, "reader role required", "forbidden")
-        state.limiter.check(principal)
+        decision = await state.limiter.acquire(Bucket.VOICE, principal.tenant_id, principal.subject)
+        if not decision.allowed and state.audit is not None:
+            await state.audit.arecord(
+                AuditEventType.RATE_LIMITED,
+                principal=principal,
+                outcome="denied",
+                decisions={"bucket": decision.bucket.value, "scope": decision.scope},
+            )
+        decision.raise_if_denied()
     except HTTPException as exc:
         if exc.status_code == 429 or exc.status_code >= 500:
             raise _Reject(
@@ -166,6 +186,8 @@ def _dependencies(state: "Runtime", voice: VoiceRuntime) -> VoiceDependencies:
         rag_metrics=state.metrics,
         rag_slots=state.slots,
         limiter=state.limiter,
+        pii=state.pii,
+        audit=state.audit,
     )
 
 

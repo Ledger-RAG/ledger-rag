@@ -19,16 +19,18 @@ from typing import Any
 
 import httpx
 import structlog
-from fastapi import HTTPException
 from opentelemetry import trace
 
 from ledger_rag.core.config import Settings
 from ledger_rag.core.models import Answer, Principal, Profile, QueryRequest
 from ledger_rag.core.retry import request_deadline
 from ledger_rag.generation.providers import ProviderError
+from ledger_rag.observability.audit import AuditEventType, AuditLogger
 from ledger_rag.observability.telemetry import Metrics
 from ledger_rag.orchestration.service import RagService
-from ledger_rag.security.auth import RateLimiter
+from ledger_rag.security.boundary import audit_query, screen_query
+from ledger_rag.security.pii import PiiRedactor
+from ledger_rag.security.ratelimit import Bucket, RateLimiter
 from ledger_rag.voice.codec import Resampler
 from ledger_rag.voice.metrics import VoiceMetrics
 from ledger_rag.voice.speech import SpeechError, SpeechToText, TextToSpeech
@@ -44,6 +46,10 @@ ABSTENTION_PROMPT = (
 BUSY_PROMPT = (
     "I'm sorry, I'm handling a lot of requests right now. "
     "Please try again in a moment, or I can transfer you to an agent."
+)
+BLOCKED_PROMPT = (
+    "I'm sorry, I can't process requests that include sensitive personal or account "
+    "numbers. Please ask again without them."
 )
 FAILURE_PROMPT = (
     "I'm sorry, something went wrong on my side. I can transfer you to an agent if you'd like."
@@ -156,6 +162,8 @@ class VoiceDependencies:
     rag_metrics: Metrics | None = None
     rag_slots: asyncio.Semaphore | None = None
     limiter: RateLimiter | None = None
+    pii: PiiRedactor | None = None
+    audit: AuditLogger | None = None
 
 
 def to_speakable(answer: Answer, max_chars: int) -> str:
@@ -351,11 +359,27 @@ class VoiceSession:
         request = QueryRequest(question=text[:4000], profile=Profile.VOICE)
         deps = self.deps
         if deps.limiter is not None:
-            try:
-                deps.limiter.check(self.principal)
-            except HTTPException:
+            decision = await deps.limiter.acquire(
+                Bucket.VOICE, self.principal.tenant_id, self.principal.subject
+            )
+            if not decision.allowed:
+                if deps.audit is not None:
+                    await deps.audit.arecord(
+                        AuditEventType.RATE_LIMITED,
+                        principal=self.principal,
+                        outcome="denied",
+                        decisions={"bucket": decision.bucket.value, "scope": decision.scope},
+                    )
                 metrics.outcome = "rate_limited"
                 return BUSY_PROMPT, None
+        if deps.pii is not None:
+            screened = await screen_query(
+                deps.pii, deps.audit, request, self.principal, request_id=None
+            )
+            if screened.blocked:
+                metrics.outcome = "blocked"
+                return BLOCKED_PROMPT, None
+            request = screened.query
         slots = deps.rag_slots
         if slots is not None:
             try:
@@ -372,6 +396,10 @@ class VoiceSession:
         finally:
             if slots is not None:
                 slots.release()
+        # Audit before the answer is spoken; a failed write raises and the turn fails closed.
+        await audit_query(
+            deps.audit, self.principal, answer, request, request_id=None, channel="voice"
+        )
         metrics.retrieval_ms = answer.retrieval_ms
         metrics.generation_ms = answer.generation_ms
         metrics.abstained = answer.abstained

@@ -422,7 +422,9 @@ def build_refined_question(question: str, grade: Grade, tried: Sequence[str]) ->
 async def grade_evidence(state: CragState, runtime: Runtime[CragContext]) -> CragUpdate:
     context = runtime.context
     config = context.config
-    with safe_span("rag.crag.grade") as span:
+    # Wire-valid kind only: the activity contract has no grading kind, so this surfaces as
+    # a planning-stage step until the contract and client add one.
+    async with activity(context.on_activity, "planning", span_name="rag.crag.grade") as span:
         grade = grade_deterministic(
             context.query.question,
             state["citations"],
@@ -496,7 +498,7 @@ async def refine_query(state: CragState, runtime: Runtime[CragContext]) -> CragU
     citations = list(state["citations"])
     known_chunks = set(state["evidence_ids"])
     added = 0
-    with safe_span("rag.crag.refine") as span:
+    async with activity(context.on_activity, "planning", span_name="rag.crag.refine") as span:
         if context.refiner is not None:
             refined: str | None = await _bounded(
                 context, context.refiner.refine(context.query.question, grade)

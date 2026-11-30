@@ -494,7 +494,13 @@ async def test_observability_never_contains_text(
     )
     assert SECRET not in dumped and query.question not in dumped
     assert "999" not in dumped
-    assert all(a.stage in {"generation", "validation"} for a in activities)
+    # Grading and refining surface as wire-valid planning activities (no new contract kind),
+    # carrying only the fixed label: never evidence, questions or plan text.
+    assert {a.stage for a in activities} <= {"planning", "generation", "validation"}
+    planning = [a for a in activities if a.stage == "planning"]
+    assert len(planning) >= 4 and all(a.plan is None for a in planning)
+    assert {a.label for a in planning} == {"Planning query"}
+    assert SECRET not in json.dumps([a.model_dump(mode="json") for a in activities])
 
 
 def test_graph_shape() -> None:
