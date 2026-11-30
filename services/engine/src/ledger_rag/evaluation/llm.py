@@ -173,6 +173,10 @@ def _usage(payload: dict[str, Any]) -> dict[str, int]:
     details = usage.get("completion_tokens_details") or {}
     if isinstance(details.get("reasoning_tokens"), int):
         out["reasoning_tokens"] = details["reasoning_tokens"]
+    # Provider prompt-cache hits (a subset of prompt_tokens), reported only when present.
+    prompt_details = usage.get("prompt_tokens_details") or {}
+    if isinstance(prompt_details.get("cached_tokens"), int):
+        out["cached_prompt_tokens"] = prompt_details["cached_tokens"]
     return out
 
 
