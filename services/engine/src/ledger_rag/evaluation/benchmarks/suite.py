@@ -56,7 +56,7 @@ from ledger_rag.evaluation.uncertainty import (
 from ledger_rag.generation.program import extract_numbers
 
 BenchmarkName = Literal[
-    "finqa", "tatqa", "docfinqa", "secqa", "convfinqa", "financebench", "golden"
+    "finqa", "tatqa", "docfinqa", "secqa", "sec_filing", "convfinqa", "financebench", "golden"
 ]
 Provenance = Literal["fixture", "measured", "reported"]
 SCALE_MULTIPLIER: Mapping[str, Decimal] = {
