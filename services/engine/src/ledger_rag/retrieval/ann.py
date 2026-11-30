@@ -329,10 +329,8 @@ def fusion_query(
         return models.FusionQuery(fusion=models.Fusion.DBSF)
     if k < 1:
         raise AnnConfigError("RRF k must be positive")
-    if weights is None and k == RRF_K:
-        return models.FusionQuery(fusion=models.Fusion.RRF)
-    # An explicit k (or weights) needs the parameterized form; the plain query would let
-    # the server pick its own k and diverge from the local ``weighted_rrf``.
+    # Always parameterized: the plain ``Fusion.RRF`` query would let the server pick its
+    # own default (k=2) and diverge from the local ``weighted_rrf``.
     return models.RrfQuery(
         rrf=models.Rrf(k=k, weights=[float(w) for w in weights] if weights is not None else None)
     )
@@ -426,7 +424,12 @@ def weighted_rrf(
     weights: Sequence[float] | None = None,
     k: int = RRF_K,
 ) -> list[Hit]:
-    """``sum_i w_i / (k + rank_i)`` over best-first rankings; deterministic tie-break by id."""
+    """Qdrant's weighted RRF over best-first rankings; deterministic tie-break by id.
+
+    Each ranking adds ``1 / (rank / w + k - 1)`` for a 1-based ``rank`` (Qdrant's
+    ``1 / ((pos + 1) / w + k - 1)``), so ``k`` and the weights mean on the server and
+    locally exactly the same thing; a weight of 0 contributes nothing.
+    """
     if top_k < 1 or k < 1:
         raise AnnConfigError("top_k and k must be positive")
     prepared, resolved = _prepare(rankings, weights, access)
@@ -434,7 +437,8 @@ def weighted_rrf(
     hits: dict[str, Hit] = {}
     for ranking, weight in zip(prepared, resolved, strict=True):
         for rank, (key, hit) in enumerate(ranking.items(), 1):
-            scores[key] = scores.get(key, 0.0) + weight / (k + rank)
+            gain = 1.0 / (rank / weight + k - 1) if weight > 0 else 0.0
+            scores[key] = scores.get(key, 0.0) + gain
             hits.setdefault(key, hit)
     return _ranked(scores, hits, top_k)
 

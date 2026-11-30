@@ -7,6 +7,7 @@ from qdrant_client import models
 from ledger_rag.core.models import Chunk, Hit, Principal, QueryRequest
 from ledger_rag.retrieval.ann import (
     PROFILES,
+    RRF_K,
     AccessContext,
     AnnConfigError,
     AnnProfile,
@@ -186,7 +187,9 @@ def test_prefetch_requires_tenant_scoped_filter() -> None:
 
 
 def test_fusion_query_and_prefetch_limit() -> None:
-    assert fusion_query("rrf").fusion == models.Fusion.RRF  # type: ignore[union-attr]
+    default = fusion_query("rrf")
+    assert isinstance(default, models.RrfQuery)  # never the server-default k=2 form
+    assert default.rrf.k == 60 and default.rrf.weights is None
     weighted = fusion_query("rrf", weights=[2.0, 1.0], k=30)
     assert isinstance(weighted, models.RrfQuery)
     assert weighted.rrf.weights == [2.0, 1.0] and weighted.rrf.k == 30
@@ -221,7 +224,7 @@ def test_weighted_rrf_matches_hand_computation_and_weights(access: AccessContext
     dense = [hit("a", 0.9), hit("b", 0.8), hit("c", 0.1)]
     sparse = [hit("b", 9.0), hit("c", 5.0), hit("d", 1.0)]
     fused = weighted_rrf([dense, sparse], access=access, top_k=4)
-    expected_b = 1 / 62 + 1 / 61
+    expected_b = 1 / 61 + 1 / 60
     scores = {h.chunk.id: h.score for h in fused}
     assert scores["b"] == pytest.approx(expected_b)
     assert [h.chunk.id for h in fused] == ["b", "c", "a", "d"]
@@ -235,7 +238,7 @@ def test_weighted_rrf_matches_hand_computation_and_weights(access: AccessContext
 def test_rrf_dedups_within_a_ranking_and_breaks_ties_by_id(access: AccessContext) -> None:
     fused = weighted_rrf([[hit("b", 1), hit("b", 0.5)], [hit("a", 1)]], access=access, top_k=5)
     assert [h.chunk.id for h in fused] == ["a", "b"]
-    assert fused[0].score == pytest.approx(1 / 61)
+    assert fused[0].score == pytest.approx(1 / 60)
 
 
 def test_fusion_rejects_unauthorized_hits_and_bad_weights(access: AccessContext) -> None:
@@ -367,3 +370,67 @@ def test_explicit_rrf_k_reaches_qdrant_and_mmr_input_is_bounded(access: AccessCo
     many = [hit(f"c{i:04d}", 1.0 - i / 1000) for i in range(201)]
     with pytest.raises(AnnConfigError, match="at most"):
         mmr_select(many, access=access, top_k=3)
+
+
+def _scored(ranking: list[Hit], ids: dict[str, int]) -> list[models.ScoredPoint]:
+    return [
+        models.ScoredPoint(id=ids[h.chunk.id], version=0, score=h.score, payload=None, vector=None)
+        for h in ranking
+    ]
+
+
+@pytest.mark.parametrize(
+    ("weights", "k"),
+    [
+        (None, 60),
+        (None, 2),
+        (None, 10),
+        ([2.0, 1.0], 60),
+        ([0.5, 3.0, 1.0], 30),
+        ([1.0, 0.0, 1.0], 60),
+        ([1.0, 1.0, 1.0], 1),
+    ],
+)
+def test_weighted_rrf_matches_qdrant_client_fusion(
+    access: AccessContext, weights: list[float] | None, k: int
+) -> None:
+    from qdrant_client.hybrid.fusion import reciprocal_rank_fusion
+
+    names = ["a", "b", "c", "d", "e"]
+    ids = {name: number for number, name in enumerate(names, 1)}
+    rankings = [
+        [hit("a", 3), hit("b", 2), hit("c", 1)],
+        [hit("c", 9), hit("a", 8), hit("d", 7)],
+        [hit("e", 1), hit("b", 0.5)],
+    ]
+    if weights is not None:
+        rankings = rankings[: len(weights)]
+    expected = reciprocal_rank_fusion(
+        [_scored(r, ids) for r in rankings], limit=10, ranking_constant_k=k, weights=weights
+    )
+    ours = weighted_rrf(rankings, access=access, top_k=10, weights=weights, k=k)
+    by_id = {number: name for name, number in ids.items()}
+    assert {h.chunk.id: h.score for h in ours} == pytest.approx(
+        {by_id[int(p.id)]: p.score for p in expected}
+    )
+
+
+def test_weighted_rrf_tie_order_is_deterministic_and_scores_match_server(
+    access: AccessContext,
+) -> None:
+    from qdrant_client.hybrid.fusion import reciprocal_rank_fusion
+
+    ids = {"x": 1, "y": 2}
+    rankings = [[hit("y", 1)], [hit("x", 1)]]  # both are rank 1 in one list: an exact tie
+    ours = weighted_rrf(rankings, access=access, top_k=2)
+    assert [h.chunk.id for h in ours] == ["x", "y"]  # ties break by chunk id
+    server = reciprocal_rank_fusion(
+        [_scored(r, ids) for r in rankings], limit=2, ranking_constant_k=RRF_K
+    )
+    assert {p.id: p.score for p in server} == pytest.approx({1: ours[0].score, 2: ours[1].score})
+
+
+def test_fusion_query_carries_the_same_parameters_as_the_local_fusion() -> None:
+    query = fusion_query("rrf", weights=[2.0, 1.0])
+    assert isinstance(query, models.RrfQuery)
+    assert query.rrf.k == RRF_K and query.rrf.weights == [2.0, 1.0]
