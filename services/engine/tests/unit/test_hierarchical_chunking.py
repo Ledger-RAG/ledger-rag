@@ -1,3 +1,4 @@
+import re
 from datetime import date
 
 import pytest
@@ -57,7 +58,7 @@ def test_children_link_to_parents_with_breadcrumb_and_scale() -> None:
         assert child.metadata[META_BREADCRUMB].startswith("Part II > Item 7")
         assert child.index_text is not None
         assert child.metadata[META_BREADCRUMB] in child.index_text
-    table = next(c for c in result.children if c.text.startswith("| Segment"))
+    table = next(c for c in result.children if "| Segment" in c.text)
     assert table.metadata[META_BREADCRUMB].endswith(
         "Results of Operations > The following table summarizes revenue (in millions)"
     )
@@ -101,9 +102,12 @@ def test_tables_are_never_split_mid_row() -> None:
 
 def test_small_table_stays_whole_in_one_parent_and_one_child() -> None:
     result = chunk_hierarchical(make_document())
-    tables = [c for c in result.children if c.text.startswith("| Segment")]
+    tables = [c for c in result.children if "| Segment" in c.text]
     assert len(tables) == 1
-    assert tables[0].text.count("\n") == 4
+    assert tables[0].text.endswith(
+        "| Segment | 2024 | 2023 |\n|---|---|---|\n| Cloud | 100 | 90 |"
+        "\n| Retail | 50 | 55 |\n| Services | 20 | 18 |"
+    )
 
 
 def test_reserved_metadata_and_empty_documents_rejected() -> None:
@@ -243,7 +247,7 @@ async def test_expander_falls_back_to_child_when_parent_does_not_fit(
     store = InMemoryParentStore(result.parents)
     child = result.children[0]
     expansion = await ParentChildExpander(
-        store, ExpansionBudget(max_chars=len(child.text), max_parent_chars=len(child.text))
+        store, ExpansionBudget(max_chars=len(child.text), max_parent_chars=len(child.text) - 1)
     ).expand([Hit(chunk=child, score=1)], query, principal)
     assert [h.chunk.id for h in expansion.hits] == [child.id]
 
@@ -308,10 +312,179 @@ async def test_window_keeps_the_retrieved_child_and_header(
         [Hit(chunk=child, score=1)], query, principal
     )
     (hit,) = expansion.hits
-    assert all(line in hit.chunk.text for line in child.text.splitlines())
+    body = child.text.partition("\n\n")[2]
+    assert all(line in hit.chunk.text for line in body.splitlines())
     assert "(in millions)" in hit.chunk.text
 
 
 def test_child_parent_text_is_only_its_own_text() -> None:
     result = chunk_hierarchical(make_document())
     assert all(c.parent_text == c.text for c in result.children)
+
+
+# --- Adversarial audit regressions (E1-E5) ------------------------------------------
+
+
+def test_oversized_table_header_is_rejected_not_repeated_per_row() -> None:  # E1
+    header = "| " + " | ".join(f"Column {i:03d} " + "x" * 40 for i in range(120)) + " |"
+    assert 6_000 <= len(header) < 8_000
+    separator = "|" + "---|" * 120
+    rows = "\n".join(f"| r{i} " + "| 1 " * 119 + "|" for i in range(100))
+    text = f"Item 7. MD&A\n\n{header}\n{separator}\n{rows}"
+    with pytest.raises(ValueError, match="header"):
+        chunk_hierarchical(make_document(text))
+
+
+def test_aggregate_output_budget_bounds_amplification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # E1
+    result = chunk_hierarchical(make_document())
+    rendered = sum(len(c.text) for c in [*result.parents, *result.children])
+    assert rendered <= 8 * len(FILING) + 16_384
+    monkeypatch.setattr("ledger_rag.ingestion.hierarchical.MAX_OUTPUT_SLACK", 0)
+    monkeypatch.setattr("ledger_rag.ingestion.hierarchical.MAX_OUTPUT_FACTOR", 1)
+    with pytest.raises(ValueError, match="aggregate"):
+        chunk_hierarchical(make_document())
+    monkeypatch.setattr("ledger_rag.ingestion.hierarchical.MAX_CHUNKS", 1)
+    monkeypatch.setattr("ledger_rag.ingestion.hierarchical.MAX_OUTPUT_FACTOR", 100)
+    with pytest.raises(ValueError, match="aggregate"):
+        chunk_hierarchical(make_document())
+
+
+def test_scale_exceptions_are_kept_verbatim_in_parents_and_children() -> None:  # E2
+    unit = "(in millions, except per share amounts)"
+    text = (
+        f"Item 7. MD&A\n\n{unit}\n\n| Item | 2024 |\n|---|---|\n| Revenue | 100 |\n| EPS | 1.25 |"
+    )
+    result = chunk_hierarchical(make_document(text))
+    for chunk in [*result.parents, *result.children]:
+        assert unit in chunk.text
+    assert all(c.metadata[META_SCALE] == "(in millions)" for c in result.children)
+    assert all(unit in (c.index_text or "") for c in result.children)
+
+
+def test_mixed_unit_tables_keep_their_own_unit_lines() -> None:  # E2
+    first = "(in millions, except per share amounts)"
+    second = "(in thousands, except share counts)"
+    text = f"Item 7. MD&A\n\n{first}\n\n| A | 1 |\n| B | 2 |\n\n{second}\n\n| C | 3 |\n| D | 4 |"
+    result = chunk_hierarchical(make_document(text))
+    by_row = {
+        row: c for c in result.children for row in ("| A | 1 |", "| C | 3 |") if row in c.text
+    }
+    assert first in by_row["| A | 1 |"].text and second not in by_row["| A | 1 |"].text
+    assert second in by_row["| C | 3 |"].text and first not in by_row["| C | 3 |"].text
+    assert by_row["| C | 3 |"].metadata[META_SCALE] == "(in thousands)"
+    parents = {p.text for p in result.parents}
+    assert any(first in p and "| A | 1 |" in p for p in parents)
+    assert any(second in p and "| C | 3 |" in p for p in parents)
+
+
+def test_every_child_is_independently_citable() -> None:  # E3
+    text = "Item 7. MD&A\n\n(in millions, except per share amounts)\n\n" + " ".join(
+        f"Segment {i} revenue was {i * 1000 + 123} for the year." for i in range(40)
+    )
+    result = chunk_hierarchical(make_document(text), HierarchicalConfig(child_chars=200))
+    assert len(result.children) > 3
+    for child in result.children:
+        assert child.text.startswith("Item 7. MD&A\n(in millions, except per share amounts)\n\n")
+        assert len(child.text) <= 200 + 40  # header overhead is charged to the budget
+
+
+async def test_fallback_children_keep_section_and_units(
+    principal: Principal, query: QueryRequest
+) -> None:  # E3
+    result = chunk_hierarchical(make_document())
+    table = next(c for c in result.children if "| Segment" in c.text)
+    denied = [p.model_copy(update={"allowed_groups": ["finance"]}) for p in result.parents]
+    for parents in (InMemoryParentStore(), InMemoryParentStore(denied)):
+        budget = ExpansionBudget(max_chars=len(table.text), max_parent_chars=len(table.text) - 1)
+        expansion = await ParentChildExpander(parents, budget).expand(
+            [Hit(chunk=table, score=1)], query, principal
+        )
+        (hit,) = expansion.hits
+        assert hit.chunk.id == table.id
+        assert "Item 7" in hit.chunk.text and "(in millions)" in hit.chunk.text
+
+
+async def test_siblings_survive_when_parent_store_is_empty(
+    principal: Principal, query: QueryRequest
+) -> None:  # E4
+    text = "Item 7. MD&A\n\n(in millions)\n\n" + " ".join(
+        f"Fact {i} says revenue was {i * 11 + 100} in {2020 + i}." for i in range(30)
+    )
+    result = chunk_hierarchical(make_document(text), HierarchicalConfig(child_chars=200))
+    assert len({c.metadata[META_PARENT] for c in result.children}) == 1
+    chosen = result.children[:4]
+    expansion = await ParentChildExpander(
+        InMemoryParentStore(), ExpansionBudget(max_hits=10, max_chars=10_000)
+    ).expand(hits_for(chosen), query, principal)
+    assert [h.chunk.id for h in expansion.hits] == [c.id for c in chosen]
+    assert expansion.report.missing_parents == 1 and expansion.report.deduplicated == 0
+    capped = await ParentChildExpander(
+        InMemoryParentStore(), ExpansionBudget(max_hits=2, max_chars=10_000)
+    ).expand(hits_for(chosen), query, principal)
+    assert [h.chunk.id for h in capped.hits] == [c.id for c in chosen[:2]]
+    assert capped.report.over_budget == 2
+
+
+async def test_window_dedups_only_covered_siblings(
+    principal: Principal, query: QueryRequest
+) -> None:  # E4
+    filler = "Filler sentence about nothing in particular. " * 12
+    text = (
+        f"Item 7. MD&A\n\nFirst point has revenue 111.\n\n{filler}\n\n"
+        f"{filler}\n\n{filler}\n\nLast point has revenue 999."
+    )
+    result = chunk_hierarchical(
+        make_document(text), HierarchicalConfig(child_chars=200, parent_chars=3000)
+    )
+    first = next(c for c in result.children if "revenue 111" in c.text)
+    last = next(c for c in result.children if "revenue 999" in c.text)
+    budget = ExpansionBudget(max_chars=900, max_parent_chars=400)
+    expansion = await ParentChildExpander(InMemoryParentStore(result.parents), budget).expand(
+        [Hit(chunk=first, score=1.0), Hit(chunk=last, score=0.5)], query, principal
+    )
+    texts = [h.chunk.text for h in expansion.hits]
+    assert any("revenue 111" in t for t in texts) and any("revenue 999" in t for t in texts)
+    assert len(expansion.hits) == 2  # the window cannot hold both, so the sibling stands alone
+
+
+NUMBERS = " ".join(f"{n}{n}{n}{n}56789" for n in range(1, 60))
+
+
+def numeric_literals(text: str) -> set[str]:
+    return set(re.findall(r"\d[\d,.]*\d|\d", text))
+
+
+@pytest.mark.parametrize(("child", "parent"), [(120, 4000), (200, 200), (150, 400)])
+def test_prose_splits_never_cut_numeric_literals(child: int, parent: int) -> None:  # E5
+    text = f"Item 7. MD&A\n\nTotals were {NUMBERS} overall"
+    result = chunk_hierarchical(
+        make_document(text), HierarchicalConfig(child_chars=child, parent_chars=parent)
+    )
+    expected = numeric_literals(text)
+    assert len(result.children) > 1
+    for chunk in [*result.parents, *result.children]:
+        assert numeric_literals(chunk.text) <= expected
+
+
+def test_signs_currency_and_units_stay_with_their_numbers() -> None:  # E5
+    filler = "word " * 20
+    text = f"Item 7. MD&A\n\n{filler}$ 1,234 million {filler}- 56.7 % {filler}(1,5 ) {filler}"
+    for limit in range(120, 160, 7):
+        result = chunk_hierarchical(
+            make_document(text), HierarchicalConfig(child_chars=limit, parent_chars=limit)
+        )
+        for chunk in [*result.parents, *result.children]:
+            assert chunk.text.count("$") == chunk.text.count("$ 1,234 million")
+            assert chunk.text.count("56.7") == chunk.text.count("- 56.7 %")
+
+
+def test_over_limit_token_is_kept_whole() -> None:  # E5
+    token = "9" * 400
+    result = chunk_hierarchical(
+        make_document(f"Item 7. MD&A\n\nIntro text. {token} tail"),
+        HierarchicalConfig(child_chars=120, parent_chars=200),
+    )
+    assert any(token in c.text for c in result.children)
+    assert all("9" * 401 not in c.text for c in result.children)

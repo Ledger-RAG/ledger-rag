@@ -17,16 +17,23 @@ Structure
 * **Children** are small, precise chunks for dense and sparse matching. Table children
   hold whole rows plus the repeated header and are indexed as the row-wise
   linearization used by chunk profile v2; prose children are sentence packs. Every
-  child indexes its breadcrumb and unit scale, and links to its parent through
-  ``metadata["parent_id"]``.
+  child's evidence ``text`` starts with its breadcrumb and the verbatim unit line (for
+  example ``(in millions, except per share amounts)``), so a child is citable on its own
+  even when its parent cannot be used; ``metadata["unit_scale"]`` is only the normalized
+  ``(in millions)``. A child links to its parent through ``metadata["parent_id"]``.
+* Prose is split at token boundaries; a token is never cut, so figures stay intact. A table
+  whose header exceeds half the chunk budget is rejected (``ValueError``) rather than
+  copied into every row group, and the rendered evidence is capped relative to the input.
 
 Retrieval
 ---------
 ``ParentChildExpander`` turns top-k child hits into bounded, deduplicated parent
 contexts. Every parent is re-checked with ``authorized()`` (tenant, group ACL and
 publication date) and must belong to the same document as the child that led to it.
-A missing or rejected parent keeps the already authorized child and is counted; a
-store failure propagates, it is never swallowed.
+A missing or rejected parent keeps the already authorized children and is counted; a
+store failure propagates, it is never swallowed. Every distinct child hit is retained:
+only children whose evidence the accepted parent or window actually contains are folded
+into it, the others are returned individually under the same hit and character budgets.
 """
 
 import hashlib
@@ -57,6 +64,10 @@ RESERVED_METADATA = frozenset({META_ROLE, META_PARENT, META_BREADCRUMB, META_SCA
 CRUMB_CHARS = 60
 MAX_EXPANSION_INPUT = 50
 APPROX_CHARS_PER_TOKEN = 4
+MAX_UNIT_CHARS = 160  # longest unit/scale line kept verbatim in evidence headers
+MAX_OUTPUT_FACTOR = 8  # rendered evidence may be at most this multiple of the document text
+MAX_OUTPUT_SLACK = 16_384  # plus a fixed allowance for breadcrumb and unit headers
+MAX_CHUNKS = 20_000
 
 _MARKDOWN = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _PART = re.compile(r"^part\s+([ivx]+)\b[\s.:—–-]*(.*)$", re.IGNORECASE)
@@ -72,6 +83,14 @@ _SENTENCE = re.compile(r"(?<=[.!?])\s+")
 _CAPTION_CUE = re.compile(r"\btables?\b|\bin (?:thousands|millions|billions)\b", re.IGNORECASE)
 _SMALL_WORDS = frozenset({"of", "and", "the", "in", "on", "for", "to", "a", "an"})
 _PROSE_MARK = re.compile(r"[$%€£¥]")
+# A token that must stay attached to its neighbour: a bare sign or currency symbol joins the
+# number after it; a percent sign, closing bracket or unit word joins the number before it.
+_LEADING_MARK = re.compile(r"^[(\[$€£¥+\-−–~<>]+$")
+_TRAILING_UNIT = re.compile(
+    r"^(?:[%)\]]+|(?:percent|pct|bps|basis|points?|x|thousands?|millions?|billions?|trillions?|"
+    r"shares?|units?)\b)",
+    re.IGNORECASE,
+)
 _PART_LEVEL, _ITEM_LEVEL, _TEXT_LEVEL = 1, 2, 3
 
 
@@ -101,7 +120,7 @@ class _Block:
     kind: Literal["prose", "table"]
     text: str
     path: tuple[str, ...]
-    scale: str | None
+    scale: str | None  # the original unit/scale line, verbatim (never rewritten)
     crumb: str = ""
 
 
@@ -150,6 +169,21 @@ def _title_case(line: str) -> str:
 
 def _scale_text(match: re.Match[str]) -> str:
     return f"(in {match.group(1).lower()})"
+
+
+def _normalized_scale(unit: str | None) -> str | None:
+    """Supplemental ``(in millions)`` metadata derived from a verbatim unit line."""
+    found = _SCALE.search(unit) if unit else None
+    return _scale_text(found) if found else None
+
+
+def _header_unit(header_row: str, found: re.Match[str]) -> str:
+    """The verbatim table cell that states the scale, else the normalized scale."""
+    for cell in header_row.split("|"):
+        cell = cell.strip()
+        if _SCALE.search(cell) and len(cell) <= MAX_UNIT_CHARS:
+            return cell
+    return _scale_text(found)
 
 
 def _caption_crumb(prose: str | None) -> str:
@@ -201,7 +235,7 @@ def _parse(text: str) -> list[_Block]:
         else:
             header_scale = _SCALE.search(table[0])
             if header_scale:
-                set_scale(_scale_text(header_scale))
+                set_scale(_header_unit(table[0], header_scale))
             blocks.append(
                 _Block("table", "\n".join(table), path(), scale(), _caption_crumb(state["last"]))
             )
@@ -236,13 +270,13 @@ def _parse(text: str) -> list[_Block]:
             state["last"] = None
             fresh[0] = True
             continue
-        if _SCALE_LINE.match(line):
+        if _SCALE_LINE.match(line) and len(line) <= MAX_UNIT_CHARS:
             flush_prose()
-            found = _SCALE.search(line)
-            set_scale(_scale_text(found) if found else None)
+            # Keep the whole line: "(in millions, except per share amounts)" is evidence.
+            set_scale(line if _SCALE.search(line) else None)
             continue
-        if (found := _SCALE.search(line)) and len(line) <= 160 and not prose:
-            set_scale(_scale_text(found))  # "The following table (in millions):"
+        if _SCALE.search(line) and len(line) <= MAX_UNIT_CHARS and not prose:
+            set_scale(line)  # "The following table (in millions):"
         prose.append(line)
     flush_table()
     flush_prose()
@@ -250,16 +284,25 @@ def _parse(text: str) -> list[_Block]:
 
 
 def _table_groups(table: str, limit: int) -> list[str]:
-    """Whole-row groups that fit ``limit`` with the header repeated; rows are never cut."""
+    """Whole-row groups that fit ``limit`` with the header repeated; rows are never cut.
+
+    The repeated header may take at most half of ``limit``: a larger header would be copied
+    into every group and multiply the output, so the document is rejected instead. A row
+    that cannot fit beside the header stays whole in a group of its own.
+    """
+    if len(table) <= limit:
+        return [table]
     lines = table.splitlines()
     header_count = 2 if len(lines) > 1 and _is_separator(lines[1]) else 1
     header = lines[:header_count]
     rows = lines[header_count:]
     if not rows:
         return [table]
+    base = sum(len(line) + 1 for line in header)
+    if base > limit // 2:
+        raise ValueError("Table header exceeds the chunk budget and cannot be repeated per row")
     groups: list[list[str]] = []
     size = 0
-    base = sum(len(line) + 1 for line in header)
     for row in rows:
         if groups and size + len(row) + 1 <= limit:
             groups[-1].append(row)
@@ -270,13 +313,47 @@ def _table_groups(table: str, limit: int) -> list[str]:
     return ["\n".join([*header, *group]) for group in groups]
 
 
+def _atoms(sentence: str) -> list[str]:
+    """Whitespace tokens, with signs, currency marks and units kept on their number."""
+    atoms: list[str] = []
+    for token in sentence.split():
+        previous = atoms[-1] if atoms else ""
+        if previous and (
+            _LEADING_MARK.match(previous)
+            or (_TRAILING_UNIT.match(token) and any(c.isdigit() for c in previous))
+        ):
+            atoms[-1] = f"{atoms[-1]} {token}"
+        else:
+            atoms.append(token)
+    return atoms
+
+
+def _split_long(sentence: str, limit: int) -> list[str]:
+    """Pack whole tokens into pieces of at most ``limit`` characters.
+
+    A token longer than ``limit`` is kept whole in a piece of its own: cutting it could
+    turn ``123456789`` into two different figures. The aggregate output budget bounds it.
+    """
+    pieces: list[str] = []
+    current = ""
+    for atom in _atoms(sentence):
+        if current and len(current) + 1 + len(atom) > limit:
+            pieces.append(current)
+            current = atom
+        else:
+            current = f"{current} {atom}" if current else atom
+    if current:
+        pieces.append(current)
+    return pieces
+
+
 def _sentences(text: str, limit: int) -> list[str]:
     pieces: list[str] = []
     for sentence in _SENTENCE.split(text):
         if len(sentence) <= limit:
             pieces.append(sentence)
         else:
-            pieces.extend(sentence[i : i + limit] for i in range(0, len(sentence), limit))
+            pieces.extend(_split_long(sentence, limit))
     return pieces
 
 
@@ -351,16 +428,36 @@ def _pack_sentences(sentences: Sequence[str], limit: int) -> list[str]:
     return packs
 
 
+def _child_header(path: Sequence[str], crumb: str, unit: str | None, limit: int) -> tuple[str, str]:
+    """``(full breadcrumb, evidence header)`` for a child: the section, then the unit line.
+
+    The unit line is kept verbatim; only the breadcrumb may be shortened to fit.
+    """
+    full = _breadcrumb(path, crumb)
+    return full, _header(_clip(full, max(40, limit // 3)), unit)
+
+
+def _body_limit(header: str, limit: int) -> int:
+    """Room left for the child body once its evidence header is counted."""
+    return max(limit - len(header) - 2, limit // 2)
+
+
 def chunk_hierarchical(
     document: Document, config: HierarchicalConfig | None = None
 ) -> HierarchicalChunks:
-    """Deterministic parents and children; the same document always yields the same ids."""
+    """Deterministic parents and children; the same document always yields the same ids.
+
+    Raises ``ValueError`` for a table whose header cannot be repeated within the chunk
+    budget and when the rendered evidence exceeds the aggregate output budget.
+    """
     config = config or HierarchicalConfig()
     blocks = _parse(document.text)
     if not blocks:
         raise ValueError("Document must contain non-whitespace evidence")
     parents: list[Chunk] = []
     children: list[Chunk] = []
+    rendered = 0
+    budget = MAX_OUTPUT_FACTOR * len(document.text) + MAX_OUTPUT_SLACK
     for ordinal, group in enumerate(_pack_parents(blocks, config.parent_chars)):
         first = group[0]
         breadcrumb = _breadcrumb(first.path)
@@ -368,6 +465,7 @@ def chunk_hierarchical(
         body = "\n\n".join(block.text for block in group)
         text = f"{header}\n\n{body}" if header else body
         parent_id = _digest(document.tenant_id, document.id, "parent", str(ordinal), _digest(text))
+        scale = _normalized_scale(first.scale)
         parent = Chunk(
             id=parent_id,
             document_id=document.id,
@@ -380,13 +478,18 @@ def chunk_hierarchical(
             allowed_groups=document.allowed_groups,
             ordinal=ordinal,
             content_hash=_digest(text),
-            metadata=_metadata(document, "parent", breadcrumb, first.scale, None),
+            metadata=_metadata(document, "parent", breadcrumb, scale, None),
             document_version=document.content_version,
         )
         parents.append(parent)
-        for child_text, child_crumb, indexed in _child_units(group, config.child_chars):
+        rendered += len(text)
+        for body_text, child_crumb, indexed in _child_units(group, config.child_chars):
             child_ordinal = len(children)
-            crumb = _breadcrumb(first.path, child_crumb)
+            crumb, child_header = _child_header(
+                first.path, child_crumb, first.scale, config.child_chars
+            )
+            child_text = f"{child_header}\n\n{body_text}" if child_header else body_text
+            rendered += len(child_text)
             index_text = "\n".join(
                 part for part in (document.title, crumb, first.scale or "", indexed) if part
             )
@@ -412,17 +515,26 @@ def chunk_hierarchical(
                     ordinal=child_ordinal,
                     content_hash=digest,
                     index_text=index_text,
-                    metadata=_metadata(document, "child", crumb, first.scale, parent_id),
+                    metadata=_metadata(document, "child", crumb, scale, parent_id),
                     document_version=document.content_version,
                 )
             )
+        if rendered > budget or len(parents) + len(children) > MAX_CHUNKS:
+            raise ValueError("Hierarchical chunking exceeds the aggregate output budget")
     return HierarchicalChunks(parents=parents, children=children)
 
 
 def _child_units(group: list[_Block], limit: int) -> list[tuple[str, str, str]]:
-    """``(text, table crumb, indexed body)`` for every child of one parent, in order."""
+    """``(body, table crumb, indexed body)`` for every child of one parent, in order.
+
+    Each body is sized so that the evidence header (breadcrumb and verbatim unit line)
+    added by the caller still fits ``limit``.
+    """
     units: list[tuple[str, str, str]] = []
     buffer: list[tuple[str, str]] = []  # (separator, sentence)
+    first = group[0]
+    _, prose_header = _child_header(first.path, "", first.scale, limit)
+    prose_limit = _body_limit(prose_header, limit)
 
     def flush() -> None:
         nonlocal buffer
@@ -434,13 +546,14 @@ def _child_units(group: list[_Block], limit: int) -> list[tuple[str, str, str]]:
     for block in group:
         if block.kind == "table":
             flush()
-            for table in _table_groups(block.text, limit):
+            _, table_header = _child_header(block.path, block.crumb, block.scale, limit)
+            for table in _table_groups(block.text, _body_limit(table_header, limit)):
                 units.append((table, block.crumb, linearize_table(table)))
             continue
-        for number, sentence in enumerate(_sentences(block.text, limit)):
+        for number, sentence in enumerate(_sentences(block.text, prose_limit)):
             separator = "\n\n" if number == 0 and buffer else " " if buffer else ""
             size = sum(len(sep) + len(sent) for sep, sent in buffer)
-            if buffer and size + len(separator) + len(sentence) > limit:
+            if buffer and size + len(separator) + len(sentence) > prose_limit:
                 flush()
                 separator = ""
             buffer.append((separator, sentence))
@@ -520,8 +633,9 @@ class Expansion:
 
 @dataclass
 class _Group:
-    first: Hit
-    best: float
+    """Every distinct child hit that shares one parent, in hit order."""
+
+    children: dict[str, Hit]
     parent_id: str | None
 
 
@@ -544,13 +658,15 @@ class ParentChildExpander:
         duplicates = 0
         for hit in hits:
             parent_id = hit.chunk.metadata.get(META_PARENT)
-            key = parent_id or hit.chunk.id
-            existing = groups.get(key)
+            group = groups.setdefault(parent_id or hit.chunk.id, _Group({}, parent_id))
+            existing = group.children.get(hit.chunk.id)
             if existing is None:
-                groups[key] = _Group(hit, hit.score, parent_id)
+                group.children[hit.chunk.id] = hit
             else:
                 duplicates += 1
-                existing.best = max(existing.best, hit.score)
+                group.children[hit.chunk.id] = Hit(
+                    chunk=existing.chunk, score=max(existing.score, hit.score)
+                )
         wanted = sorted({g.parent_id for g in groups.values() if g.parent_id})
         parents = await self._store.get_parents(principal.tenant_id, wanted) if wanted else {}
 
@@ -558,38 +674,47 @@ class ParentChildExpander:
         selected: list[Hit] = []
         seen: set[str] = set()
         remaining = self._budget.char_limit
-        for group in groups.values():
-            if len(selected) >= self._budget.max_hits:
+
+        def take(chunk: Chunk, score: float, mode: str) -> bool:
+            nonlocal remaining, duplicates
+            if chunk.id in seen:
+                duplicates += 1
+            elif len(selected) >= self._budget.max_hits or len(chunk.text) > remaining:
                 counts["over"] += 1
-                continue
-            child = group.first.chunk
-            chunk, mode = child, "kept"
+            else:
+                seen.add(chunk.id)
+                remaining -= len(chunk.text)
+                counts[mode] += 1
+                selected.append(Hit(chunk=chunk, score=score))
+                return True
+            return False
+
+        for group in groups.values():
+            pending = list(group.children.values())
             if group.parent_id is not None:
                 parent = parents.get(group.parent_id)
                 if parent is None:
                     counts["missing"] += 1
-                elif not self._valid_parent(parent, group.parent_id, child, principal, query):
+                elif not self._valid_parent(
+                    parent, group.parent_id, pending[0].chunk, principal, query
+                ):
                     counts["rejected"] += 1
                 else:
                     limit = min(self._budget.max_parent_chars, remaining)
-                    windowed = _window(parent, child, limit)
+                    windowed = _window(parent, pending[0].chunk, limit)
                     if windowed is not None:
-                        chunk, mode = windowed, "expanded"
-                        if windowed.text != parent.text:
-                            counts["truncated"] += 1
-            if chunk.id in seen:
-                duplicates += 1
-                continue
-            if len(chunk.text) > remaining:
-                if mode == "expanded" and len(child.text) <= remaining:
-                    chunk, mode = child, "kept"
-                else:
-                    counts["over"] += 1
-                    continue
-            seen.add(chunk.id)
-            remaining -= len(chunk.text)
-            counts["expanded" if mode == "expanded" else "kept"] += 1
-            selected.append(Hit(chunk=chunk, score=group.best))
+                        covered = [h for h in pending if _covers(windowed, h.chunk)]
+                        score = max(h.score for h in covered)
+                        if take(windowed, score, "expanded"):
+                            # Children whose evidence the window holds add nothing to it.
+                            duplicates += len(covered) - 1
+                            if windowed.text != parent.text:
+                                counts["truncated"] += 1
+                            pending = [h for h in pending if h not in covered]
+            # Children the parent could not supply (or every child without one) stand
+            # alone, each with its own breadcrumb and unit line, under the same budgets.
+            for hit in pending:
+                take(hit.chunk, hit.score, "kept")
         return Expansion(
             hits=selected,
             report=ExpansionReport(
@@ -616,6 +741,24 @@ class ParentChildExpander:
         )
 
 
+def _body(chunk: Chunk) -> str:
+    """The evidence after the breadcrumb and unit header a chunk carries."""
+    has_header = chunk.metadata.get(META_BREADCRUMB) or chunk.metadata.get(META_SCALE)
+    if has_header and chunk.metadata.get(META_ROLE) in {"parent", "child"}:
+        _, separator, body = chunk.text.partition("\n\n")
+        return body if separator else chunk.text
+    return chunk.text
+
+
+def _covers(parent: Chunk, child: Chunk) -> bool:
+    """Whether the parent text holds the child's evidence: its table block or its prose."""
+    body = _body(child)
+    blocks = _body(parent).split("\n\n")
+    if body.lstrip().startswith("|"):
+        return _anchor(blocks, body) is not None
+    return body in "\n\n".join(blocks)
+
+
 def _window(parent: Chunk, child: Chunk, limit: int) -> Chunk | None:
     """The parent, or the header plus whole blocks around the child that fit ``limit``.
 
@@ -623,12 +766,12 @@ def _window(parent: Chunk, child: Chunk, limit: int) -> Chunk | None:
     or dropped. ``None`` means not even the child's own block fits.
     """
     if len(parent.text) <= limit:
-        return parent
+        return parent if _covers(parent, child) else None
     blocks = parent.text.split("\n\n")
     # The header block exists exactly when the parent carries a breadcrumb or unit scale.
     start = 1 if parent.metadata.get(META_BREADCRUMB) or parent.metadata.get(META_SCALE) else 0
     body = blocks[start:]
-    anchor = _anchor(body, child)
+    anchor = _anchor(body, _body(child))
     if anchor is None:
         return None
     prefix = blocks[:start]
@@ -649,24 +792,24 @@ def _window(parent: Chunk, child: Chunk, limit: int) -> Chunk | None:
         if not grew:
             break
     text = "\n\n".join([*prefix, *body[low : high + 1]])
-    if any(line.strip() not in text for line in child.text.splitlines()):
-        return None  # never return a window that lacks the retrieved evidence
-    return parent.model_copy(
+    windowed = parent.model_copy(
         update={
             "text": text,
             "parent_text": text,
             "metadata": {**parent.metadata, META_TRUNCATED: "1"},
         }
     )
+    # Never return a window that lacks the retrieved evidence.
+    return windowed if _covers(windowed, child) else None
 
 
-def _anchor(body: list[str], child: Chunk) -> int | None:
-    """Index of the block holding the child: all its lines for a table, its first paragraph
-    otherwise. ``None`` when no block matches, so the caller keeps the child itself."""
-    lines = [line.strip() for line in child.text.splitlines() if line.strip()]
+def _anchor(body: list[str], child_body: str) -> int | None:
+    """Index of the block holding the child body: all its lines for a table, its first
+    paragraph otherwise. ``None`` when no block matches, so the caller keeps the child."""
+    lines = [line.strip() for line in child_body.splitlines() if line.strip()]
     if not lines:
         return None
-    first = child.text.split("\n\n")[0].strip()
+    first = child_body.split("\n\n")[0].strip()
     for index, block in enumerate(body):
         if lines[0].startswith("|"):
             block_lines = {line.strip() for line in block.splitlines()}
