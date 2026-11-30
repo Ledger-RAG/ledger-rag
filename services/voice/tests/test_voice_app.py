@@ -179,3 +179,15 @@ def test_allowed_numbers_parse_from_the_environment(
 ) -> None:
     monkeypatch.setenv("LEDGER_VOICE_ALLOWED_NUMBERS", raw)
     assert VoiceSettings().allowed_numbers == parsed
+
+
+def test_binary_frame_before_start_is_refused_cleanly() -> None:
+    # Twilio speaks JSON text frames; an unauthenticated binary frame must close with
+    # 1008, not raise out of the ASGI app.
+    sessions = Sessions()
+    with TestClient(create_app(settings(), run_session=sessions)) as client:
+        with client.websocket_connect("/twilio/media") as ws:
+            ws.send_bytes(b"\x00\x01")
+            with pytest.raises(WebSocketDisconnect) as closed:
+                ws.receive_text()
+        assert closed.value.code == 1008 and sessions.started == []
