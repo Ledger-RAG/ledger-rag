@@ -14,6 +14,7 @@ from prometheus_client import CollectorRegistry, Counter, Histogram
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ledger_rag.core.config import Settings
+from ledger_rag.generation.evidence import CITATION_VALIDATION_FAILURES
 from ledger_rag.observability.spans import safe_span
 
 
@@ -50,6 +51,10 @@ class Metrics:
             ["profile"],
             registry=self.registry,
         )
+        # Process-wide collector observed inside ``validate_citations``; ``reranker_seconds``
+        # is owned by the reranking retrievers and registered through their ``collectors()``.
+        self.citation_failures = CITATION_VALIDATION_FAILURES
+        self.registry.register(CITATION_VALIDATION_FAILURES)
 
 
 def configure_telemetry(settings: Settings) -> TracerProvider | None:
@@ -117,11 +122,18 @@ class RequestMiddleware:
             nonlocal status
             if message["type"] == "http.response.start":
                 status = message["status"]
+                quota = scope.get("state", {}).get("rate_limit_headers") or {}
                 message["headers"] = [
                     *message.get("headers", []),
                     (b"x-request-id", request_id.encode()),
                     (b"x-content-type-options", b"nosniff"),
                     (b"cache-control", b"no-store"),
+                    *(
+                        (name.lower().encode("latin-1"), value.encode("latin-1"))
+                        for name, value in quota.items()
+                        if name.lower().encode("latin-1")
+                        not in {key.lower() for key, _ in message.get("headers", [])}
+                    ),
                 ]
             await send(message)
 

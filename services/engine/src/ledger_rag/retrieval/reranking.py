@@ -1,8 +1,10 @@
 import math
+import time
 from typing import Any
 
 import httpx
 from opentelemetry import trace
+from prometheus_client import Histogram
 
 from ledger_rag.core.config import Settings
 from ledger_rag.core.contracts import Retriever
@@ -28,6 +30,13 @@ class RerankingRetriever:
         self.client = httpx.AsyncClient(
             timeout=settings.reranker_timeout_seconds, headers=headers, follow_redirects=False
         )
+        self.seconds = Histogram(
+            "ledger_reranker_seconds",
+            "Cross-encoder rerank call latency",
+            ["profile"],
+            registry=None,
+            buckets=(0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 3, 5, 10),
+        )
 
     async def search(self, query: QueryRequest, principal: Principal) -> list[Hit]:
         if query.profile == Profile.VOICE:
@@ -39,23 +48,27 @@ class RerankingRetriever:
             raise RuntimeError("Unauthorized reranking candidates")
         if not candidates:
             return []
-        with trace.get_tracer(__name__).start_as_current_span("rag.rerank"):
-            request = self.client.build_request(
-                "POST",
-                f"{self.url}/rerank",
-                json={
-                    "query": query.question,
-                    "texts": [contextual_text(hit.chunk) for hit in candidates],
-                    "truncate": True,
-                    "raw_scores": False,
-                    "return_text": False,
-                },
-            )
-            response = await send_with_retries(
-                lambda: self.client.send(request), self.retry, operation="rerank"
-            )
-            response.raise_for_status()
-            data = response.json()
+        started = time.perf_counter()
+        try:
+            with trace.get_tracer(__name__).start_as_current_span("rag.rerank"):
+                request = self.client.build_request(
+                    "POST",
+                    f"{self.url}/rerank",
+                    json={
+                        "query": query.question,
+                        "texts": [contextual_text(hit.chunk) for hit in candidates],
+                        "truncate": True,
+                        "raw_scores": False,
+                        "return_text": False,
+                    },
+                )
+                response = await send_with_retries(
+                    lambda: self.client.send(request), self.retry, operation="rerank"
+                )
+                response.raise_for_status()
+                data = response.json()
+        finally:
+            self.seconds.labels(query.profile.value).observe(time.perf_counter() - started)
         if not isinstance(data, list) or len(data) != len(candidates):
             raise ValueError("Reranker must score all candidates")
         seen: set[int] = set()
@@ -95,7 +108,7 @@ class RerankingRetriever:
 
     def collectors(self) -> list[Any]:
         collectors = getattr(self.inner, "collectors", None)
-        return list(collectors()) if collectors is not None else []
+        return [self.seconds, *(collectors() if collectors is not None else [])]
 
     async def bootstrap(self) -> None:
         bootstrap = getattr(self.inner, "bootstrap", None)

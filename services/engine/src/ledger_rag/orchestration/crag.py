@@ -62,6 +62,7 @@ from ledger_rag.external.service import ExternalSession
 from ledger_rag.external.tools import tool_schemas
 from ledger_rag.generation.chat_tools import Retrieve, execute_tool
 from ledger_rag.generation.evidence import (
+    citation_errors,
     citation_from_hit,
     citations_from_hits,
     generation_messages,
@@ -87,13 +88,9 @@ MAX_FEEDBACK_NUMBER_CHARS = 40
 MAX_MISSING_ITEMS = 8
 MAX_MISSING_CHARS = 64
 _SAFE_TEXT = re.compile(r"[^0-9A-Za-z$%.,()&' -]")
-_CITATION_MARKER = re.compile(r"\[(C[0-9]+)\]")
 
 AbstainReason = Literal["evidence_insufficient", "deadline_exceeded"]
 NextStep = Literal["refine", "generate", "abstain"]
-CitationError = Literal[
-    "no_citation_marker", "unknown_citation_marker", "uncited_paragraph", "answer_too_long"
-]
 
 
 class CragError(RuntimeError):
@@ -417,28 +414,6 @@ def build_refined_question(question: str, grade: Grade, tried: Sequence[str]) ->
     candidate = candidate.strip()[:MAX_QUESTION_CHARS]
     seen = {" ".join(item.lower().split()) for item in tried}
     return candidate if candidate and " ".join(candidate.lower().split()) not in seen else None
-
-
-def citation_errors(content: str, citations: Sequence[Citation]) -> list[CitationError]:
-    """Closed codes explaining why ``validate_citations`` would drop the answer."""
-    if not content:
-        return []
-    markers = set(_CITATION_MARKER.findall(content))
-    known = {citation.id for citation in citations}
-    errors: list[CitationError] = []
-    if len(content) > 100_000:
-        errors.append("answer_too_long")
-    if not markers:
-        errors.append("no_citation_marker")
-    elif not markers <= known:
-        errors.append("unknown_citation_marker")
-    if markers and any(
-        not _CITATION_MARKER.search(paragraph)
-        for paragraph in content.split("\n\n")
-        if paragraph.strip()
-    ):
-        errors.append("uncited_paragraph")
-    return errors
 
 
 # --- Nodes ----------------------------------------------------------------------------

@@ -13,9 +13,12 @@ production.
 """
 
 import math
+import time
+from typing import Any
 
 import httpx
 from opentelemetry import trace
+from prometheus_client import Histogram
 
 from ledger_rag.core.config import Settings, validate_service_url
 from ledger_rag.core.contracts import Retriever
@@ -61,6 +64,13 @@ class VllmRerankingRetriever:
         self.client = httpx.AsyncClient(
             timeout=settings.reranker_timeout_seconds, headers=headers, follow_redirects=False
         )
+        self.seconds = Histogram(
+            "ledger_reranker_seconds",
+            "Cross-encoder rerank call latency",
+            ["profile"],
+            registry=None,
+            buckets=(0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 3, 5, 10),
+        )
 
     def _route(self, query: QueryRequest) -> tuple[str, int] | None:
         if query.profile == Profile.VOICE:
@@ -79,19 +89,23 @@ class VllmRerankingRetriever:
             raise RuntimeError("Unauthorized reranking candidates")
         if not candidates:
             return []
-        with trace.get_tracer(__name__).start_as_current_span("rag.rerank") as span:
-            span.set_attribute("rag.rerank.candidates", len(candidates))
-            span.set_attribute("rag.rerank.profile", query.profile.value)
-            response = await self.client.post(
-                f"{url}/rerank",
-                json={
-                    "query": query.question,
-                    "texts": [contextual_text(hit.chunk) for hit in candidates],
-                    "instruction": self.instruction,
-                },
-            )
-            response.raise_for_status()
-            data = response.json()
+        started = time.perf_counter()
+        try:
+            with trace.get_tracer(__name__).start_as_current_span("rag.rerank") as span:
+                span.set_attribute("rag.rerank.candidates", len(candidates))
+                span.set_attribute("rag.rerank.profile", query.profile.value)
+                response = await self.client.post(
+                    f"{url}/rerank",
+                    json={
+                        "query": query.question,
+                        "texts": [contextual_text(hit.chunk) for hit in candidates],
+                        "instruction": self.instruction,
+                    },
+                )
+                response.raise_for_status()
+                data = response.json()
+        finally:
+            self.seconds.labels(query.profile.value).observe(time.perf_counter() - started)
         return _rank(candidates, data)[: query.top_k]
 
     async def upsert(self, chunks: list[Chunk]) -> None:
@@ -107,6 +121,15 @@ class VllmRerankingRetriever:
 
     async def ready(self) -> bool:
         return await self.inner.ready()
+
+    def collectors(self) -> list[Any]:
+        collectors = getattr(self.inner, "collectors", None)
+        return [self.seconds, *(collectors() if collectors is not None else [])]
+
+    async def bootstrap(self) -> None:
+        bootstrap = getattr(self.inner, "bootstrap", None)
+        if bootstrap is not None:
+            await bootstrap()
 
     async def close(self) -> None:
         await self.client.aclose()
