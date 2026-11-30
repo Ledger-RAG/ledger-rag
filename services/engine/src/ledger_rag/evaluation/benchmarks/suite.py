@@ -7,15 +7,21 @@ the same code:
 - **Numeric answers** (:func:`numeric_match`): values are normalized to a canonical unit
   before comparison, with explicit scale words (thousand / million / billion), ``%``,
   basis points (``bps``) and sign conventions ("(1,234)", "-1,234", "decrease of 5").
-  ``exact`` rounds both sides to the precision of the gold string; ``tolerant`` adds a
-  relative tolerance. A wrong scale, a percent/fraction slip and a sign flip are *not*
-  matches; they are named diagnostics, so error classes can be counted separately.
+  ``exact`` requires the difference to be within half a unit of the gold's last decimal
+  place *and* within the relative tolerance; ``tolerant`` is the relative tolerance alone,
+  so ``exact`` implies ``tolerant``. A wrong scale, a percent/fraction slip and a sign
+  flip are *not* matches; they are named diagnostics, so error classes can be counted
+  separately.
 - **Retrieval** (:func:`retrieval_metrics`): Recall@k, Hit@k, MRR and NDCG@k with binary
   relevance over ranked chunk or document IDs.
 - **Citations** (:func:`citation_metrics`): precision and recall of cited IDs.
-- **Abstention** (:func:`calibration_metrics`): ECE and Brier score of confidence against
-  correctness, selective accuracy at coverage levels, and abstention rates on answerable
-  and unanswerable items. An abstention on an unanswerable item is correct.
+- **Calibration** (:func:`calibration_metrics`): ECE and Brier score of confidence against
+  correctness, selective accuracy and AURC, over *answered* items only; an abstention
+  carries no confidence claim. **Abstention** (:func:`abstention_metrics`) is reported
+  separately: rates on answerable and unanswerable items, abstention precision and
+  recall. An abstention on an unanswerable item is correct.
+- **Arms** (:func:`run_arms`): arms receive a frozen :class:`BenchmarkQuery`, the item
+  stripped of its gold answer, program and gold evidence IDs.
 - **Intervals** (:func:`evaluate_arm`, :func:`compare_arms`): cluster bootstrap and paired
   cluster differences from :mod:`ledger_rag.evaluation.uncertainty`; items from one filing
   share a cluster.
@@ -66,6 +72,7 @@ _NEGATIVE_WORDS = re.compile(
     r"\b(?:decreas\w*|declin\w*|fell|fall\w*|drop\w*|reduc\w*|loss(?:es)?|negative|down)\b", re.I
 )
 _POSITIVE_WORDS = re.compile(r"\b(?:increas\w*|rose|rise[sn]?|grew|growth|gain\w*|up)\b", re.I)
+_SIGNED_QUESTION = re.compile(r"\b(?:change[sd]?|difference|delta|variance|growth)\b", re.I)
 _PERCENT_WORDS = re.compile(r"%|\bpercent(?:age)?\b|\bper ?cent\b", re.I)
 _SCALE_WORD = re.compile(r"\b(thousand|million|billion|trillion)s?\b", re.I)
 
@@ -95,6 +102,23 @@ class BenchmarkItem(BaseModel):
     @property
     def relevant_ids(self) -> frozenset[str]:
         return frozenset(self.gold_unit_ids or self.gold_doc_ids)
+
+    def query(self) -> "BenchmarkQuery":
+        """The gold-stripped view a system arm is allowed to see."""
+        return BenchmarkQuery(
+            id=self.id, question=self.question, benchmark=self.benchmark, split=self.split
+        )
+
+
+class BenchmarkQuery(BaseModel):
+    """What an arm may see of an item: no gold answer, program or gold evidence IDs."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str = Field(min_length=1)
+    question: str = Field(min_length=1)
+    benchmark: BenchmarkName
+    split: str = Field(min_length=1)
 
 
 class BenchmarkPrediction(BaseModel):
@@ -248,8 +272,12 @@ class Quantity:
     explicit_sign: bool
 
 
-def parse_quantity(text: str) -> Quantity | None:
-    """One number with unit and sign from an answer string; None for zero or several."""
+def parse_quantity(text: str, *, infer_sign: bool = True) -> Quantity | None:
+    """One number with unit and sign from an answer string; None for zero or several.
+
+    With ``infer_sign`` a direction word in prose ("fell", "loss", "decreased") makes the
+    value negative; without it only an explicit minus sign or parentheses do.
+    """
     cleaned = _CITATION_MARK.sub(" ", text.replace("−", "-").replace("–", "-"))
     mentions = extract_numbers(cleaned, include_years=True, loose=True)
     if len(mentions) != 1:
@@ -257,7 +285,7 @@ def parse_quantity(text: str) -> Quantity | None:
     mention = mentions[0]
     value = mention.value
     explicit_sign = value < 0
-    if not explicit_sign:
+    if infer_sign and not explicit_sign:
         negative, positive = _NEGATIVE_WORDS.search(cleaned), _POSITIVE_WORDS.search(cleaned)
         if negative and not positive:
             value, explicit_sign = -value, True
@@ -300,6 +328,7 @@ def numeric_match(
     scale: str | None = None,
     rel_tol: float = 0.01,
     sign_insensitive: bool = False,
+    question: str | None = None,
 ) -> NumericMatch:
     """Compare a predicted and a gold numeric answer after unit normalization.
 
@@ -308,10 +337,21 @@ def numeric_match(
     for ``$5.2 million``, as TAT-QA scores). A unitless fraction for a percent gold,
     a wrong power-of-1000 scale and an opposite sign are reported as diagnostics
     (``percent_scale_error``, ``scale_error``, ``sign_error``) and never match.
-    ``scale`` is the dataset's scale label for a bare gold number.
+    ``scale`` is the dataset's scale label for a bare gold number. A bare gold number
+    also accepts the prediction's value before its scale word (``$380 million`` for
+    ``380``).
+
+    ``exact`` needs a difference within half a unit of the gold's last decimal place and
+    within ``rel_tol``, so it never holds when ``tolerant`` does not. A negative sign is
+    read from prose direction words ("fell", "loss") only when the gold is itself signed
+    or ``question`` asks for a change; otherwise ``revenue fell to 5.2`` matches ``5.2``.
     """
-    target, answer = parse_quantity(gold), parse_quantity(prediction)
-    if target is None or answer is None:
+    target = parse_quantity(gold)
+    if target is None:
+        return NumericMatch(False, False, ("unparsed",))
+    signed = target.explicit_sign or bool(question and _SIGNED_QUESTION.search(question))
+    answer = parse_quantity(prediction, infer_sign=signed)
+    if answer is None:
         return NumericMatch(False, False, ("unparsed",))
     if target.kind == "number" and scale is not None and scale in SCALE_MULTIPLIER:
         target = Quantity(
@@ -331,18 +371,21 @@ def numeric_match(
     candidates = [answer.value / unit]
     if answer.kind == "number" and unit != 1:
         candidates.append(answer.value)
+    elif answer.scale and target.kind == "number" and target.scale is None:
+        # A bare gold number carries no scale: "$380 million" may mean the stated 380.
+        candidates.append(answer.value / SCALE_MULTIPLIER[answer.scale])
     places = target.decimals
+    tolerance = Decimal(str(rel_tol)) * abs(expected)
+    half_unit = Decimal(5) * Decimal(1).scaleb(-places - 1)
 
-    def same(got: Decimal) -> bool:
-        if sign_insensitive:
-            return _round(abs(got), places) == _round(abs(expected), places)
-        return _round(got, places) == _round(expected, places)
+    def gap(got: Decimal) -> Decimal:
+        return abs(abs(got) - abs(expected)) if sign_insensitive else abs(got - expected)
 
-    if any(same(got) for got in candidates):
+    # Exact is the stricter band: within the gold's precision and within rel_tol.
+    if any(gap(got) <= min(half_unit, tolerance) for got in candidates):
         return NumericMatch(True, True)
     got = candidates[0]
-    tolerance = Decimal(str(rel_tol)) * abs(expected)
-    close = any(abs(c - expected) <= tolerance for c in candidates)
+    close = any(gap(c) <= tolerance for c in candidates)
     diagnostics: list[str] = []
     if expected != 0 and got != 0:
         if _round(got, places) == _round(-expected, places):
@@ -374,7 +417,9 @@ def answer_correct(item: BenchmarkItem, prediction: BenchmarkPrediction) -> Nume
     if prediction.abstained or not prediction.answer.strip():
         return NumericMatch(False, False, ("abstained",))
     if item.answer_type in {"number", "percent"}:
-        return numeric_match(prediction.answer, item.gold_answer, scale=item.scale)
+        return numeric_match(
+            prediction.answer, item.gold_answer, scale=item.scale, question=item.question
+        )
     same = _spans(prediction.answer) == _spans(item.gold_answer)
     return NumericMatch(same, same)
 
@@ -429,7 +474,11 @@ def calibration_metrics(
     bins: int = 10,
     coverages: Sequence[float] = DEFAULT_COVERAGES,
 ) -> dict[str, Any]:
-    """ECE (equal-width bins), Brier score and selective accuracy at coverage levels."""
+    """ECE (equal-width bins), Brier score and selective accuracy at coverage levels.
+
+    Callers pass answered items only: an abstention makes no confidence claim, so scoring
+    it as a zero-confidence "correct" or "incorrect" decision would distort every metric.
+    """
     if len(confidences) != len(correct):
         raise ValueError("Each confidence needs a correctness label")
     if bins < 1 or any(not 0 <= c <= 1 for c in confidences):
@@ -469,16 +518,26 @@ def calibration_metrics(
 def abstention_metrics(
     items: Sequence[BenchmarkItem], predictions: Sequence[BenchmarkPrediction]
 ) -> dict[str, float | None]:
-    """Abstention rate on answerable items (cost) and on unanswerable ones (benefit)."""
-    answerable = [p.abstained for i, p in zip(items, predictions, strict=True) if i.answerable]
-    unanswerable = [
-        p.abstained for i, p in zip(items, predictions, strict=True) if not i.answerable
-    ]
+    """Abstention rates, precision and recall, separate from answer calibration.
+
+    ``abstain_rate_answerable`` is the cost (refusing answerable questions) and
+    ``abstain_rate_unanswerable`` the benefit; the latter is also the abstention recall.
+    Precision is the share of abstentions that were on unanswerable items.
+    """
+    pairs = list(zip(items, predictions, strict=True))
+    answerable = [p.abstained for i, p in pairs if i.answerable]
+    unanswerable = [p.abstained for i, p in pairs if not i.answerable]
+    abstained = [i for i, p in pairs if p.abstained]
     return {
+        "abstain_rate": len(abstained) / len(pairs) if pairs else None,
         "abstain_rate_answerable": sum(answerable) / len(answerable) if answerable else None,
         "abstain_rate_unanswerable": sum(unanswerable) / len(unanswerable)
         if unanswerable
         else None,
+        "abstention_precision": sum(not i.answerable for i in abstained) / len(abstained)
+        if abstained
+        else None,
+        "abstention_recall": sum(unanswerable) / len(unanswerable) if unanswerable else None,
     }
 
 
@@ -526,7 +585,11 @@ def evaluate_arm(
     seed: int = 7,
     samples: int = 1000,
 ) -> ArmResult:
-    """Score one system arm over all items; a missing prediction counts as an abstention."""
+    """Score one system arm over all items; a missing prediction counts as an abstention.
+
+    Calibration (ECE, Brier, selective accuracy, AURC) is computed over answered items;
+    abstentions are reported in ``abstention``.
+    """
     unknown = set(predictions) - {item.id for item in items}
     if unknown:
         raise ValueError(f"Predictions for unknown items: {sorted(unknown)[:3]}")
@@ -545,14 +608,11 @@ def evaluate_arm(
         row, match = evaluate_item(item, prediction, ks)
         rows[item.id] = row
         diagnostics.update(match.diagnostics)
-        # Calibration is over decisions: an abstention carries confidence 0 unless stated.
-        confidence = prediction.confidence
-        if confidence is None:
-            confidence = 0.0 if prediction.abstained else 1.0
-        confidences.append(
-            0.0 if prediction.abstained and prediction.confidence is None else confidence
-        )
-        correct.append(match.exact)
+        # Calibration covers answered items only; abstentions are scored by
+        # abstention_metrics. An answer without a stated confidence claims certainty.
+        if not prediction.abstained:
+            confidences.append(1.0 if prediction.confidence is None else prediction.confidence)
+            correct.append(match.exact)
     clusters = {item.id: item.cluster for item in items}
     summary = summarize_rows(
         [rows[item.id] for item in items],
@@ -597,14 +657,18 @@ def compare_arms(
 
 # ---------------------------------------------------------------------------- report
 
-Arm = Callable[[BenchmarkItem], BenchmarkPrediction]
+Arm = Callable[[BenchmarkQuery], BenchmarkPrediction]
 
 
 def run_arms(
     items: Sequence[BenchmarkItem], arms: Mapping[str, Arm]
 ) -> dict[str, dict[str, BenchmarkPrediction]]:
-    """Run each arm over every item; arms are pure functions of the item (no gold access)."""
-    return {name: {item.id: arm(item) for item in items} for name, arm in arms.items()}
+    """Run each arm over every item's frozen, gold-stripped :class:`BenchmarkQuery`.
+
+    Arms never receive the gold answer, program or gold evidence IDs.
+    """
+    queries = [item.query() for item in items]
+    return {name: {query.id: arm(query) for query in queries} for name, arm in arms.items()}
 
 
 def build_report(
@@ -713,11 +777,11 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                 f"| `{name}` | {_delta(delta['exact'])} | {_delta(delta['mrr'])} | "
                 f"{_delta(delta['recall@3'])} |"
             )
-    lines += ["", "## Abstention and calibration", ""]
+    lines += ["", "## Abstention and calibration (calibration over answered items only)", ""]
     lines += [
         "| arm | ECE | Brier | AURC | selective acc @0.5 | @0.8 | abstain (answerable) "
-        "| abstain (unanswerable) |",
-        "|---|---|---|---|---|---|---|---|",
+        "| abstain (unanswerable) | abstention precision | abstention recall |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for name, entry in arms.items():
         cal, absn = entry["calibration"], entry["abstention"]
@@ -730,7 +794,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"| `{name}` | {fmt(cal.get('ece'))} | {fmt(cal.get('brier'))} | "
             f"{fmt(cal.get('aurc'))} | {fmt(selective.get('0.50'))} | "
             f"{fmt(selective.get('0.80'))} | {fmt(absn.get('abstain_rate_answerable'))} | "
-            f"{fmt(absn.get('abstain_rate_unanswerable'))} |"
+            f"{fmt(absn.get('abstain_rate_unanswerable'))} | "
+            f"{fmt(absn.get('abstention_precision'))} | {fmt(absn.get('abstention_recall'))} |"
         )
     lines += ["", "## Numeric error classes (counts of mismatched answers)", ""]
     for name, entry in arms.items():

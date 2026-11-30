@@ -75,6 +75,16 @@ def test_question_anchors() -> None:
     assert parse_question("revenue of $2,023 or 2023.5").years == frozenset()
 
 
+def test_two_digit_fiscal_years_pivot_like_four_digit_years() -> None:
+    assert parse_question("net sales FY99 versus FY'05").years == {1999, 2005}
+    assert parse_question("revenue in FY50 and FY49").years == {1950, 2049}
+    assert parse_question("revenue FY2023").years == {2023}
+    profile = profile_chunk(
+        make_chunk(table("| ($ in millions) | FY98 | FY97 |", "| Sales | 5 | 4 |"))
+    )
+    assert profile.header_years == {1998, 1997}
+
+
 def test_chunk_profile_reads_markdown_and_v2_index_text() -> None:
     profile = profile_chunk(make_chunk(T2023))
     assert profile.is_table and profile.scales == {"million"}

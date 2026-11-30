@@ -8,6 +8,7 @@ import pytest
 
 from ledger_rag.evaluation.benchmarks.golden import (
     ARMS,
+    _vote,
     load_golden,
     run_golden,
     table_rows,
@@ -15,6 +16,7 @@ from ledger_rag.evaluation.benchmarks.golden import (
 from ledger_rag.evaluation.benchmarks.suite import (
     BenchmarkItem,
     BenchmarkPrediction,
+    BenchmarkQuery,
     abstention_metrics,
     answer_correct,
     build_report,
@@ -31,6 +33,7 @@ from ledger_rag.evaluation.benchmarks.suite import (
     render_json,
     render_markdown,
     retrieval_metrics,
+    run_arms,
 )
 from ledger_rag.evaluation.datasets.schema import QAItem
 
@@ -195,9 +198,21 @@ def test_abstention_metrics() -> None:
         BenchmarkPrediction(item_id="v", answer="2"),
     ]
     assert abstention_metrics(items, preds) == {
+        "abstain_rate": 0.5,
         "abstain_rate_answerable": 0.5,
         "abstain_rate_unanswerable": 0.5,
+        "abstention_precision": 0.5,
+        "abstention_recall": 0.5,
     }
+    assert abstention_metrics([], []) == dict.fromkeys(
+        (
+            "abstain_rate",
+            "abstain_rate_answerable",
+            "abstain_rate_unanswerable",
+            "abstention_precision",
+            "abstention_recall",
+        )
+    )
 
 
 def test_evaluate_arm_counts_missing_predictions_as_abstentions() -> None:
@@ -366,10 +381,10 @@ async def test_golden_ablation_end_to_end() -> None:
     assert arms["vote_verified_boost"]["delta_vs_baseline"]["exact"]["ci95"][0] > 0
     # Abstention: the unanswerable item is refused by every arm, answerable ones never.
     for name in ARMS:
-        assert arms[name]["abstention"] == {
-            "abstain_rate_answerable": 0.0,
-            "abstain_rate_unanswerable": 1.0,
-        }
+        absn = arms[name]["abstention"]
+        assert absn["abstain_rate_answerable"] == 0.0
+        assert absn["abstain_rate_unanswerable"] == absn["abstention_recall"] == 1.0
+        assert absn["abstention_precision"] == 1.0
         assert 0 <= arms[name]["calibration"]["ece"] <= 1
     assert "FIXTURE" in render_markdown(report)
     # Deterministic: the same inputs give byte-identical JSON.
@@ -391,3 +406,135 @@ async def test_golden_retrieval_never_leaks_other_tenants() -> None:
     for arm in predictions.values():
         for prediction in arm.values():
             assert set(prediction.retrieved_ids) <= known
+
+
+@pytest.mark.parametrize(
+    ("prediction", "gold"),
+    [
+        ("1.5", "2"),
+        ("14.4%", "14%"),
+        ("$5.4 million", "$5 million"),
+        ("5.5", "5"),
+        ("5.04", "5.00"),
+    ],
+)
+def test_exact_is_never_looser_than_tolerant(prediction: str, gold: str) -> None:
+    result = numeric_match(prediction, gold)
+    assert not result.exact
+    assert result.exact <= result.tolerant
+
+
+def test_exact_requires_half_unit_and_relative_tolerance() -> None:
+    assert numeric_match("5.04", "5").exact
+    assert numeric_match("14.04%", "14%").exact
+    # Within the gold's precision but outside a tight relative tolerance: not exact.
+    tight = numeric_match("1.4", "1", rel_tol=0.01)
+    assert not tight.exact and not tight.tolerant
+    # Wide tolerance still cannot exceed half a unit for exact.
+    wide = numeric_match("5.6", "5", rel_tol=0.5)
+    assert wide.tolerant and not wide.exact
+    for prediction, gold in (("1.5", "2"), ("14.4%", "14%"), ("2.0", "2.04"), ("7", "7.4")):
+        for tolerance in (0.001, 0.01, 0.1, 1.0):
+            result = numeric_match(prediction, gold, rel_tol=tolerance)
+            assert result.tolerant or not result.exact
+
+
+def test_bare_gold_accepts_prediction_before_its_scale_word() -> None:
+    result = numeric_match("$380 million", "380")
+    assert result.exact and result.diagnostics == ()
+    assert numeric_match("$380 million", "380", scale="million").exact
+    assert numeric_match("$380,000,000", "380").diagnostics == ("scale_error",)
+    # A scaled gold still rejects a wrong scale.
+    assert numeric_match("$380 billion", "$380 million").diagnostics == ("scale_error",)
+
+
+def test_prose_direction_words_only_sign_signed_answers() -> None:
+    assert numeric_match("Revenue fell to 5.2", "5.2").exact
+    assert numeric_match("There was a loss of 5.2", "5.2", question="What was it?").exact
+    assert numeric_match("Revenue decreased by 5.2", "-5.2").exact
+    flipped = numeric_match("Revenue decreased by 5.2", "5.2", question="What was the change?")
+    assert not flipped.exact and "sign_error" in flipped.diagnostics
+    assert numeric_match("Revenue decreased by 5.2", "-5.2", question="What is x?").exact
+    assert parse_quantity("fell 5", infer_sign=False).value == Decimal(5)  # type: ignore[union-attr]
+    assert parse_quantity("fell 5").value == Decimal(-5)  # type: ignore[union-attr]
+    assert parse_quantity("-5", infer_sign=False).value == Decimal(-5)  # type: ignore[union-attr]
+
+
+def test_answer_correct_passes_the_question_to_sign_inference() -> None:
+    plain = item("p", gold="5.2")
+    assert answer_correct(plain, BenchmarkPrediction(item_id="p", answer="fell to 5.2")).exact
+    asked = plain.model_copy(update={"question": "What was the net change in revenue?"})
+    assert not answer_correct(asked, BenchmarkPrediction(item_id="p", answer="fell to 5.2")).exact
+
+
+def test_calibration_ignores_correct_abstentions() -> None:
+    items = [item(f"a{i}", gold="10%") for i in range(5)]
+    items += [item(f"u{i}", answerable=False) for i in range(5)]
+    preds = {
+        i.id: BenchmarkPrediction(item_id=i.id, answer="10%", confidence=1.0) for i in items[:5]
+    }
+    preds.update({i.id: BenchmarkPrediction(item_id=i.id, abstained=True) for i in items[5:]})
+    arm = evaluate_arm("perfect", items, preds, samples=50)
+    assert arm.calibration["n"] == 5
+    assert arm.calibration["ece"] == 0.0 and arm.calibration["brier"] == 0.0
+    assert arm.calibration["selective"]["1.00"] == 1.0
+    assert arm.abstention["abstention_precision"] == 1.0
+    assert arm.abstention["abstention_recall"] == 1.0
+    assert arm.abstention["abstain_rate"] == 0.5
+    # Wrong confident answers are still penalized; abstentions stay out of the average.
+    preds["a0"] = BenchmarkPrediction(item_id="a0", answer="99%", confidence=1.0)
+    worse = evaluate_arm("worse", items, preds, samples=50)
+    assert worse.calibration["n"] == 5 and worse.calibration["brier"] == pytest.approx(0.2)
+    # An arm that abstains on everything has no answered items to calibrate.
+    silent = evaluate_arm("silent", items, {}, samples=50)
+    assert silent.calibration["n"] == 0 and silent.calibration["ece"] is None
+    assert silent.abstention["abstention_precision"] == 0.5
+
+
+def test_run_arms_passes_a_frozen_gold_stripped_view() -> None:
+    gold = BenchmarkItem(
+        id="g",
+        benchmark="finqa",
+        split="dev",
+        question="What was revenue?",
+        gold_answer="42",
+        program="add(40, 2)",
+        gold_doc_ids=["d1"],
+        gold_unit_ids=["d1#1"],
+        cluster="d1",
+    )
+    seen: list[BenchmarkQuery] = []
+
+    def arm(query: BenchmarkQuery) -> BenchmarkPrediction:
+        seen.append(query)
+        assert not hasattr(query, "gold_answer")
+        return BenchmarkPrediction(item_id=query.id, answer="x")
+
+    out = run_arms([gold], {"a": arm})
+    assert out["a"]["g"].answer == "x"
+    (query,) = seen
+    assert set(query.model_dump()) == {"id", "question", "benchmark", "split"}
+    dumped = query.model_dump_json()
+    assert "42" not in dumped and "add(40" not in dumped and "d1" not in dumped
+    with pytest.raises(ValueError):
+        query.question = "tampered"  # type: ignore[misc]
+    with pytest.raises(ValueError):
+        BenchmarkQuery(  # type: ignore[call-arg]
+            id="g", question="q", benchmark="finqa", split="dev", gold_answer="42"
+        )
+
+
+def test_vote_treats_unparseable_samples_as_invalid_and_pairs_answers() -> None:
+    entry = item("v", gold="10%")
+    samples: tuple[dict[str, str | None], ...] = (
+        {"program": "not a ( valid program", "answer": "junk"},
+        {"program": "20 / 2", "answer": "10%"},
+        {"program": "20 / 2", "answer": "ten percent"},
+        {"program": "20 / 4", "answer": "5%"},
+    )
+    answer, abstained, agreement = _vote(entry, samples, None)
+    # The winning program replays the first sample that stated it, in both stages.
+    assert (answer, abstained) == ("10%", False)
+    assert agreement == pytest.approx(2 / 4)
+    everything_bad: tuple[dict[str, str | None], ...] = ({"program": "((", "answer": "x"},)
+    assert _vote(entry, everything_bad, None) == ("", True, 0.0)

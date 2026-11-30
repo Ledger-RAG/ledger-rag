@@ -14,8 +14,12 @@ Invariants:
   re-checks authorization and fails closed, like the cross-encoder stage.
 - ``as_of`` is a publication date. Fiscal periods are read from the question and chunk
   text only; ``as_of`` never feeds the period signal.
-- Original ``Hit.score`` values are preserved, so downstream abstention thresholds keep
-  their meaning. Only the order changes. Explanations carry the adjustment.
+- Original ``Hit.score`` values are preserved and never rewritten. Only the order changes.
+  Explanations carry the adjustment. Truncating to ``top_k`` after reordering can still
+  shift the top score that downstream abstention reads (the maximum over the returned
+  hits): a boosted lower-scored hit can push the inner retriever's best-scoring hit out
+  of the window, so the returned maximum is at most, and may be below, the inner top
+  score. Calibrate ``abstain_min_top_score`` with the stage enabled.
 - Voice bypasses the stage by default to keep the bounded fast path unchanged.
 - Chunk text is untrusted data: it is only tokenized and matched, never interpreted.
 
@@ -179,9 +183,14 @@ def _terms(text: str) -> frozenset[str]:
     return frozenset(out)
 
 
+def _expand_two_digit_year(value: int) -> int:
+    """Pivot like four-digit years (docs/ARCHITECTURE.md): 50-99 -> 19xx, 00-49 -> 20xx."""
+    return 1900 + value if value >= 50 else 2000 + value
+
+
 def _years(text: str) -> frozenset[int]:
     found = {int(match) for match in _YEAR.findall(text)}
-    found.update(2000 + int(match) for match in _FY_SHORT.findall(text))
+    found.update(_expand_two_digit_year(int(match)) for match in _FY_SHORT.findall(text))
     return frozenset(found)
 
 

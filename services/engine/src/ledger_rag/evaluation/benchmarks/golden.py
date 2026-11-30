@@ -35,6 +35,7 @@ from ledger_rag.evaluation.benchmarks.suite import (
 from ledger_rag.evaluation.official.finqa import execute
 from ledger_rag.ingestion.chunking import chunk_document
 from ledger_rag.reasoning.consistency import Candidate, decide
+from ledger_rag.reasoning.dsl import ProgramParseError
 from ledger_rag.reasoning.expression import compile_expression
 from ledger_rag.reasoning.verifier import Fact, facts_from_table, guard_candidates
 from ledger_rag.retrieval.memory import MemoryRetriever
@@ -131,31 +132,33 @@ def _vote(
 ) -> tuple[str, bool, float]:
     """Answer, abstained flag and agreement of the (optionally verified) majority vote."""
     candidates: list[Candidate] = []
+    # The first recorded sample with a program supplies that program's stated answer, for
+    # both verification and the final prediction, so the pair never disagrees.
     answers: dict[str, str] = {}
     for sample in samples:
         expression = sample.get("program")
         if not expression:
             candidates.append(Candidate(None, None, "no_program"))
             continue
-        value = execute(compile_expression(expression).text, []).value
+        try:
+            value = execute(compile_expression(expression).text, []).value
+        except ProgramParseError:
+            # An unparseable or unexecutable recorded sample is an invalid candidate.
+            candidates.append(Candidate(expression, None, "unparseable"))
+            continue
         candidates.append(Candidate(expression, value))
-        answers[expression] = str(sample.get("answer") or "")
+        answers.setdefault(expression, str(sample.get("answer") or ""))
     if facts is not None:
-        stated = {c.program: answers.get(c.program or "") for c in candidates}
         candidates = guard_candidates(
             candidates,
             facts=facts,
             question=item.question,
-            answer=lambda candidate: stated.get(candidate.program) or None,
+            answer=lambda candidate: answers.get(candidate.program or "") or None,
         )
     decision = decide(candidates)
     if decision.program is None:
         return "", True, 0.0
-    # Answers differ per sample text; replay the first sample with the winning program.
-    winner = next(
-        str(s.get("answer") or "") for s in samples if s.get("program") == decision.program
-    )
-    return winner, False, decision.agreement
+    return answers.get(decision.program, ""), False, decision.agreement
 
 
 async def run_golden(
