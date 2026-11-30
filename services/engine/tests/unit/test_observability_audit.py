@@ -1,0 +1,262 @@
+import json
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import pytest
+
+from ledger_rag.core.models import Principal
+from ledger_rag.observability.audit import (
+    GENESIS_HASH,
+    AuditEventType,
+    AuditLogger,
+    AuditSink,
+    AuditWriteError,
+    InMemoryAuditSink,
+    JsonlFileAuditSink,
+    verify_audit_chain,
+    verify_audit_file,
+)
+
+PRINCIPAL = Principal(subject="user-1", tenant_id="acme", roles=["reader"], groups=["analyst"])
+KEY = b"0123456789abcdef-test-key"
+
+
+def fixed_clock() -> datetime:
+    return datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+
+
+def populate(logger: AuditLogger) -> None:
+    logger.query(
+        PRINCIPAL,
+        request_id="req-1",
+        as_of=date(2024, 3, 31),
+        doc_ids=["aapl-10k-2023", "msft-10k-2023", "aapl-10k-2023"],
+        citation_count=2,
+        abstained=False,
+        latency_ms=812.3456,
+        decisions={"profile": "chat", "reranked": True, "hits": 8},
+    )
+    logger.document_mutation(AuditEventType.DOCUMENT_INGEST, PRINCIPAL, doc_ids=["doc-9"])
+    logger.document_mutation(AuditEventType.ACL_CHANGE, PRINCIPAL, doc_ids=["doc-9"])
+    logger.document_mutation(AuditEventType.DOCUMENT_DELETE, PRINCIPAL, doc_ids=["doc-9"])
+    logger.auth_failure("invalid_token", request_id="req-2")
+    logger.pii_redaction(PRINCIPAL, {"ssn": 1, "email": 2}, mode="redact", request_id="req-1")
+    logger.rate_limited(PRINCIPAL, bucket="chat", scope="tenant")
+
+
+def test_chain_links_and_verifies() -> None:
+    sink = InMemoryAuditSink()
+    logger = AuditLogger(sink, clock=fixed_clock)
+    populate(logger)
+    entries = [json.loads(line) for line in sink.lines]
+    assert [e["seq"] for e in entries] == list(range(7))
+    assert entries[0]["prev_hash"] == GENESIS_HASH
+    for before, after in zip(entries, entries[1:], strict=False):
+        assert after["prev_hash"] == before["entry_hash"]
+    result = verify_audit_chain(sink.lines)
+    assert result.valid and result.entries == 7
+    assert result.head_hash == logger.head_hash
+    assert bool(result)
+
+
+def test_query_entry_content_is_metadata_only() -> None:
+    sink = InMemoryAuditSink()
+    AuditLogger(sink, clock=fixed_clock).query(
+        PRINCIPAL,
+        request_id="req-1",
+        as_of=date(2024, 3, 31),
+        doc_ids=["a", "b", "a"],
+        citation_count=3,
+        abstained=True,
+        latency_ms=12.34567,
+    )
+    entry = json.loads(sink.lines[0])
+    assert entry["tenant_id"] == "acme"
+    assert entry["subject"] == "user-1"
+    assert entry["roles"] == ["reader"]
+    assert entry["as_of"] == "2024-03-31"
+    assert entry["doc_ids"] == ["a", "b"]
+    assert entry["outcome"] == "abstained"
+    assert entry["abstained"] is True
+    assert entry["latency_ms"] == 12.346
+    assert entry["timestamp"] == "2026-11-30T12:00:00.000+00:00"
+    assert "groups" not in entry
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda lines: lines[:2] + lines[3:],  # deletion
+        lambda lines: [lines[1], lines[0], *lines[2:]],  # reorder
+        lambda lines: [lines[0].replace('"acme"', '"evil"'), *lines[1:]],  # edit
+        lambda lines: [*lines[:3], lines[2], *lines[3:]],  # duplicate
+    ],
+)
+def test_tampering_is_detected(mutate: object) -> None:
+    sink = InMemoryAuditSink()
+    populate(AuditLogger(sink, clock=fixed_clock))
+    tampered = mutate(sink.lines)  # type: ignore[operator]
+    result = verify_audit_chain(tampered)
+    assert not result.valid
+    assert result.failed_line is not None
+    assert result.reason in {"broken_link", "hash_mismatch", "sequence_gap", "invalid_entry"}
+
+
+def test_rehashed_edit_still_breaks_next_link() -> None:
+    from ledger_rag.observability.audit import AuditEntry, compute_entry_hash
+
+    sink = InMemoryAuditSink()
+    populate(AuditLogger(sink, clock=fixed_clock))
+    forged = AuditEntry.model_validate_json(sink.lines[1]).model_copy(update={"tenant_id": "evil"})
+    forged = forged.model_copy(update={"entry_hash": compute_entry_hash(forged)})
+    lines = [sink.lines[0], forged.model_dump_json(), *sink.lines[2:]]
+    result = verify_audit_chain(lines)
+    assert result.reason == "broken_link"
+    assert result.failed_line == 3
+
+
+def test_truncation_detected_with_anchored_head() -> None:
+    sink = InMemoryAuditSink()
+    logger = AuditLogger(sink, clock=fixed_clock)
+    populate(logger)
+    anchor = logger.head_hash
+    assert verify_audit_chain(sink.lines, expected_head=anchor).valid
+    truncated = verify_audit_chain(sink.lines[:-2], expected_head=anchor)
+    assert truncated.reason == "head_mismatch"
+
+
+def test_segment_verification_with_expected_prev_hash() -> None:
+    sink = InMemoryAuditSink()
+    populate(AuditLogger(sink, clock=fixed_clock))
+    prev = json.loads(sink.lines[2])["entry_hash"]
+    assert verify_audit_chain(sink.lines[3:], expected_prev_hash=prev).valid
+    assert not verify_audit_chain(sink.lines[3:]).valid
+
+
+def test_hmac_chain_rejects_unkeyed_recompute() -> None:
+    sink = InMemoryAuditSink()
+    populate(AuditLogger(sink, hmac_key=KEY, clock=fixed_clock))
+    assert verify_audit_chain(sink.lines, hmac_key=KEY).valid
+    assert verify_audit_chain(sink.lines).reason == "hash_mismatch"
+    assert verify_audit_chain(sink.lines, hmac_key=b"another-key-of-16-bytes").reason == (
+        "hash_mismatch"
+    )
+    with pytest.raises(ValueError, match="16 bytes"):
+        AuditLogger(InMemoryAuditSink(), hmac_key=b"short")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"outcome": "What was Apple's revenue in 2023?"},
+        {"doc_ids": ["a document passage with spaces"]},
+        {"decisions": {"prompt": "x"}},
+        {"decisions": {"note": "free text with spaces"}},
+        {"decisions": {"api_key": "x"}},
+        {"decisions": {"Bad Key": "x"}},
+        {"outcome": "Bearer sk-abcdefghijklmnop"},
+        {"outcome": "eyJhbGciOiJSUzI1NiJ9.payload.sig"},
+        {"pii_counts": {"ssn": -1}},
+    ],
+)
+def test_content_shaped_input_is_rejected_without_echo(kwargs: dict[str, object]) -> None:
+    sink = InMemoryAuditSink()
+    logger = AuditLogger(sink)
+    with pytest.raises(ValueError) as info:
+        logger.record(AuditEventType.QUERY, principal=PRINCIPAL, **kwargs)  # type: ignore[arg-type]
+    message = str(info.value)
+    assert "Apple" not in message and "sk-" not in message and "passage" not in message
+    assert sink.lines == []
+    logger.record(AuditEventType.QUERY, principal=PRINCIPAL)  # chain did not advance wrongly
+    assert verify_audit_chain(sink.lines).valid
+
+
+def test_helper_validation() -> None:
+    logger = AuditLogger(InMemoryAuditSink())
+    with pytest.raises(ValueError, match="reason"):
+        logger.auth_failure("token was bad")
+    with pytest.raises(ValueError, match="document mutation"):
+        logger.document_mutation(AuditEventType.QUERY, PRINCIPAL, doc_ids=[])
+
+
+def test_pii_event_records_counts_only() -> None:
+    sink = InMemoryAuditSink()
+    AuditLogger(sink).pii_redaction(PRINCIPAL, {"ssn": 1}, mode="block", blocked=True)
+    entry = json.loads(sink.lines[0])
+    assert entry["pii_counts"] == {"ssn": 1}
+    assert entry["outcome"] == "blocked"
+    assert entry["decisions"] == {"pii_mode": "block"}
+
+
+def test_file_sink_persists_resumes_and_is_private(tmp_path: Path) -> None:
+    path = tmp_path / "audit" / "audit.jsonl"
+    first = AuditLogger(JsonlFileAuditSink(path), clock=fixed_clock)
+    populate(first)
+    assert (path.stat().st_mode & 0o777) == 0o600
+    resumed = AuditLogger(JsonlFileAuditSink(path), clock=fixed_clock)
+    assert resumed.head_hash == first.head_hash
+    resumed.auth_failure("expired_token")
+    result = verify_audit_file(path)
+    assert result.valid and result.entries == 8
+    assert isinstance(JsonlFileAuditSink(path), AuditSink)
+
+
+def test_file_sink_rejects_corrupt_tail(tmp_path: Path) -> None:
+    path = tmp_path / "audit.jsonl"
+    path.write_text("not json\n")
+    with pytest.raises(AuditWriteError):
+        AuditLogger(JsonlFileAuditSink(path))
+
+
+def test_file_sink_head_with_long_entry(tmp_path: Path) -> None:
+    path = tmp_path / "audit.jsonl"
+    logger = AuditLogger(JsonlFileAuditSink(path, fsync=False))
+    logger.record(
+        AuditEventType.QUERY, principal=PRINCIPAL, doc_ids=[f"d{i:040d}" for i in range(150)]
+    )
+    assert AuditLogger(JsonlFileAuditSink(path)).head_hash == logger.head_hash
+
+
+def test_sink_failure_raises_and_does_not_advance_chain() -> None:
+    class Flaky:
+        def __init__(self) -> None:
+            self.fail = True
+            self.lines: list[str] = []
+
+        def head(self) -> None:
+            return None
+
+        def append(self, line: str) -> None:
+            if self.fail:
+                raise AuditWriteError("disk full")
+            self.lines.append(line)
+
+    sink = Flaky()
+    logger = AuditLogger(sink)
+    with pytest.raises(AuditWriteError):
+        logger.auth_failure("invalid_token")
+    sink.fail = False
+    logger.auth_failure("invalid_token")
+    assert verify_audit_chain(sink.lines).valid
+    assert json.loads(sink.lines[0])["seq"] == 0
+
+
+async def test_async_record() -> None:
+    sink = InMemoryAuditSink()
+    entry = await AuditLogger(sink).arecord(
+        AuditEventType.QUERY, principal=PRINCIPAL, outcome="answered"
+    )
+    assert entry.seq == 0
+    assert verify_audit_chain(sink.lines).valid
+
+
+def test_invalid_lines_report_line_number_without_content() -> None:
+    result = verify_audit_chain(['{"secret": "hunter2"}'])
+    assert result.reason == "invalid_entry"
+    assert result.failed_line == 1
+    assert "hunter2" not in result.model_dump_json()
+
+
+def test_empty_log_is_valid() -> None:
+    result = verify_audit_chain([])
+    assert result.valid and result.entries == 0 and result.head_hash == GENESIS_HASH
