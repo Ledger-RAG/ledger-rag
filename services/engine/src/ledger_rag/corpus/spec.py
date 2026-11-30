@@ -29,21 +29,26 @@ class _Strict(BaseModel):
 
 
 class SourceSpec(_Strict):
-    kind: Literal["dataset", "jsonl"]
+    kind: Literal["dataset", "jsonl", "files"]
     # Dataset registry name (kind = dataset).
     name: str = Field(default="", max_length=64)
-    # JSONL of documents, relative to the data root (kind = jsonl).
+    # JSONL of documents (kind = jsonl) or a directory with manifest.jsonl (kind = files),
+    # relative to the data root.
     path: str = Field(default="", max_length=512)
+    # Parser for kind = files: "auto" picks by file format (native, else Docling).
+    parser: Literal["auto", "native", "docling"] = "auto"
 
     @model_validator(mode="after")
     def complete(self) -> "SourceSpec":
         if self.kind == "dataset" and (not self.name or self.path):
             raise ValueError("A dataset source needs `name` and no `path`")
-        if self.kind == "jsonl":
+        if self.kind != "files" and self.parser != "auto":
+            raise ValueError("`parser` applies only to a files source")
+        if self.kind in {"jsonl", "files"}:
             if not self.path or self.name:
-                raise ValueError("A jsonl source needs `path` and no `name`")
+                raise ValueError("A jsonl or files source needs `path` and no `name`")
             if Path(self.path).is_absolute() or ".." in Path(self.path).parts:
-                raise ValueError("A jsonl path must be relative to the data root")
+                raise ValueError("A source path must be relative to the data root")
         return self
 
 
@@ -90,6 +95,26 @@ class IndexSpec(_Strict):
     keep_builds: int = Field(default=2, ge=1, le=10)
 
 
+class GateSpec(_Strict):
+    """Retrieval-quality gate that must pass before the serving alias moves."""
+
+    # Golden cases (JSON, see ``corpus.promotion.GoldenSet``), relative to the data root.
+    golden: str = Field(min_length=1, max_length=512)
+    k: int = Field(default=5, ge=1, le=10)
+    min_ndcg: float = Field(default=0.0, ge=0, le=1)
+    min_mrr: float = Field(default=0.0, ge=0, le=1)
+    min_recall: float = Field(default=0.0, ge=0, le=1)
+    # Largest allowed absolute drop of any metric against the serving build.
+    max_regression: float = Field(default=0.02, ge=0, le=1)
+
+    @field_validator("golden")
+    @classmethod
+    def relative(cls, value: str) -> str:
+        if Path(value).is_absolute() or ".." in Path(value).parts:
+            raise ValueError("The golden set path must be relative to the data root")
+        return value
+
+
 class CorpusSpec(_Strict):
     id: str = Field(pattern=NAME)
     description: str = Field(min_length=1, max_length=300)
@@ -99,6 +124,7 @@ class CorpusSpec(_Strict):
     processing: ProcessingSpec = ProcessingSpec()
     embedding: EmbeddingSpec
     index: IndexSpec
+    gate: GateSpec | None = None
 
     def build_collection(self, build_id: str) -> str:
         return f"{self.index.alias}__{build_id}"

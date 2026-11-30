@@ -70,6 +70,12 @@ def retry_budget(seconds: float, max_retries: int | None = None) -> Iterator[Non
 VOICE_MAX_RETRIES = 1
 
 
+def time_remaining() -> float | None:
+    """Seconds left in the enclosing :func:`retry_budget` scope, or ``None`` outside one."""
+    budget = _budget.get()
+    return None if budget is None else budget.deadline - time.monotonic()
+
+
 @asynccontextmanager
 async def request_deadline(seconds: float, *, voice: bool = False) -> AsyncIterator[None]:
     """Enforce a request deadline and scope upstream retries to it (voice: one retry)."""

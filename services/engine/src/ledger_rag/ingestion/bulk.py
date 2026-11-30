@@ -2,7 +2,7 @@
 
 import hashlib
 import time
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -52,6 +52,18 @@ class IngestSpec(BaseModel):
 
 
 @dataclass(frozen=True)
+class Reuse:
+    """Chunk ids whose stored vectors a build copies instead of embedding.
+
+    ``fetch`` returns the dense vectors of the given ids from the base collection
+    (``QdrantRetriever.read_dense``) and must fail rather than return a subset.
+    """
+
+    chunk_ids: frozenset[str]
+    fetch: Callable[[list[str]], Awaitable[dict[str, list[float]]]]
+
+
+@dataclass(frozen=True)
 class IngestResult:
     documents: int
     chunks: int
@@ -59,6 +71,7 @@ class IngestResult:
     corpus_sha256: str
     seconds: float
     chunk_profile: ChunkProfile = "v1"
+    reused_chunks: int = 0
 
 
 def jsonl_documents(path: Path) -> Iterator[Document]:
@@ -79,6 +92,7 @@ async def ingest_documents(
     chunk_profile: ChunkProfile = "v1",
     summaries: Mapping[str, str] | None = None,
     build_id: str = "",
+    reuse: Reuse | None = None,
 ) -> IngestResult:
     """Write complete documents; the caller must own an empty, isolated collection.
 
@@ -91,11 +105,17 @@ async def ingest_documents(
     seen: set[str] = set()
     fingerprint = hashlib.sha256()
     batch: list[Chunk] = []
-    chunks_written = batches = 0
+    chunks_written = batches = reused = 0
 
     async def flush() -> None:
-        nonlocal chunks_written, batches, batch
-        await store.append_staging(batch)
+        nonlocal chunks_written, batches, batch, reused
+        vectors: dict[str, list[float]] | None = None
+        if reuse is not None:
+            wanted = [chunk.id for chunk in batch if chunk.id in reuse.chunk_ids]
+            if wanted:
+                vectors = await reuse.fetch(wanted)
+                reused += len(wanted)
+        await store.append_staging(batch, dense=vectors)
         chunks_written += len(batch)
         batches += 1
         log.info("ingestion.batch_committed", batches=batches, chunks=chunks_written)
@@ -138,6 +158,12 @@ async def ingest_documents(
         corpus_sha256=fingerprint.hexdigest(),
         seconds=round(time.monotonic() - start, 3),
         chunk_profile=chunk_profile,
+        reused_chunks=reused,
     )
-    log.info("ingestion.verified", documents=result.documents, chunks=result.chunks)
+    log.info(
+        "ingestion.verified",
+        documents=result.documents,
+        chunks=result.chunks,
+        reused_chunks=reused,
+    )
     return result

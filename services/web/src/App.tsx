@@ -10,6 +10,7 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  ArrowUpRight,
   BookOpen,
   Check,
   ChevronDown,
@@ -38,6 +39,8 @@ import {
   type Turn,
 } from "./contracts";
 import { demoTurn, exampleQuestions, initialConversation } from "./demo";
+import { modifierLabel, shouldSubmit, SHORTCUTS } from "./shortcuts";
+import { cutoffPresets, startersFor, type Starter } from "./starters";
 import { extractArtifacts, type Artifact } from "./markdown";
 import {
   Inspector,
@@ -46,6 +49,7 @@ import {
 } from "./components/Inspector";
 import { Modal } from "./components/Modal";
 import { Response } from "./components/Response";
+import { ThemeToggle } from "./components/ThemeToggle";
 
 const MAX_CONVERSATIONS = 20;
 const MAX_TURNS = 40;
@@ -71,6 +75,7 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const active =
     conversations.find((item) => item.id === activeId) ?? conversations[0];
@@ -96,6 +101,23 @@ export default function App() {
         event.preventDefault();
         if (window.matchMedia("(max-width: 760px)").matches) setMenuOpen(true);
         else searchRef.current?.focus();
+        return;
+      }
+      // Esc closes the docked inspector's selection. Dialogs and popovers handle
+      // Escape themselves, so only act when nothing modal is open.
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !document.querySelector("dialog[open]") &&
+        document.activeElement?.closest(".inspector-dock")
+      ) {
+        event.preventDefault();
+        setSelection((current) =>
+          current ? { turnId: current.turnId } : current,
+        );
+        const trigger = triggerRef.current;
+        if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+        else composerRef.current?.focus();
       }
     };
     document.addEventListener("keydown", handle);
@@ -162,6 +184,11 @@ export default function App() {
     artifact?: Artifact,
     quote?: string,
   ) {
+    triggerRef.current =
+      document.activeElement instanceof HTMLElement &&
+      !document.activeElement.closest(".inspector-dock")
+        ? document.activeElement
+        : triggerRef.current;
     setSelection({
       turnId: turn.id,
       citationId: citation?.id,
@@ -174,6 +201,14 @@ export default function App() {
       document
         .querySelector<HTMLElement>("[data-inspector-heading]")
         ?.focus({ preventScroll: true });
+  }
+  function chooseStarter(starter: Starter) {
+    if (mode === "preview") {
+      void submit(undefined, starter.prompt);
+      return;
+    }
+    setQuestion(starter.prompt);
+    composerRef.current?.focus();
   }
   const submit = useCallback(
     async (event?: FormEvent, proposed?: string) => {
@@ -432,6 +467,7 @@ export default function App() {
             <strong>Financial research</strong>
           </div>
           <span className="topbar-space" />
+          <ThemeToggle />
           <button
             className={`connection-status ${token ? "live" : ""}`}
             onClick={() => setSettingsOpen(true)}
@@ -502,24 +538,40 @@ export default function App() {
                     <br className="desktop-break" /> and keep every conclusion
                     connected to its source.
                   </p>
-                  <div className="suggestion-list">
-                    {exampleQuestions.map((item, index) => (
+                  <div
+                    className="suggestion-list"
+                    role="group"
+                    aria-label="Starter questions"
+                  >
+                    {startersFor(mode === "live").map((starter) => (
                       <button
-                        key={item}
-                        onClick={() => void submit(undefined, item)}
+                        key={starter.id}
+                        onClick={() => chooseStarter(starter)}
                       >
-                        <span>0{index + 1}</span>
-                        {item}
-                        <ArrowUp size={16} />
+                        <span className="starter-category" aria-hidden="true">
+                          {starter.category}
+                        </span>
+                        <span className="starter-prompt">{starter.prompt}</span>
+                        <ArrowUpRight size={16} />
                       </button>
                     ))}
                   </div>
+                  <p className="starter-hint">
+                    {mode === "live"
+                      ? "Starters fill the question box. Edit the company and period, then send."
+                      : "Starters run curated, offline examples."}
+                  </p>
                 </div>
               )}
               {active.turns.map((turn) => (
                 <Response
                   key={turn.id}
                   turn={turn}
+                  activeCitationId={
+                    selection?.turnId === turn.id
+                      ? selection.citationId
+                      : undefined
+                  }
                   onCitation={(citation, quote) =>
                     inspect("sources", turn, citation, undefined, quote)
                   }
@@ -582,9 +634,13 @@ export default function App() {
                   onChange={(event) => setQuestion(event.target.value)}
                   onKeyDown={(event) => {
                     if (
-                      event.key === "Enter" &&
-                      !event.shiftKey &&
-                      !event.nativeEvent.isComposing
+                      shouldSubmit({
+                        key: event.key,
+                        shiftKey: event.shiftKey,
+                        metaKey: event.metaKey,
+                        ctrlKey: event.ctrlKey,
+                        isComposing: event.nativeEvent.isComposing,
+                      })
                     ) {
                       event.preventDefault();
                       void submit();
@@ -610,9 +666,33 @@ export default function App() {
                       onChange={(event) => setAsOf(event.target.value)}
                     />
                   </label>
+                  {mode === "live" && (
+                    <span
+                      className="cutoff-presets"
+                      role="group"
+                      aria-label="Publication cutoff presets"
+                    >
+                      {cutoffPresets().map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          disabled={busy}
+                          aria-pressed={asOf === preset.value}
+                          title={`Publication cutoff ${preset.value}`}
+                          onClick={() =>
+                            setAsOf(asOf === preset.value ? "" : preset.value)
+                          }
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </span>
+                  )}
                   <span className="composer-spacer" />
                   <span className="character-count">
-                    {question.length ? `${question.length}/4000` : "↵"}
+                    {question.length
+                      ? `${question.length}/4000`
+                      : `${modifierLabel()} ↵`}
                   </span>
                   {busy ? (
                     <button
@@ -732,6 +812,21 @@ export default function App() {
               or code execution. Live queries are sent to your configured
               backend and its model providers.
             </p>
+            <h3 className="help-subtitle">Keyboard</h3>
+            <dl className="shortcut-list">
+              {SHORTCUTS.map((item) => (
+                <div key={item.action}>
+                  <dt>
+                    {item.keys.map((key) => (
+                      <kbd key={key}>
+                        {key === "Mod" ? modifierLabel() : key}
+                      </kbd>
+                    ))}
+                  </dt>
+                  <dd>{item.action}</dd>
+                </div>
+              ))}
+            </dl>
             <p>
               There is no file upload, persistent conversation store or sign-in
               flow yet. Production uses your OIDC access token and same-origin

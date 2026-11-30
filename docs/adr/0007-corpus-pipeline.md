@@ -29,7 +29,7 @@ config/corpora/<id>.toml ──► source ──► access policy ──► docu
 | Concern | Implementation |
 |---|---|
 | Declarative corpus | `CorpusSpec`: tenant, source, access policy, chunk profile, metadata fields, embedding space, serving alias, retention of builds |
-| Sources | Pinned dataset registry (FinQA, TAT-QA, FinanceBench; ConvFinQA reuses FinQA) and JSONL `Document` files. New connectors only yield `Document`s |
+| Sources | Pinned dataset registry (FinQA, TAT-QA, FinanceBench; ConvFinQA reuses FinQA), JSONL `Document` files and `files` directories whose `manifest.jsonl` lists raw filings (HTML, PDF, Markdown, CSV, text). The manifest supplies each document's id, `published_at` (never inferred), ACL groups and metadata; the parser registry (`auto`, `native` or `docling`, set per corpus) turns each file into a `Document` ([`SourceSpec`](../../services/engine/src/ledger_rag/corpus/spec.py#L31-L39), [`_file_documents`](../../services/engine/src/ledger_rag/corpus/sources.py#L90-L131)). New connectors only yield `Document`s |
 | Access control | Tenant on every chunk; document ACL groups, with corpus defaults applied only to documents without an ACL (never widened); `confidential`/`restricted` corpora reject documents without an ACL; admin-only `PATCH /v1/documents/{id}/acl` and `DELETE /v1/documents/{id}` change or erase a document immediately without re-embedding, with hashed-id audit logs |
 | Gates | Documents: identity, tenant, dates, ACL syntax, classification, near-empty, duplicate content. Chunks: lineage, contiguous ordinals, content hash, version, size. Index readback: total and per-document counts, payload contract and equality with the source, build id, date filter field, vector dimension/finiteness/non-zero. Reports hold codes and identifiers, never text |
 | Lineage | `Document.metadata` and `content_version` (content only, so ACL changes do not invalidate it); chunks carry `metadata`, `document_version` and `build_id` |
@@ -61,8 +61,9 @@ alias (`promote --collection <name> --adopt`) without rebuilding.
 3. **Document registry** (Postgres): per-document status, retries and a
    dead-letter queue, source ACL sync and audit history; the outbox from ADR-level
    gates in [architecture](../ARCHITECTURE.md#6-release-and-scaling-constraints).
-4. **Connectors:** object storage and SEC EDGAR filings with parsing (PDF/HTML
-   tables, OCR) and versioned parsers.
+4. **Connectors:** object storage and SEC EDGAR filings. Local raw files with
+   PDF/HTML/table parsing exist as the `files` source; OCR and parser versions
+   are not implemented (chunks record only the parser name and format).
 5. **Sensitive data:** PII detection and redaction before indexing; attribute-based
    access (clearance levels) beyond group ACLs; retention and legal hold.
 6. **Freshness and observability:** schedules, freshness SLOs and per-stage metrics.

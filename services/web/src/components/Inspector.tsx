@@ -7,10 +7,22 @@ import {
   Fingerprint,
   Layers,
   Table2,
+  ShieldAlert,
+  ShieldCheck,
 } from "lucide-react";
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Citation, Turn } from "../contracts";
-import { highlightSpan } from "../grounding";
+import {
+  citationFacts,
+  evidenceGroup,
+  GROUP_LABELS,
+  partitionCitations,
+  sourceBadge,
+  tablePreview,
+  type EvidenceFilter,
+  type EvidenceGroup,
+} from "../evidence";
+import { highlightSpan, VERIFICATION_LABELS } from "../grounding";
 import { artifactDownload, safeExternalUrl, type Artifact } from "../markdown";
 
 export type InspectorTab = "sources" | "artifacts" | "run";
@@ -49,21 +61,77 @@ export function Inspector({
 }) {
   const tabs: InspectorTab[] = ["sources", "artifacts", "run"];
   const prefix = useId();
-  const citations = turn?.answer?.citations ?? turn?.evidence?.citations ?? [];
+  const answerCitations = turn?.answer?.citations;
+  const evidenceCitations = turn?.evidence?.citations;
+  const citations = useMemo(
+    () => answerCitations ?? evidenceCitations ?? [],
+    [answerCitations, evidenceCitations],
+  );
   const artifact =
     artifacts.find((item) => item.id === selection?.artifactId) ?? artifacts[0];
   const bodyRef = useRef<HTMLDivElement>(null);
+  const [filter, setFilter] = useState<EvidenceFilter>("all");
+  const groups = useMemo(() => partitionCitations(citations), [citations]);
+  const bothKinds = groups.filing.length > 0 && groups.external.length > 0;
+  // The stored filter is only honoured while both source kinds are present;
+  // otherwise the filter controls are hidden and nothing may be filtered out.
+  const activeFilter: EvidenceFilter = bothKinds ? filter : "all";
+  const shownGroups = useMemo(
+    () => partitionCitations(citations, activeFilter),
+    [citations, activeFilter],
+  );
+  // Reconcile the stored filter during render (not in an effect) when the turn
+  // changes or a citation is selected, so the selected card is never hidden.
+  const turnId = turn?.id;
+  const selectedCitation = citations.find(
+    (item) => item.id === selection?.citationId,
+  );
+  // Every selection is a new object, so re-selecting the same citation also
+  // reveals it after the user narrowed the filter in the meantime.
+  const [synced, setSynced] = useState({ turnId, selection });
+  if (synced.turnId !== turnId || synced.selection !== selection) {
+    setSynced({ turnId, selection });
+    if (
+      filter !== "all" &&
+      (synced.turnId !== turnId ||
+        (selectedCitation && evidenceGroup(selectedCitation) !== filter))
+    )
+      setFilter("all");
+  }
+  const calcCitations = useMemo(() => {
+    const ids = new Set<string>();
+    const answer = turn?.answer;
+    for (const calculation of answer?.calculations.length
+      ? answer.calculations
+      : answer?.calculation
+        ? [answer.calculation]
+        : [])
+      for (const step of calculation.steps)
+        for (const operand of step.operands)
+          if (operand.citation_id) ids.add(operand.citation_id);
+    return ids;
+  }, [turn?.answer]);
+  const verification = turn?.answer?.verification;
+  const selectedId =
+    selection?.citationId ??
+    (activeFilter === "all"
+      ? citations[0]?.id
+      : shownGroups[activeFilter][0]?.id);
   useEffect(() => {
     if (!selection?.citationId || tab !== "sources") return;
     const reduce = window.matchMedia(
       "(prefers-reduced-motion: reduce)",
     ).matches;
-    bodyRef.current
-      ?.querySelector(`[data-citation="${selection.citationId}"]`)
-      ?.scrollIntoView({
-        behavior: reduce ? "auto" : "smooth",
-        block: "nearest",
-      });
+    const card = bodyRef.current?.querySelector<HTMLElement>(
+      `[data-citation="${selection.citationId}"]`,
+    );
+    card?.scrollIntoView({
+      behavior: reduce ? "auto" : "smooth",
+      block: "nearest",
+    });
+    card?.classList.remove("flash");
+    void card?.offsetWidth;
+    card?.classList.add("flash");
   }, [selection?.citationId, selection?.quote, tab]);
   return (
     <div className="inspector-content">
@@ -145,127 +213,74 @@ export function Inspector({
                 text="Select a cited answer, or wait for authorized retrieval to complete."
               />
             )}
-            {citations.map((citation) => {
-              const selected =
-                selection?.citationId === citation.id ||
-                (!selection?.citationId && citation === citations[0]);
-              const href = safeExternalUrl(citation.source);
-              return (
-                <section
-                  key={citation.id}
-                  data-citation={citation.id}
-                  className={`source-card ${selected ? "selected" : ""}`}
-                >
+            {verification && (
+              <div className={`answer-status ${verification.status}`}>
+                {verification.status === "verified" ? (
+                  <ShieldCheck size={14} />
+                ) : (
+                  <ShieldAlert size={14} />
+                )}
+                <span>
+                  Answer verification:{" "}
+                  <strong>{VERIFICATION_LABELS[verification.status]}</strong>
+                </span>
+              </div>
+            )}
+            {bothKinds && (
+              <div
+                className="evidence-filter"
+                role="group"
+                aria-label="Filter evidence"
+              >
+                {(
+                  [
+                    ["all", "All", citations.length],
+                    ["filing", "Filings", groups.filing.length],
+                    ["external", "External", groups.external.length],
+                  ] as [EvidenceFilter, string, number][]
+                ).map(([value, label, count]) => (
                   <button
-                    className="source-heading"
-                    onClick={() => onSelect(citation)}
-                    aria-expanded={selected}
+                    key={value}
+                    type="button"
+                    aria-pressed={activeFilter === value}
+                    onClick={() => setFilter(value)}
                   >
-                    <span className="source-number">
-                      {citation.id.slice(1)}
-                    </span>
-                    <span>
-                      <strong>{citation.title}</strong>
-                      <small>Published {citation.published_at}</small>
-                      {citation.source_kind &&
-                        citation.source_kind !== "corpus" && (
-                          <span className="tiny-badge">
-                            {citation.source_kind === "sec_xbrl"
-                              ? "SEC XBRL"
-                              : "FRED / ALFRED"}
-                          </span>
-                        )}
-                    </span>
-                    <FileText size={17} />
+                    {label}
+                    <span>{count}</span>
                   </button>
-                  {selected && (
-                    <div className="source-content">
-                      <span className="source-type">
-                        {citation.provenance
-                          ? turn?.demo
-                            ? "RECORDED EXTERNAL EVIDENCE"
-                            : "OFFICIAL EXTERNAL EVIDENCE"
-                          : turn?.demo ||
-                              citation.source.startsWith(
-                                "urn:ledger:synthetic:",
-                              )
-                            ? "FICTIONAL DISCLOSURE"
-                            : "RETRIEVED EXCERPT"}
-                      </span>
-                      <blockquote>
-                        {highlightSpan(
-                          citation.quote,
+                ))}
+              </div>
+            )}
+            {(["filing", "external"] as EvidenceGroup[]).map(
+              (group) =>
+                shownGroups[group].length > 0 && (
+                  <section
+                    key={group}
+                    className={`evidence-group ${group}`}
+                    aria-label={GROUP_LABELS[group]}
+                  >
+                    <h3 className="evidence-group-title">
+                      {GROUP_LABELS[group]}
+                      <span>{shownGroups[group].length}</span>
+                    </h3>
+                    {shownGroups[group].map((citation) => (
+                      <SourceCard
+                        key={citation.id}
+                        citation={citation}
+                        selected={selectedId === citation.id}
+                        quote={
                           selection?.citationId === citation.id
                             ? selection.quote
-                            : undefined,
-                        ).map((segment, index) =>
-                          segment.unsupported ? (
-                            <mark key={index} className="operand-highlight">
-                              {segment.text}
-                            </mark>
-                          ) : (
-                            segment.text
-                          ),
-                        )}
-                      </blockquote>
-                      {citation.provenance && (
-                        <dl
-                          className="provenance-panel"
-                          aria-label="Evidence provenance"
-                        >
-                          {Object.entries({
-                            Provider: citation.provenance.provider,
-                            Entity: citation.provenance.entity,
-                            Concept: citation.provenance.concept,
-                            Identifier: citation.provenance.identifier,
-                            Form: citation.provenance.form,
-                            Period: citation.provenance.period_label,
-                            Value: citation.provenance.value,
-                            Unit: citation.provenance.unit,
-                            "Base-unit scale": `10^${citation.provenance.scale}`,
-                            "As of": citation.provenance.as_of,
-                            "Filed / vintage": citation.provenance.published_at,
-                            Retrieved: citation.provenance.retrieved_at,
-                            Freshness: citation.provenance.freshness,
-                            "Later revision": citation.provenance.superseded_by,
-                            "Restated before cutoff": citation.provenance
-                              .revised_before_as_of
-                              ? "Yes"
-                              : "No",
-                          })
-                            .filter(([, value]) => value != null)
-                            .map(([label, value]) => (
-                              <div key={label}>
-                                <dt>{label}</dt>
-                                <dd>{value}</dd>
-                              </div>
-                            ))}
-                        </dl>
-                      )}
-                      <div className="source-identifier">
-                        <span>Document ID</span>
-                        <code>{citation.document_id}</code>
-                      </div>
-                      {href ? (
-                        <a
-                          className="source-link"
-                          href={href}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          Open original source <ExternalLink size={13} />
-                        </a>
-                      ) : (
-                        <div className="source-identifier">
-                          <span>Source identifier</span>
-                          <code>{citation.source}</code>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </section>
-              );
-            })}
+                            : undefined
+                        }
+                        demo={!!turn?.demo}
+                        usedInCalculation={calcCitations.has(citation.id)}
+                        onSelect={onSelect}
+                      />
+                    ))}
+                  </section>
+                ),
+            )}
             <div className="context-note">
               <Check size={15} />
               <p>
@@ -471,5 +486,166 @@ function Empty({ title, text }: { title: string; text: string }) {
       <h3>{title}</h3>
       <p>{text}</p>
     </div>
+  );
+}
+
+function SourceCard({
+  citation,
+  selected,
+  quote,
+  demo,
+  usedInCalculation,
+  onSelect,
+}: {
+  citation: Citation;
+  selected: boolean;
+  quote?: string;
+  demo: boolean;
+  usedInCalculation: boolean;
+  onSelect: (citation: Citation) => void;
+}) {
+  const href = safeExternalUrl(citation.source);
+  const group = evidenceGroup(citation);
+  const table = useMemo(
+    () => (selected ? tablePreview(citation.quote) : undefined),
+    [selected, citation.quote],
+  );
+  return (
+    <section
+      data-citation={citation.id}
+      data-group={group}
+      className={`source-card ${group} ${selected ? "selected" : ""}`}
+    >
+      <button
+        className="source-heading"
+        onClick={() => onSelect(citation)}
+        aria-expanded={selected}
+      >
+        <span className="source-number">{citation.id.slice(1)}</span>
+        <span>
+          <strong>{citation.title}</strong>
+          <small>Published {citation.published_at}</small>
+          {group === "external" && (
+            <span className="tiny-badge external">{sourceBadge(citation)}</span>
+          )}
+        </span>
+        <FileText size={17} />
+      </button>
+      {selected && (
+        <div className="source-content">
+          <span className="source-type">
+            {citation.provenance
+              ? demo
+                ? "RECORDED EXTERNAL EVIDENCE"
+                : "OFFICIAL EXTERNAL EVIDENCE"
+              : demo || citation.source.startsWith("urn:ledger:synthetic:")
+                ? "FICTIONAL DISCLOSURE"
+                : "RETRIEVED EXCERPT"}
+          </span>
+          <dl className="source-facts" aria-label="Source metadata">
+            {citationFacts(citation).map((fact) => (
+              <div key={fact.term}>
+                <dt>{fact.term}</dt>
+                <dd>{fact.value}</dd>
+              </div>
+            ))}
+            {usedInCalculation && (
+              <div className="fact-flag">
+                <dt>Role</dt>
+                <dd>Calculation input</dd>
+              </div>
+            )}
+          </dl>
+          <blockquote>
+            {highlightSpan(citation.quote, quote).map((segment, index) =>
+              segment.unsupported ? (
+                <mark key={index} className="operand-highlight">
+                  {segment.text}
+                </mark>
+              ) : (
+                segment.text
+              ),
+            )}
+          </blockquote>
+          {table && (
+            <div
+              className="table-scroll chunk-table"
+              tabIndex={0}
+              role="region"
+              aria-label="Table preview"
+            >
+              <table>
+                <thead>
+                  <tr>
+                    {table.header.map((cell, i) => (
+                      <th key={i}>{cell}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {table.rows.map((row, i) => (
+                    <tr key={i}>
+                      {row.map((cell, j) => (
+                        <td key={j}>{cell}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {citation.provenance && (
+            <dl className="provenance-panel" aria-label="Evidence provenance">
+              {Object.entries({
+                Provider: citation.provenance.provider,
+                Entity: citation.provenance.entity,
+                Concept: citation.provenance.concept,
+                Identifier: citation.provenance.identifier,
+                Form: citation.provenance.form,
+                Period: citation.provenance.period_label,
+                Value: citation.provenance.value,
+                Unit: citation.provenance.unit,
+                "Base-unit scale": `10^${citation.provenance.scale}`,
+                "As of": citation.provenance.as_of,
+                "Filed / vintage": citation.provenance.published_at,
+                Retrieved: citation.provenance.retrieved_at,
+                Freshness: citation.provenance.freshness,
+                "Later revision": citation.provenance.superseded_by,
+                "Restated before cutoff": citation.provenance
+                  .revised_before_as_of
+                  ? "Yes"
+                  : "No",
+              })
+                .filter(([, value]) => value != null)
+                .map(([label, value]) => (
+                  <div key={label}>
+                    <dt>{label}</dt>
+                    <dd>{value}</dd>
+                  </div>
+                ))}
+            </dl>
+          )}
+          <div className="source-identifier">
+            <span>Document ID</span>
+            <code>{citation.document_id}</code>
+          </div>
+          {href ? (
+            <a
+              className="source-link"
+              href={href}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Open original source <ExternalLink size={13} />
+            </a>
+          ) : (
+            <div className="source-identifier">
+              <span>Source identifier</span>
+              <code>{citation.source}</code>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
   );
 }

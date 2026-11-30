@@ -24,7 +24,8 @@ class Retriever(Protocol):
 
 
 class Provider(Protocol):
-    model: str
+    @property
+    def model(self) -> str: ...
 
     async def complete(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None

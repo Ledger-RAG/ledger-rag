@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Calculator,
   ChevronDown,
   CircleSlash,
+  Check,
   CornerDownRight,
   Info,
   ShieldCheck,
@@ -25,9 +26,21 @@ import {
   stepDisplays,
   stepRef,
 } from "../grounding";
+import { auditCalculation, bindingLabel, type OperandBinding } from "../audit";
 
 type OnCitation = (citation: Citation, quote?: string) => void;
 
+const BINDING_TEXT: Record<OperandBinding, string> = {
+  bound: "span located in the cited excerpt",
+  unlocated: "span not found in the cited excerpt",
+  missing: "source was not returned with the answer",
+};
+
+/**
+ * Institutional audit ledger for calculator programs. Every row shows the
+ * formula, its bound operands, the computed output and the unit. Binding is a
+ * client-side span check, not a recomputation.
+ */
 export function CalculationTrace({
   calculations,
   citations,
@@ -38,15 +51,20 @@ export function CalculationTrace({
   onCitation: OnCitation;
 }) {
   const prefix = useId();
+  const audits = useMemo(
+    () => calculations.map((item) => auditCalculation(item, citations)),
+    [calculations, citations],
+  );
   const last = calculations.at(-1);
   if (!last?.steps.length) return null;
   const result = finalResult(last);
   const steps = calculations.reduce((sum, item) => sum + item.steps.length, 0);
+  const allBound = audits.every((item) => item.fullyBound);
   return (
     <details className="calc-trace">
       <summary>
         <Calculator size={14} />
-        <span>Calculation trace</span>
+        <span>Calculation audit</span>
         <span className="calc-summary">
           {steps} {steps === 1 ? "step" : "steps"} · ={" "}
           <strong>{result.text}</strong>
@@ -57,6 +75,7 @@ export function CalculationTrace({
         {calculations.map((calculation, program) => {
           const shown = stepDisplays(calculation);
           const final = finalResult(calculation);
+          const audit = audits[program];
           const id = (index: number) => `${prefix}-p${program}-s${index}`;
           return (
             <section
@@ -70,6 +89,21 @@ export function CalculationTrace({
                   {program === calculations.length - 1 && " · final"}
                 </div>
               )}
+              <div
+                className={`audit-banner ${audit.fullyBound ? "ok" : "warn"}`}
+              >
+                {audit.fullyBound ? (
+                  <ShieldCheck size={14} />
+                ) : (
+                  <AlertTriangle size={14} />
+                )}
+                <span>{bindingLabel(audit)}</span>
+              </div>
+              <div className="calc-head" aria-hidden="true">
+                <span>Step</span>
+                <span>Formula and bound operands</span>
+                <span>Output · unit</span>
+              </div>
               <ol className="calc-steps">
                 {calculation.steps.map((step, index) => (
                   <li key={step.index} id={id(index)} tabIndex={-1}>
@@ -84,60 +118,68 @@ export function CalculationTrace({
                       <span className="calc-expression">
                         <code className="calc-op">{step.op}</code>
                         <span className="calc-paren">(</span>
-                        {step.operands.map((operand, position) => (
-                          <span className="calc-arg" key={position}>
-                            {operand.kind === "evidence" ? (
-                              <EvidenceChip
-                                quote={operand.quote ?? operand.value}
-                                citation={citations.find(
-                                  (item) => item.id === operand.citation_id,
-                                )}
-                                citationId={operand.citation_id}
-                                onCitation={onCitation}
-                              />
-                            ) : operand.kind === "step" ? (
-                              <button
-                                type="button"
-                                className="operand-chip step"
-                                aria-label={`Result of step ${stepRef(operand.step ?? 0)}: ${formatShown(
-                                  calculation.steps[operand.step ?? 0]
-                                    ?.result ?? operand.value,
-                                  shown[operand.step ?? 0],
-                                )}. Go to step`}
-                                onClick={() => {
-                                  const target = document.getElementById(
-                                    id(operand.step ?? 0),
-                                  );
-                                  target?.focus();
-                                  target?.classList.remove("flash");
-                                  void target?.offsetWidth;
-                                  target?.classList.add("flash");
-                                }}
-                              >
-                                <CornerDownRight size={11} />
-                                {stepRef(operand.step ?? 0)}
-                                <span className="chip-value">
-                                  {formatShown(
+                        {step.operands.map((operand, position) => {
+                          const bound = audit.rows[index].operands[position];
+                          return (
+                            <span className="calc-arg" key={position}>
+                              {operand.kind === "evidence" ? (
+                                <EvidenceChip
+                                  quote={operand.quote ?? operand.value}
+                                  citation={citations.find(
+                                    (item) => item.id === operand.citation_id,
+                                  )}
+                                  citationId={operand.citation_id}
+                                  binding={
+                                    bound.kind === "evidence"
+                                      ? bound.binding
+                                      : "missing"
+                                  }
+                                  onCitation={onCitation}
+                                />
+                              ) : operand.kind === "step" ? (
+                                <button
+                                  type="button"
+                                  className="operand-chip step"
+                                  aria-label={`Result of step ${stepRef(operand.step ?? 0)}: ${formatShown(
                                     calculation.steps[operand.step ?? 0]
                                       ?.result ?? operand.value,
                                     shown[operand.step ?? 0],
-                                  )}
+                                  )}. Go to step`}
+                                  onClick={() => {
+                                    const target = document.getElementById(
+                                      id(operand.step ?? 0),
+                                    );
+                                    target?.focus();
+                                    target?.classList.remove("flash");
+                                    void target?.offsetWidth;
+                                    target?.classList.add("flash");
+                                  }}
+                                >
+                                  <CornerDownRight size={11} />
+                                  {stepRef(operand.step ?? 0)}
+                                  <span className="chip-value">
+                                    {formatShown(
+                                      calculation.steps[operand.step ?? 0]
+                                        ?.result ?? operand.value,
+                                      shown[operand.step ?? 0],
+                                    )}
+                                  </span>
+                                </button>
+                              ) : (
+                                <span
+                                  className="operand-chip constant"
+                                  title="Allow-listed constant, not evidence"
+                                >
+                                  <span className="sr-only">constant </span>
+                                  {operand.value}
                                 </span>
-                              </button>
-                            ) : (
-                              <span
-                                className="operand-chip constant"
-                                title="Allow-listed constant, not evidence"
-                              >
-                                <span className="sr-only">constant </span>
-                                {operand.value}
-                              </span>
-                            )}
-                            {position < step.operands.length - 1 && (
-                              <span className="calc-comma">,</span>
-                            )}
-                          </span>
-                        ))}
+                              )}
+                              {position < step.operands.length - 1 && (
+                                <span className="calc-comma">,</span>
+                              )}
+                            </span>
+                          );
+                        })}
                         <span className="calc-paren">)</span>
                       </span>
                       <span className="calc-outcome">
@@ -161,13 +203,27 @@ export function CalculationTrace({
                   exact {calculation.result}
                 </span>
               </div>
+              {audit.citationIds.length > 0 && (
+                <p className="calc-sources">
+                  Cited sources{" "}
+                  {audit.citationIds.map((item) => (
+                    <span className="calc-source-id" key={item}>
+                      {item}
+                    </span>
+                  ))}
+                </p>
+              )}
             </section>
           );
         })}
         <p className="calc-note">
-          Inputs are exact spans of cited evidence. Constants are limited to
-          scaling factors. Units, currency and scale come from the evidence and
-          are carried through each step by the calculator.
+          {allBound
+            ? "Every cited operand was located in its returned excerpt. "
+            : "Review operands flagged above before relying on the result. "}
+          Constants are limited to scaling factors. Units, currency and scale
+          come from the evidence and are carried through each step by the
+          calculator. The span check does not prove the excerpt supports the
+          claim.
         </p>
       </div>
     </details>
@@ -178,17 +234,24 @@ function EvidenceChip({
   quote,
   citation,
   citationId,
+  binding,
   onCitation,
 }: {
   quote: string;
   citation?: Citation;
   citationId?: string | null;
+  binding: OperandBinding;
   onCitation: OnCitation;
 }) {
   const content = (
     <>
       <span className="chip-quote">“{quote}”</span>
       <span className="chip-cite">{citationId ?? "?"}</span>
+      {binding === "bound" ? (
+        <Check size={10} className="chip-flag" aria-hidden="true" />
+      ) : (
+        <AlertTriangle size={10} className="chip-flag" aria-hidden="true" />
+      )}
     </>
   );
   if (!citation)
@@ -203,8 +266,11 @@ function EvidenceChip({
   return (
     <button
       type="button"
-      className="operand-chip evidence"
-      aria-label={`Evidence “${quote}” from citation ${citation.id}: ${citation.title}. Show source`}
+      className={`operand-chip evidence ${binding}`}
+      aria-label={`Evidence “${quote}” from citation ${citation.id}: ${citation.title}. Show source${
+        binding === "bound" ? "" : `. Warning: ${BINDING_TEXT[binding]}`
+      }`}
+      title={BINDING_TEXT[binding]}
       onClick={() => onCitation(citation, quote)}
     >
       {content}

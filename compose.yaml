@@ -70,6 +70,7 @@ services:
     ports: ["127.0.0.1:9090:9090"]
     volumes:
       - ./deploy/observability/prometheus.yaml:/etc/prometheus/prometheus.yaml:ro
+      - ./deploy/observability/alerts/ledger-alerts.yml:/etc/prometheus/alerts/ledger-alerts.yml:ro
       - prometheus-data:/prometheus
     mem_limit: 768m
     cpus: 0.5
@@ -88,6 +89,8 @@ services:
     volumes:
       - grafana-data:/var/lib/grafana
       - ./deploy/observability/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/ledger.yaml:ro
+      - ./deploy/observability/grafana-dashboards.yaml:/etc/grafana/provisioning/dashboards/ledger.yaml:ro
+      - ./deploy/observability/dashboards:/var/lib/ledger-dashboards:ro
       - ./deploy/observability/private/grafana-admin-password:/run/grafana-admin-password:ro
     mem_limit: 512m
     cpus: 0.5

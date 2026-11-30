@@ -26,6 +26,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, get_args
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -53,6 +54,14 @@ RESERVED_BODY_KEYS = frozenset(
         "reasoning_effort",
     }
 )
+
+
+def validate_endpoint(base_url: str) -> None:
+    """HTTPS, or plain HTTP to a loopback host only (``localhost.evil.test`` is not)."""
+    parts = urlsplit(base_url)
+    loopback = parts.scheme == "http" and parts.hostname in {"127.0.0.1", "localhost", "::1"}
+    if not (parts.scheme == "https" and parts.hostname) and not loopback:
+        raise ValueError("LLM endpoint must use HTTPS outside loopback")
 
 
 def validate_extra_body(extra: object) -> dict[str, Any]:
@@ -173,6 +182,10 @@ def _usage(payload: dict[str, Any]) -> dict[str, int]:
     details = usage.get("completion_tokens_details") or {}
     if isinstance(details.get("reasoning_tokens"), int):
         out["reasoning_tokens"] = details["reasoning_tokens"]
+    # Provider prompt-cache hits (a subset of prompt_tokens), reported only when present.
+    prompt_details = usage.get("prompt_tokens_details") or {}
+    if isinstance(prompt_details.get("cached_tokens"), int):
+        out["cached_prompt_tokens"] = prompt_details["cached_tokens"]
     return out
 
 
@@ -221,8 +234,7 @@ class ChatClient:
                 f"Evaluation LLM concurrency must be between 1 and {limit} for "
                 f"{endpoint_kind} endpoints"
             )
-        if not base_url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
-            raise ValueError("LLM endpoint must use HTTPS outside loopback")
+        validate_endpoint(base_url)
         if requests_per_minute is not None and requests_per_minute <= 0:
             raise ValueError("requests_per_minute must be positive")
         if endpoint_kind == "self-hosted" and requests_per_minute is not None:

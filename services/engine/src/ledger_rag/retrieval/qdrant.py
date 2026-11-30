@@ -33,9 +33,9 @@ import math
 import re
 import time
 from collections import Counter, defaultdict
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import httpx
@@ -58,6 +58,9 @@ class RetrievalError(RuntimeError):
 WRITE_LEASE_KEY = "ledger_write_lease"
 # Corpus build status and lineage (ledger_rag.corpus), kept beside the index it describes.
 BUILD_RECORD_KEY = "ledger_build"
+# ``chunk_index`` reports this single group for a document whose chunks disagree on
+# ``allowed_groups``; it never equals a real ACL, so a diff flags the document.
+INCONSISTENT_ACL = "\x00inconsistent-acl"
 logger = structlog.get_logger(__name__)
 
 
@@ -494,19 +497,124 @@ class QdrantRetriever:
             self._check_write_state()
             await self._upsert(chunks)
 
-    async def append_staging(self, chunks: list[Chunk]) -> None:
-        """Skip redundant stale deletes only for a collection claimed by this instance."""
+    async def append_staging(
+        self, chunks: list[Chunk], *, dense: Mapping[str, list[float]] | None = None
+    ) -> None:
+        """Skip redundant stale deletes only for a collection claimed by this instance.
+
+        ``dense`` supplies stored vectors (by chunk id, from ``read_dense``) so unchanged
+        chunks of an incremental build are not embedded again; other chunks are embedded.
+        """
         async with self._gate.write():
             self._check_write_state()
             if not self._staging_collection:
                 raise RetrievalError("Staging writes require a newly claimed collection")
-            await self._upsert(chunks, replace_documents=False)
+            await self._upsert(chunks, replace_documents=False, reuse=dense)
+
+    async def chunk_index(
+        self, source: str, tenant_id: str
+    ) -> tuple[dict[str, dict[str, str]], dict[str, list[str]]]:
+        """``({document_id: {chunk_id: document_version}}, {document_id: groups})``.
+
+        Payload-only scroll of one tenant in ``source`` used to diff an incremental
+        build against its base; chunk text and vectors are not read.
+        """
+        selector = models.Filter(
+            must=[models.FieldCondition(key="tenant_id", match=models.MatchValue(value=tenant_id))]
+        )
+        index: dict[str, dict[str, str]] = {}
+        acls: dict[str, list[str]] = {}
+        disagreeing: set[str] = set()
+        offset: Any = None
+        async with self._gate.read():
+            while True:
+                points, offset = await self._client.scroll(
+                    source,
+                    scroll_filter=selector,
+                    limit=1000,
+                    offset=offset,
+                    with_payload=["id", "document_id", "document_version", "allowed_groups"],
+                    with_vectors=False,
+                )
+                for point in points:
+                    payload = point.payload or {}
+                    chunk, document = payload.get("id"), payload.get("document_id")
+                    if isinstance(chunk, str) and isinstance(document, str):
+                        version = payload.get("document_version")
+                        index.setdefault(document, {})[chunk] = (
+                            version if isinstance(version, str) else ""
+                        )
+                        groups = payload.get("allowed_groups")
+                        current = (
+                            [g for g in groups if isinstance(g, str)]
+                            if isinstance(groups, list)
+                            else []
+                        )
+                        if document not in acls:
+                            acls[document] = current
+                        elif sorted(acls[document]) != sorted(current):
+                            disagreeing.add(document)
+                if offset is None:
+                    for document in disagreeing:
+                        acls[document] = [INCONSISTENT_ACL]
+                    return index, acls
+
+    async def read_dense(
+        self, source: str, chunk_ids: Sequence[str], tenant_id: str
+    ) -> dict[str, list[float]]:
+        """Stored dense vectors of ``chunk_ids`` in collection ``source`` (incremental builds).
+
+        The source must share this store's embedding identity and chunk profile, and
+        every requested chunk must exist, belong to ``tenant_id`` and hold a finite
+        vector of the configured dimensions; otherwise reuse would mix vector spaces
+        or tenants, so it raises instead of falling back to partial data.
+        """
+        async with self._gate.read():
+            info = await self._client.get_collection(source)
+            metadata = info.config.metadata or {}
+            if any(metadata.get(key) != value for key, value in self._identity.items()):
+                raise RetrievalError("Source collection has a different embedding identity")
+            self._check_chunk_identity(metadata)
+            if not chunk_ids:
+                return {}
+            points = await self._client.retrieve(
+                source,
+                ids=[str(uuid5(NAMESPACE_URL, chunk_id)) for chunk_id in chunk_ids],
+                with_payload=["id", "tenant_id"],
+                with_vectors=["dense"],
+            )
+        dimensions = self._settings.embedding_dimensions
+        found: dict[str, list[float]] = {}
+        for point in points:
+            payload = point.payload or {}
+            if payload.get("tenant_id") != tenant_id:
+                raise RetrievalError("Source chunk belongs to a different tenant")
+            vectors = point.vector if isinstance(point.vector, dict) else {}
+            stored = vectors.get("dense")
+            chunk_id = payload.get("id")
+            if not isinstance(chunk_id, str) or not isinstance(stored, list):
+                raise RetrievalError("Source collection has an unreadable dense vector")
+            if len(stored) != dimensions or not all(
+                isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
+                for v in stored
+            ):
+                raise RetrievalError("Source collection has an invalid dense vector")
+            found[chunk_id] = [float(v) for v in cast(list[float], stored)]
+        if set(found) != set(chunk_ids):
+            raise RetrievalError("Source collection is missing chunks selected for reuse")
+        return found
 
     def _check_write_state(self) -> None:
         if self._write_uncertain:
             raise RetrievalError("Qdrant mutation outcome is uncertain; reconciliation required")
 
-    async def _upsert(self, chunks: list[Chunk], *, replace_documents: bool = True) -> None:
+    async def _upsert(
+        self,
+        chunks: list[Chunk],
+        *,
+        replace_documents: bool = True,
+        reuse: Mapping[str, list[float]] | None = None,
+    ) -> None:
         if not chunks:
             return
         if len({chunk.id for chunk in chunks}) != len(chunks):
@@ -527,7 +635,14 @@ class QdrantRetriever:
                 or point.payload.get("document_id") != owner.document_id
             ):
                 raise RetrievalError("Chunk ID is owned by a different tenant or document")
-        embeddings = await self._embed([contextual_text(chunk) for chunk in chunks])
+        if reuse is None:
+            embeddings = await self._embed([contextual_text(chunk) for chunk in chunks])
+        else:
+            fresh = [chunk for chunk in chunks if chunk.id not in reuse]
+            computed = iter(
+                await self._embed([contextual_text(chunk) for chunk in fresh]) if fresh else []
+            )
+            embeddings = [reuse[c.id] if c.id in reuse else next(computed) for c in chunks]
         points = []
         documents: dict[tuple[str, str], list[str]] = defaultdict(list)
         for chunk, point_id, dense in zip(chunks, ids, embeddings, strict=True):

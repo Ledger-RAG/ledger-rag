@@ -18,6 +18,7 @@ Chunk profiles version the text that is embedded, sparse-indexed and reranked:
 - ``v3``: ``v2`` plus a cached per-document LLM summary line in the header.
 """
 
+import bisect
 import hashlib
 import re
 from dataclasses import dataclass
@@ -407,6 +408,23 @@ def _unit_index(unit: _Unit, caption: str | None) -> str:
     return f"{_corner_line(unit.corner)}\n{unit.index}" if unit.index else _corner_line(unit.corner)
 
 
+_MD_HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*$", re.MULTILINE)
+SECTION_PATH_CHARS = 200
+
+
+def markdown_sections(text: str) -> list[tuple[int, str]]:
+    """``(offset, "A > B")`` for every Markdown heading, with its ancestors' titles."""
+    stack: list[tuple[int, str]] = []
+    result: list[tuple[int, str]] = []
+    for match in _MD_HEADING.finditer(text):
+        level = len(match[1])
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        stack.append((level, match[2]))
+        result.append((match.start(), " > ".join(title for _, title in stack)[:SECTION_PATH_CHARS]))
+    return result
+
+
 def _chunk_contextual(
     document: Document,
     max_chars: int,
@@ -444,11 +462,22 @@ def _chunk_contextual(
     section_starts = [0]
     for section in sections:
         section_starts.append(section_starts[-1] + len(section) + 2)
+    # Parser-produced documents carry their own heading hierarchy as Markdown headings.
+    parsed = "parser" in document.metadata
+    outline = markdown_sections("\n\n".join(sections)) if parsed else []
+    outline_starts = [start for start, _ in outline]
     chunks = []
     for ordinal, group in enumerate(groups):
         first = group[0]
         text = texts[ordinal]
-        heading = headings.heading(section_starts[first.section] + first.offset, text)
+        position = section_starts[first.section] + first.offset
+        heading = headings.heading(position, text)
+        metadata = document.metadata
+        if parsed:
+            found = bisect.bisect_right(outline_starts, position) - 1
+            if found >= 0:
+                heading = outline[found][1]
+                metadata = {**metadata, "section": heading}
         caption = next((u.caption for u in group if u.caption), None)
         header = render_header(context, section=heading, caption=caption, summary=summary)
         index_text = header + "\n\n" + "\n\n".join(_unit_index(u, caption) for u in group)
@@ -471,7 +500,7 @@ def _chunk_contextual(
                 ordinal=ordinal,
                 content_hash=digest,
                 index_text=index_text,
-                metadata=document.metadata,
+                metadata=metadata,
                 document_version=document.content_version,
             )
         )

@@ -16,7 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ledger_rag.core.models import Document
 
-DatasetName = Literal["convfinqa", "tatqa", "financebench"]
+# ``finqa``, ``docfinqa`` and ``sec_filing`` come from the connectors in ``quality``.
+DatasetName = Literal["finqa", "convfinqa", "tatqa", "financebench", "docfinqa", "sec_filing"]
 AnswerType = Literal["number", "percent", "span", "multi_span", "yes_no", "text"]
 Usage = Literal["eval_only", "train_ok"]
 MetadataValue = str | int | float | bool | list[str] | None

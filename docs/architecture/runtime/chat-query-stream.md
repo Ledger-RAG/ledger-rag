@@ -21,7 +21,7 @@ A failure after the stream starts produces one `error` event and no `answer` or 
 | Identity | Demo mode compares one bearer token. OIDC mode requires `sub`, `tenant_id`, `exp`, `iat`, `iss` and `aud`. | [`Authenticator`](../../../services/engine/src/ledger_rag/security/auth.py#L20-L91) |
 | Permission | The principal must hold the `reader` role. | [`require_role`](../../../services/engine/src/ledger_rag/api/app.py#L162-L164) |
 | Input bounds | The question has 1 to 4,000 characters. `top_k` is 1 to 10. History has at most 12 messages and 32,000 characters. | [`QueryRequest`](../../../services/engine/src/ledger_rag/core/models.py#L202-L215) |
-| Startup gate | `LEDGER_ENVIRONMENT=production` refuses to start without OIDC, Qdrant, an explicit LLM and HTTPS endpoints. | [`validate_deployment`](../../../services/engine/src/ledger_rag/core/config.py#L305-L357) |
+| Startup gate | `LEDGER_ENVIRONMENT=production` refuses to start without OIDC, Qdrant, an explicit LLM and HTTPS endpoints. | [`validate_deployment`](../../../services/engine/src/ledger_rag/core/config.py#L342-L394) |
 | Outcome | The client accepts an answer only after `done`. It rejects unknown shapes, duplicate answers and events after completion. | [`streamAnswer`](../../../services/web/src/api.ts#L100-L160) |
 
 ## Sequence
@@ -67,9 +67,9 @@ The API also sends `activity` events at stage boundaries. The diagram omits them
 |---|---|---|---|---|
 | 1 | Web workspace | Sends JSON with `credentials: "omit"` and an abort signal. | None | [api.ts](../../../services/web/src/api.ts#L57-L75) |
 | 2 | Engine API | Rejects a missing or invalid token (401), unreachable JWKS (503), a missing role (403) or an exhausted limit (429). | Increments an in-process window per tenant and subject | [identity](../../../services/engine/src/ledger_rag/api/app.py#L152-L164), [RateLimiter](../../../services/engine/src/ledger_rag/security/auth.py#L94-L117); [test_resilience.py](../../../services/engine/tests/integration/test_resilience.py#L128-L170), [test_rate_limit](../../../services/engine/tests/integration/test_api.py#L112-L121) |
-| 3 | Engine API | Waits at most 10 ms for one of `LEDGER_MAX_CONCURRENT_QUERIES` slots (default 32). Starts a deadline of `LEDGER_QUERY_DEADLINE_SECONDS` (default 25). | Holds a semaphore permit until the stream ends | [slot](../../../services/engine/src/ledger_rag/api/app.py#L173-L184), [default](../../../services/engine/src/ledger_rag/core/config.py#L95), [request_deadline](../../../services/engine/src/ledger_rag/core/retry.py#L73-L78); [capacity test](../../../services/engine/tests/integration/test_chat_stream.py#L403-L421) |
+| 3 | Engine API | Waits at most 10 ms for one of `LEDGER_MAX_CONCURRENT_QUERIES` slots (default 32). Starts a deadline of `LEDGER_QUERY_DEADLINE_SECONDS` (default 25). | Holds a semaphore permit until the stream ends | [slot](../../../services/engine/src/ledger_rag/api/app.py#L173-L184), [default](../../../services/engine/src/ledger_rag/core/config.py#L111), [request_deadline](../../../services/engine/src/ledger_rag/core/retry.py#L79-L84); [capacity test](../../../services/engine/tests/integration/test_chat_stream.py#L403-L421) |
 | 4-5 | RagService | Plans the query, then searches one or more sub-queries. Only `question` and an over-fetch `top_k` change between sub-queries. | Stores the plan in a request-scoped `ContextVar` | [retrieve, _planned_search](../../../services/engine/src/ledger_rag/orchestration/service.py#L78-L138); [planning rules](../../ARCHITECTURE.md#query-planning) |
-| 5-6 | Retriever | Qdrant filters by `tenant_id`, `allowed_groups` (or none) and `published_day <= as_of` inside dense and sparse prefetch. It fuses with RRF and drops invalid or out-of-scope points. The optional TEI reranker scores bounded candidates and fails on bad output. | Reads Qdrant; calls the embedding and reranker endpoints | [_filter, _search](../../../services/engine/src/ledger_rag/retrieval/qdrant.py#L593-L702), [RerankingRetriever.search](../../../services/engine/src/ledger_rag/retrieval/reranking.py#L32-L80) |
+| 5-6 | Retriever | Qdrant filters by `tenant_id`, `allowed_groups` (or none) and `published_day <= as_of` inside dense and sparse prefetch. It fuses with RRF and drops invalid or out-of-scope points. The optional TEI reranker scores bounded candidates and fails on bad output. | Reads Qdrant; calls the embedding and reranker endpoints | [_filter, _search](../../../services/engine/src/ledger_rag/retrieval/qdrant.py#L683-L792), [RerankingRetriever.search](../../../services/engine/src/ledger_rag/retrieval/reranking.py#L32-L80) |
 | 7 | RagService | Raises an error when any hit fails `authorized()`. | Logs `retrieval_authorization_violation` | [authorized](../../../services/engine/src/ledger_rag/retrieval/memory.py#L14-L19), [service.py](../../../services/engine/src/ledger_rag/orchestration/service.py#L97-L99); [defense-in-depth test](../../../services/engine/tests/integration/test_resilience.py#L30-L41) |
 | 8 | Engine API | Sends sources and citations clipped to response bounds. This event is not a final answer. | None | [evidence_event](../../../services/engine/src/ledger_rag/generation/evidence.py#L58-L65), [stream](../../../services/engine/src/ledger_rag/api/app.py#L313-L362) |
 | 9-10 | RagService | Rejects unauthorized hits again, then builds a request-scoped graph state. | None durable | [generate](../../../services/engine/src/ledger_rag/orchestration/service.py#L140-L204) |
@@ -95,7 +95,7 @@ Default: the validated content becomes the answer.
 The thresholds are not calibrated ([abstention.py](../../../services/engine/src/ledger_rag/generation/abstention.py#L1-L12)).
 
 Rule 6 uses a strict comparison, so `LEDGER_ABSTAIN_MAX_TOOL_ERRORS=1` tolerates one tool error and abstains on the second.
-The setting accepts 0 ([config.py](../../../services/engine/src/ledger_rag/core/config.py#L150)). A value of 0 abstains on the first tool error ([test](../../../services/engine/tests/unit/test_verification.py#L331-L349)).
+The setting accepts 0 ([config.py](../../../services/engine/src/ledger_rag/core/config.py#L166)). A value of 0 abstains on the first tool error ([test](../../../services/engine/tests/unit/test_verification.py#L331-L349)).
 No test covers a count equal to a non-zero threshold.
 
 ## Failure behavior
@@ -123,7 +123,7 @@ Confirm with the owner whether this is intended ([api.ts](../../../services/web/
 
 - The query path makes no durable writes. It reads Qdrant and calls model endpoints.
 - In-process state: rate-limit windows, the semaphore, the plan `ContextVar` and Prometheus metrics.
-- Upstream retries run only inside the request deadline ([request_deadline](../../../services/engine/src/ledger_rag/core/retry.py#L73-L78)).
+- Upstream retries run only inside the request deadline ([request_deadline](../../../services/engine/src/ledger_rag/core/retry.py#L79-L84)).
 - The engine has no idempotency key. A retried request runs the whole pipeline again.
 - The rate limiter and slots are per process. Shared quotas are a release gate for replicas ([ARCHITECTURE.md](../../ARCHITECTURE.md#6-release-and-scaling-constraints)).
 

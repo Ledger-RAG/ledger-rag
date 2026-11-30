@@ -216,7 +216,10 @@ first-byte, first-audio and barge-in metrics
 Alert on HTTP 5xx/429, p95/p99 latency, scrape failures,
 Qdrant disk exhaustion, rising abstentions, and provider timeouts. Prometheus
 retains 15 days; Loki/Tempo retain seven days with local storage in this reference.
-No dashboards, alert rules, managed SIEM, or measured SLO compliance are implied.
+A starter Grafana dashboard (`deploy/observability/dashboards/`) and Prometheus alert rules
+(`deploy/observability/alerts/`) ship with the observability profile; their thresholds are
+unmeasured starting points, and the reranker and citation-failure panels/rules wait for
+metrics the engine does not emit yet. No managed SIEM or measured SLO compliance is implied.
 
 ### Observability data flow
 

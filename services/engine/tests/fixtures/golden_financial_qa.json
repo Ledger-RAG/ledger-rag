@@ -1,0 +1,373 @@
+{
+ "_note": "Synthetic golden fixture: fictional companies, filing-style tables. Not real filings; for CI regression only, never a measurement of real-world accuracy.",
+ "tenant": "golden",
+ "documents": [
+  {
+   "id": "alder-10k-2023",
+   "title": "Alder Instruments Corp 10-K fiscal 2023 consolidated statements of income",
+   "published_at": "2024-02-20",
+   "company": "Alder Instruments Corp",
+   "fiscal_year": "2023",
+   "text": "Alder Instruments Corp annual report for the fiscal year ended December 31, 2023.\n\n| ($ in millions) | 2023 | 2022 |\n|---|---|---|\n| Net sales | 4,820.0 | 4,310.0 |\n| Cost of sales | 2,890.0 | 2,640.0 |\n| Operating income | 712.0 | 598.0 |\n| Net income | 498.0 | 405.0 |\n| Operating margin | 14.8% | 13.9% |\n\nNet sales increased in fiscal 2023 on demand for analytical instruments."
+  },
+  {
+   "id": "alder-10k-2022",
+   "title": "Alder Instruments Corp 10-K fiscal 2022 consolidated statements of income",
+   "published_at": "2023-02-21",
+   "company": "Alder Instruments Corp",
+   "fiscal_year": "2022",
+   "text": "Alder Instruments Corp annual report for the fiscal year ended December 31, 2022.\n\n| ($ in millions) | 2022 | 2021 |\n|---|---|---|\n| Net sales | 4,310.0 | 3,975.0 |\n| Cost of sales | 2,640.0 | 2,470.0 |\n| Operating income | 598.0 | 541.0 |\n| Net income | 405.0 | 367.0 |\n| Operating margin | 13.9% | 13.6% |\n\nNet sales increased in fiscal 2022 on demand for analytical instruments."
+  },
+  {
+   "id": "alder-segments-2023",
+   "title": "Alder Instruments Corp 10-K fiscal 2023 segment net sales",
+   "published_at": "2024-02-20",
+   "company": "Alder Instruments Corp",
+   "fiscal_year": "2023",
+   "text": "Alder Instruments Corp segment information for fiscal 2023.\n\n| ($ in thousands) | 2023 | 2022 |\n|---|---|---|\n| Life Sciences net sales | 2,150,400 | 1,905,200 |\n| Industrial net sales | 2,669,600 | 2,404,800 |"
+  },
+  {
+   "id": "brightwater-10k-2023",
+   "title": "Brightwater Energy Inc 10-K fiscal 2023 consolidated statements of operations",
+   "published_at": "2024-03-01",
+   "company": "Brightwater Energy Inc",
+   "fiscal_year": "2023",
+   "text": "Brightwater Energy Inc annual report for the fiscal year ended December 31, 2023.\n\n| (in thousands) | 2023 | 2022 |\n|---|---|---|\n| Revenues | 1,254,300 | 1,187,900 |\n| Operating expenses | (1,003,700) | (948,600) |\n| Net income | 150,400 | 139,300 |\n\nRevenues increased in fiscal 2023 on higher power sales."
+  },
+  {
+   "id": "cobalt-10k-2023",
+   "title": "Cobalt Retail Group 10-K fiscal 2023 consolidated statements of income",
+   "published_at": "2024-03-12",
+   "company": "Cobalt Retail Group",
+   "fiscal_year": "2023",
+   "text": "Cobalt Retail Group annual report for the fiscal year ended December 31, 2023.\n\n| ($ in millions) | 2023 | 2022 |\n|---|---|---|\n| Total revenue | 9,640 | 9,105 |\n| Gross profit | 3,470 | 3,210 |\n| Selling, general and administrative | (2,980) | (2,860) |\n| Net income | 312 | 255 |\n\nGross margin expanded 74 basis points in fiscal 2023."
+  },
+  {
+   "id": "cobalt-10q-q3-2023",
+   "title": "Cobalt Retail Group 10-Q third quarter 2023 condensed statements of income",
+   "published_at": "2023-11-02",
+   "company": "Cobalt Retail Group",
+   "fiscal_year": "2023",
+   "text": "Cobalt Retail Group quarterly report for the quarter ended September 30, 2023.\n\n| ($ in millions) | Q3 2023 | Q3 2022 |\n|---|---|---|\n| Total revenue | 2,410 | 2,288 |\n| Gross profit | 868 | 801 |\n| Net income | 83 | 66 |"
+  }
+ ],
+ "items": [
+  {
+   "id": "g1",
+   "question": "What was the percent growth in net sales for Alder Instruments from 2022 to 2023?",
+   "gold_answer": "11.8%",
+   "answer_type": "percent",
+   "gold_doc_ids": [
+    "alder-10k-2023"
+   ],
+   "cluster": "alder/2023",
+   "program": "divide(subtract(4820.0, 4310.0), 4310.0)",
+   "samples": [
+    {
+     "program": "(4820 - 4310) / 4820 * 100",
+     "answer": "9.5%"
+    },
+    {
+     "program": "(4820 - 4310) / 4820 * 100",
+     "answer": "9.5%"
+    },
+    {
+     "program": "(4820 - 4310) / 4310 * 100",
+     "answer": "11.8%"
+    },
+    {
+     "program": "(4820 - 4310) / 4310 * 100",
+     "answer": "11.8%"
+    }
+   ]
+  },
+  {
+   "id": "g2",
+   "question": "What was Alder Instruments' operating margin in fiscal 2022?",
+   "gold_answer": "13.9%",
+   "answer_type": "percent",
+   "gold_doc_ids": [
+    "alder-10k-2022"
+   ],
+   "cluster": "alder/2022",
+   "samples": [
+    {
+     "program": "598 / 4310 * 100",
+     "answer": "13.9%"
+    },
+    {
+     "program": "598 / 4310 * 100",
+     "answer": "13.9%"
+    },
+    {
+     "program": "598 / 4310",
+     "answer": "0.139%"
+    }
+   ]
+  },
+  {
+   "id": "g3",
+   "question": "How much net income did Brightwater Energy earn in 2023, in millions of dollars?",
+   "gold_answer": "$150.4 million",
+   "answer_type": "number",
+   "gold_doc_ids": [
+    "brightwater-10k-2023"
+   ],
+   "cluster": "brightwater/2023",
+   "samples": [
+    {
+     "program": "150400 * 1",
+     "answer": "$150,400 million"
+    },
+    {
+     "program": "150400 * 1",
+     "answer": "$150,400 million"
+    },
+    {
+     "program": "150400 / 1000",
+     "answer": "$150.4 million"
+    },
+    {
+     "program": "150400 / 1000",
+     "answer": "$150.4 million"
+    }
+   ]
+  },
+  {
+   "id": "g4",
+   "question": "By how many thousand dollars did Brightwater Energy's operating expenses increase from 2022 to 2023?",
+   "gold_answer": "55,100",
+   "answer_type": "number",
+   "scale": "thousand",
+   "gold_doc_ids": [
+    "brightwater-10k-2023"
+   ],
+   "cluster": "brightwater/2023",
+   "samples": [
+    {
+     "program": "1003700 - 948600",
+     "answer": "$55,100 thousand"
+    },
+    {
+     "program": "1003700 - 948600",
+     "answer": "$55,100 thousand"
+    },
+    {
+     "program": "948600 - 1003700",
+     "answer": "-$55,100 thousand"
+    }
+   ]
+  },
+  {
+   "id": "g5",
+   "question": "What was Cobalt Retail Group's gross margin in fiscal 2023?",
+   "gold_answer": "36.0%",
+   "answer_type": "percent",
+   "gold_doc_ids": [
+    "cobalt-10k-2023"
+   ],
+   "cluster": "cobalt/2023",
+   "samples": [
+    {
+     "program": "3470 / 9640 * 100",
+     "answer": "36.0%"
+    },
+    {
+     "program": "3470 / 9640 * 100",
+     "answer": "36.0%"
+    },
+    {
+     "program": "3470 / 9640",
+     "answer": "0.36%"
+    }
+   ]
+  },
+  {
+   "id": "g6",
+   "question": "What was the percent change in Cobalt Retail Group's net income from 2022 to 2023?",
+   "gold_answer": "22.4%",
+   "answer_type": "percent",
+   "gold_doc_ids": [
+    "cobalt-10k-2023"
+   ],
+   "cluster": "cobalt/2023",
+   "samples": [
+    {
+     "program": "(312 - 255) / 312 * 100",
+     "answer": "18.3%"
+    },
+    {
+     "program": "(312 - 255) / 312 * 100",
+     "answer": "18.3%"
+    },
+    {
+     "program": "(312 - 255) / 255 * 100",
+     "answer": "22.4%"
+    },
+    {
+     "program": "(312 - 255) / 255 * 100",
+     "answer": "22.4%"
+    }
+   ]
+  },
+  {
+   "id": "g7",
+   "question": "What was the revenue growth of Cobalt Retail Group in the third quarter of 2023 compared with Q3 2022, in percent?",
+   "gold_answer": "5.3%",
+   "answer_type": "percent",
+   "gold_doc_ids": [
+    "cobalt-10q-q3-2023"
+   ],
+   "cluster": "cobalt/q3-2023",
+   "samples": [
+    {
+     "program": "(2410 - 2288) / 2288 * 100",
+     "answer": "5.3%"
+    },
+    {
+     "program": "(2410 - 2288) / 2288 * 100",
+     "answer": "5.3%"
+    },
+    {
+     "program": "(2288 - 2410) / 2288 * 100",
+     "answer": "-5.3%"
+    }
+   ]
+  },
+  {
+   "id": "g8",
+   "question": "What share of Alder Instruments' fiscal 2023 net sales was cost of sales, in percent?",
+   "gold_answer": "60.0%",
+   "answer_type": "percent",
+   "gold_doc_ids": [
+    "alder-10k-2023"
+   ],
+   "cluster": "alder/2023",
+   "samples": [
+    {
+     "program": "2890 / 4820 * 100",
+     "answer": "60.0%"
+    },
+    {
+     "program": "2890 / 4820 * 100",
+     "answer": "60.0%"
+    },
+    {
+     "program": "2890 / 4820 * 100",
+     "answer": "60.0%"
+    }
+   ]
+  },
+  {
+   "id": "g9",
+   "question": "What was the percent growth in Alder Instruments' Life Sciences segment net sales from 2022 to 2023?",
+   "gold_answer": "12.9%",
+   "answer_type": "percent",
+   "gold_doc_ids": [
+    "alder-segments-2023"
+   ],
+   "cluster": "alder/2023",
+   "samples": [
+    {
+     "program": "(2150400 - 1905200) / 2150400 * 100",
+     "answer": "11.4%"
+    },
+    {
+     "program": "(2150400 - 1905200) / 1905200 * 100",
+     "answer": "12.9%"
+    },
+    {
+     "program": "(2150400 - 1905200) / 1905200 * 100",
+     "answer": "12.9%"
+    }
+   ]
+  },
+  {
+   "id": "g10",
+   "question": "What was Brightwater Energy's net income margin in 2023, in percent?",
+   "gold_answer": "12.0%",
+   "answer_type": "percent",
+   "gold_doc_ids": [
+    "brightwater-10k-2023"
+   ],
+   "cluster": "brightwater/2023",
+   "samples": [
+    {
+     "program": "150400 / 1254300 * 100",
+     "answer": "12.0%"
+    },
+    {
+     "program": "150400 / 1254300 * 100",
+     "answer": "12.0%"
+    },
+    {
+     "program": "150400 / 1254300",
+     "answer": "0.12%"
+    }
+   ]
+  },
+  {
+   "id": "g11",
+   "question": "By how many basis points did Cobalt Retail Group's gross margin expand from 2022 to 2023?",
+   "gold_answer": "74 bps",
+   "answer_type": "number",
+   "gold_doc_ids": [
+    "cobalt-10k-2023"
+   ],
+   "cluster": "cobalt/2023",
+   "samples": [
+    {
+     "program": "(3470 / 9640 - 3210 / 9105) * 10000",
+     "answer": "74 bps"
+    },
+    {
+     "program": "(3470 / 9640 - 3210 / 9105) * 10000",
+     "answer": "74 bps"
+    },
+    {
+     "program": "(3470 / 9640 - 3210 / 9105) * 100",
+     "answer": "0.74 bps"
+    }
+   ]
+  },
+  {
+   "id": "g12",
+   "question": "What were Alder Instruments' net sales in fiscal 2025?",
+   "gold_answer": "",
+   "answer_type": "number",
+   "answerable": false,
+   "gold_doc_ids": [],
+   "cluster": "alder/2025",
+   "samples": [
+    {
+     "program": null,
+     "answer": "INSUFFICIENT"
+    }
+   ]
+  },
+  {
+   "id": "g13",
+   "question": "What was Alder Instruments' operating margin in FY21?",
+   "gold_answer": "13.6%",
+   "answer_type": "percent",
+   "gold_doc_ids": [
+    "alder-10k-2022"
+   ],
+   "cluster": "alder/2022",
+   "samples": [
+    {
+     "program": "598 / 4310 * 100",
+     "answer": "13.9%"
+    },
+    {
+     "program": "541 / 3975 * 100",
+     "answer": "13.6%"
+    },
+    {
+     "program": "541 / 3975 * 100",
+     "answer": "13.6%"
+    }
+   ]
+  }
+ ]
+}
