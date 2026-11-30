@@ -13,6 +13,8 @@ A bare ``$`` is read as USD (the corpus is SEC filings); ``C$``, ``HK$`` or ``\u
 stay ambiguous and never match an ISO currency.
 """
 
+import math
+import random
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -92,10 +94,12 @@ _MASKS = re.compile(
     r"|^[ \t]*(?:\d{1,2}[.)]|[-*\u2022])(?=[ \t])"
     r"|\b(?:10-K|10-Q|8-K|20-F|40-F|11-K|S-[1-4]|S-K|S-X|10-K405)\b"
     r"|\b(?:Item|Items|Note|Notes|Section|Sections|Part|Rule|Form|Schedule|Exhibit|Article|"
-    r"Topic|ASC|ASU|SFAS|FAS|IAS|IFRS|Level|Tier|Page|Footnote|Chapter)\.?[ \t]+"
-    r"(?:No\.[ \t]*)?\d+[A-Za-z]?(?:[-.]\d+[A-Za-z]?)*\b(?![,.]\d)"
-    r"|\b" + _MONTH + r"\.?[ \t]+\d{1,2}(?:st|nd|rd|th)?\b(?![,.]\d)"
-    r"|\b(?<![.,])\d{1,2}(?:st|nd|rd|th)?[ \t]+" + _MONTH + r"\b"
+    r"Topic|ASC|ASU|SFAS|FAS|IAS|IFRS|Level|Tier|Page|Pages|Footnote|Footnotes|Chapter)\.?[ \t]+"
+    r"(?:No\.[ \t]*)?\d{1,3}[A-Za-z]?(?:[-.]\d+[A-Za-z]?)*"
+    r"(?:[ \t]*,[ \t]*\d{1,2}[A-Za-z]?(?!\d|[.,]\d))*\b(?![,.]\d)"
+    r"|\b" + _MONTH + r"\.?[ \t]+\d{1,2}(?:st|nd|rd|th)?"
+    r"(?:,?[ \t]+(?:19|20)\d{2}\b|\b(?![,.]\d))"
+    r"|\b(?<![.,])\d{1,2}(?:st|nd|rd|th)?[ \t]+" + _MONTH + r"\b(?:,?[ \t]+(?:19|20)\d{2}\b)?"
     r"|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
     r"|\b\d+(?:st|nd|rd|th)\b"
     r"|\b(?:FY|CY|Q|H)\d+\b",
@@ -136,6 +140,7 @@ _GLUED_SCALES = {
 }
 # Digit groups, possibly joined by separators in a non-US layout ("1.234,5", "12,34,567").
 _GROUPED = re.compile(r"(?<![A-Za-z_\d.,])\d+(?:[.,]\d+)*")
+_DOTTED_ID = re.compile(r"\d+(?:\.\d+){2,}")
 _SYMBOLS = {"US$": "USD", "\u20ac": "EUR", "\u00a3": "GBP"}
 _LETTERS_BEFORE = re.compile(r"[A-Za-z]+$")
 
@@ -206,7 +211,9 @@ def extract_numbers(
         if letter_scale and not match.group("spaced"):
             continue  # "10b-5" or "3m" without a currency is an identifier, not an amount.
         if letter_scale:
-            scale_key = inner_scale = ""  # "5 m" in evidence: a unit, not a scale
+            # "5 m" in evidence: a unit, not a scale; "(12 m)" is prose, not a negative.
+            scale_key = inner_scale = ""
+            bracketed = False
         signed = bool(match.group("sign") or match.group("sign2"))
         year_like = bool(_YEAR.fullmatch(core)) and not (
             currency or unit_text or scale_key or signed
@@ -227,8 +234,6 @@ def extract_numbers(
         if accounting_negative or signed:
             value = -value
         start, end = match.start(), match.end()
-        if match.group("spaced") and not scale_key:
-            end = match.start("scale")
         if match.group("scale2") and not bracketed:
             end = match.start("scale2")
         if not bracketed:
@@ -236,6 +241,8 @@ def extract_numbers(
                 start = match.end("open")
             if match.group("close"):
                 end = match.start("close")
+        if match.group("spaced") and not scale_key:
+            end = match.start("scale")
         mentions.append(
             NumberMention(
                 start=start,
@@ -272,6 +279,7 @@ def unparsed_numbers(text: str, mentions: Sequence[NumberMention]) -> list[str]:
         text[match.start() : match.end()]
         for match in _GROUPED.finditer(masked)
         if not any(start < match.end() and match.start() < end for start, end in taken)
+        and not _DOTTED_ID.fullmatch(match.group())
     ]
 
 
@@ -388,10 +396,13 @@ _BOOLEAN = _Unit("boolean", display="boolean")
 _PERCENT = _Unit("percent", display="percent")
 
 
-# Evidence content of a value as a product of evidence quantities with exponents. A
-# value whose evidence cancels out (x / x, x - x, x * y / (x * y)) is a constant, so
-# constants built on it cannot pass as evidence-derived ("1 + 1 = 2" scaled to anything).
-Signature = tuple[tuple[str, Decimal], ...]
+# Identity testing for evidence dependence: every value is also computed at PROBES random
+# substitutions of the evidence quantities (one random number per distinct evidence
+# value). A step whose probes all agree does not depend on the evidence (x / x,
+# (a + b) / (a + b), 2 * max(a, b) / max(a, b), percent_change(a, a), ...), so it is a
+# constant and cannot seed values, however its constants were arranged.
+PROBES = 4
+Probes = tuple[float, ...]
 
 
 @dataclass(frozen=True)
@@ -401,7 +412,7 @@ class _Value:
     citation_ids: frozenset[str]
     unit: _Unit
     evidence_backed: bool
-    signature: Signature = ()
+    probes: Probes = ()
 
     @property
     def kind(self) -> _Kind:
@@ -467,7 +478,9 @@ def format_decimal(value: Decimal) -> str:
     return "0" if text in {"-0", ""} else text
 
 
-def _bind_evidence(raw: Mapping[str, Any], step: int, citations: Mapping[str, Citation]) -> _Value:
+def _bind_evidence(
+    raw: Mapping[str, Any], step: int, citations: Mapping[str, Citation], atoms: "_Atoms"
+) -> _Value:
     citation_id, quote = raw.get("citation_id"), raw.get("quote")
     if not isinstance(citation_id, str) or citation_id not in citations:
         raise ProgramError(f"Step #{step}: citation_id must be one of the evidence ids")
@@ -520,18 +533,22 @@ def _bind_evidence(raw: Mapping[str, Any], step: int, citations: Mapping[str, Ci
         citation_ids=frozenset({citation_id}),
         unit=_evidence_unit(text, mention),
         evidence_backed=True,
-        signature=((f"q:{mention.operand_value.normalize()}", Decimal(1)),),
+        probes=atoms.probe(mention.operand_value),
     )
 
 
 def _operand(
-    raw: Any, step: int, results: Sequence[_Value], citations: Mapping[str, Citation]
+    raw: Any,
+    step: int,
+    results: Sequence[_Value],
+    citations: Mapping[str, Citation],
+    atoms: "_Atoms",
 ) -> _Value:
     if not isinstance(raw, Mapping):
         raise ProgramError(f"Step #{step}: each argument must be an object")
     keys = set(raw)
     if keys == {"citation_id", "quote"}:
-        return _bind_evidence(raw, step, citations)
+        return _bind_evidence(raw, step, citations, atoms)
     if keys == {"ref"}:
         ref = raw["ref"]
         if not isinstance(ref, str) or not re.fullmatch(r"#\d{1,2}", ref):
@@ -546,7 +563,7 @@ def _operand(
             citation_ids=prior.citation_ids,
             unit=prior.unit,
             evidence_backed=prior.evidence_backed,
-            signature=prior.signature,
+            probes=prior.probes,
         )
     if keys == {"constant"}:
         constant = raw["constant"]
@@ -569,6 +586,7 @@ def _operand(
             citation_ids=frozenset(),
             unit=_CONSTANT,
             evidence_backed=False,
+            probes=(float(value),) * PROBES,
         )
     raise ProgramError(
         f"Step #{step}: argument must be exactly one of {{citation_id, quote}}, {{ref}} or "
@@ -692,7 +710,9 @@ def _result_unit(op: str, operands: Sequence[_Value], step: int) -> _Unit:
     if not any(operand.evidence_backed for operand in bound):
         raise ProgramError(
             f"Step #{step}: every step needs an evidence-bound argument (a cited quote or a "
-            "ref to an evidence-based step); constants cannot create values on their own"
+            "ref to an evidence-based step); constants cannot create values on their own, "
+            "and a step whose result does not depend on the evidence values (such as x / x "
+            "or x - x) counts as a constant"
         )
     if any(operand.unit.dim == "boolean" for operand in operands):
         raise ProgramError(f"Step #{step}: a 'greater' result is a yes/no flag, not a number")
@@ -739,41 +759,57 @@ def _result_unit(op: str, operands: Sequence[_Value], step: int) -> _Unit:
     return _product(left, right, step) if op == "multiply" else _quotient(left, right, step)
 
 
-def _combine_signatures(left: Signature, right: Signature, sign: int) -> Signature:
-    exponents: dict[str, Decimal] = dict(left)
-    for key, exponent in right:
-        exponents[key] = exponents.get(key, Decimal(0)) + sign * exponent
-    return tuple(sorted((key, value) for key, value in exponents.items() if value))
+class _Atoms:
+    """Random probe values per distinct evidence quantity, fresh for every program."""
+
+    def __init__(self) -> None:
+        self._random = random.SystemRandom()
+        self._values: dict[Decimal, Probes] = {}
+
+    def probe(self, value: Decimal) -> Probes:
+        key = value.normalize()
+        if key not in self._values:
+            self._values[key] = tuple(self._random.uniform(0.5, 4.0) for _ in range(PROBES))
+        return self._values[key]
 
 
-def _signature(op: str, operands: Sequence[_Value], value: Decimal, step: int) -> Signature:
-    """Evidence content of a step result; empty when the evidence cancels out."""
-    signatures = [operand.signature for operand in operands]
-    opaque: Signature = ((f"s:{step}", Decimal(1)),)
-    if op == "multiply":
-        return _combine_signatures(signatures[0], signatures[1], 1)
-    if op == "divide":
-        return _combine_signatures(signatures[0], signatures[1], -1)
-    if op == "exp":
-        exponent = operands[1]
-        if exponent.signature:
-            return opaque
-        return tuple((key, power * exponent.value) for key, power in signatures[0])
-    bound = [
-        signature
-        for operand, signature in zip(operands, signatures, strict=True)
-        if operand.unit.dim != "constant"
-    ]
-    same = len(set(bound)) == 1
-    if op == "percent_change":
-        return () if same else opaque
-    if op in {"add", "subtract"} or op in TABLE_OPS:
-        if same and value == 0:
-            return ()
-        if same and len(bound) == len(operands):
-            return bound[0]  # 2x or the larger of x and x: still x's evidence
-        return opaque
-    return opaque
+def _probe_step(op: str, operands: Sequence[_Value], values: Sequence[Decimal]) -> Probes:
+    """The step at each probe point; table_max/min follow the operand the real data chose."""
+    columns = list(zip(*(operand.probes for operand in operands), strict=True))
+    if op in {"table_max", "table_min"}:
+        pick = (max if op == "table_max" else min)(range(len(values)), key=values.__getitem__)
+        return tuple(column[pick] for column in columns)
+    results = []
+    for column in columns:
+        left = column[0]
+        right = column[1] if len(column) > 1 else 0.0
+        if op == "add":
+            result = left + right
+        elif op == "subtract":
+            result = left - right
+        elif op == "multiply":
+            result = left * right
+        elif op == "divide":
+            result = left / right
+        elif op == "percent_change":
+            result = (right - left) / left * 100
+        elif op == "exp":
+            result = left**right
+        elif op == "table_sum":
+            result = math.fsum(column)
+        elif op == "table_average":
+            result = math.fsum(column) / len(column)
+        else:  # greater: a yes/no flag is never an amount
+            result = 0.0
+        if isinstance(result, complex) or not math.isfinite(result):
+            raise ArithmeticError("probe outside the real numbers")
+        results.append(result)
+    return tuple(results)
+
+
+def _depends_on_evidence(probes: Probes) -> bool:
+    low, high = min(probes), max(probes)
+    return high - low > 1e-9 * max(1.0, abs(low), abs(high))
 
 
 def _apply(op: str, values: list[Decimal], step: int) -> Decimal:
@@ -840,6 +876,7 @@ def run_program(arguments: Any, citations: Sequence[Citation]) -> Calculation:
     if total_args > MAX_TOTAL_ARGS:
         raise ProgramError(f"program exceeds {MAX_TOTAL_ARGS} total arguments")
     by_id = {citation.id: citation for citation in citations}
+    atoms = _Atoms()
     results: list[_Value] = []
     trace: list[CalculationStep] = []
     with localcontext(_context()) as context:
@@ -855,7 +892,7 @@ def run_program(arguments: Any, citations: Sequence[Citation]) -> Calculation:
             if not isinstance(args, list) or not 1 <= len(args) <= MAX_ARGS:
                 raise ProgramError(f"Step #{index}: args must be a list of 1 to {MAX_ARGS} items")
             try:
-                operands = [_operand(arg, index, results, by_id) for arg in args]
+                operands = [_operand(arg, index, results, by_id, atoms) for arg in args]
             except ProgramError:
                 raise
             except (TypeError, ValueError, ArithmeticError, KeyError, IndexError):
@@ -865,7 +902,17 @@ def run_program(arguments: Any, citations: Sequence[Citation]) -> Calculation:
             unit = _result_unit(op, operands, index)
             value = _bounded(_apply(op, [operand.value for operand in operands], index), index)
             citation_ids = frozenset().union(*(operand.citation_ids for operand in operands))
-            signature = _signature(op, operands, value, index)
+            try:
+                probes = _probe_step(op, operands, [operand.value for operand in operands])
+                # A yes/no flag never becomes an operand or supports a number; it is
+                # evidence-backed when it compares evidence.
+                backed = (
+                    any(operand.evidence_backed for operand in operands)
+                    if op == "greater"
+                    else _depends_on_evidence(probes)
+                )
+            except (ArithmeticError, ValueError, OverflowError):
+                probes, backed = (0.0,) * PROBES, False  # fail closed: not evidence
             results.append(
                 _Value(
                     value=value,
@@ -874,8 +921,8 @@ def run_program(arguments: Any, citations: Sequence[Citation]) -> Calculation:
                     ),
                     citation_ids=citation_ids,
                     unit=unit,
-                    evidence_backed=bool(signature),
-                    signature=signature,
+                    evidence_backed=backed,
+                    probes=probes,
                 )
             )
             trace.append(
@@ -886,7 +933,7 @@ def run_program(arguments: Any, citations: Sequence[Citation]) -> Calculation:
                     result=format_decimal(value),
                     kind=_public_kind(unit.kind),
                     citation_ids=sorted(citation_ids, key=lambda value: int(value[1:])),
-                    evidence_backed=bool(signature),
+                    evidence_backed=backed,
                     unit=_public_unit(unit),
                 )
             )

@@ -28,7 +28,7 @@ the synthetic `demo` tenant only.
 it is **not model-token streaming**. `POST /v1/documents` ingests documents as
 admin. The admin-only `PATCH /v1/documents/{id}/acl` and `DELETE /v1/documents/{id}`
 change or erase one tenant document without re-embedding
-([routes](../services/engine/src/ledger_rag/api/app.py#L278-L313)).
+([routes](../services/engine/src/ledger_rag/api/app.py#L283-L318)).
 `/metrics` also requires an admin bearer identity. Health endpoints are
 unauthenticated and must not be exposed beyond a trusted ingress.
 

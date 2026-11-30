@@ -70,7 +70,7 @@ No owner is recorded for any unit.
 
 - The rate limiter, admission slots and write coordination are per process.
   More engine replicas need shared quotas and durable coordination ([release gates](../ARCHITECTURE.md#6-release-and-scaling-constraints)).
-- `POST /v1/documents` shares query capacity and can block queries during replacement ([app.py](../../services/engine/src/ledger_rag/api/app.py#L247-L272)).
+- `POST /v1/documents` shares query capacity and can block queries during replacement ([app.py](../../services/engine/src/ledger_rag/api/app.py#L252-L277)).
 
 ## Evidence and gaps
 
