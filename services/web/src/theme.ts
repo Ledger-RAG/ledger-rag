@@ -3,8 +3,8 @@ export type ResolvedTheme = "light" | "dark";
 
 export const THEME_KEY = "ledger.theme";
 export const THEME_COLORS: Record<ResolvedTheme, string> = {
-  light: "#f5f6f8",
-  dark: "#0d1117",
+  light: "#f4f5f7",
+  dark: "#0b0e13",
 };
 
 type ThemeStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
