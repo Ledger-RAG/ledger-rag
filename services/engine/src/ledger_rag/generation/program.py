@@ -66,14 +66,22 @@ _SCALES = {
     "bn": Decimal(1_000_000_000),
     "b": Decimal(1_000_000_000),
     "trillion": Decimal(1_000_000_000_000),
+    "mm": Decimal(1_000_000),
+    "t": Decimal(1_000_000_000_000),
+    "tn": Decimal(1_000_000_000_000),
 }
 _SCALE_NAMES = {
     "k": "thousand",
     "mn": "million",
     "m": "million",
+    "mm": "million",
     "bn": "billion",
     "b": "billion",
+    "t": "trillion",
+    "tn": "trillion",
 }
+# Single-letter abbreviations that are identifiers ("10b-5", "3m") unless beside a currency.
+_LETTER_SCALES = frozenset({"k", "m", "mm", "b", "t"})
 _MONTH = (
     r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|"
     r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
@@ -85,9 +93,9 @@ _MASKS = re.compile(
     r"|\b(?:10-K|10-Q|8-K|20-F|40-F|11-K|S-[1-4]|S-K|S-X|10-K405)\b"
     r"|\b(?:Item|Items|Note|Notes|Section|Sections|Part|Rule|Form|Schedule|Exhibit|Article|"
     r"Topic|ASC|ASU|SFAS|FAS|IAS|IFRS|Level|Tier|Page|Footnote|Chapter)\.?[ \t]+"
-    r"(?:No\.[ \t]*)?\d+[A-Za-z]?(?:[-.]\d+[A-Za-z]?)*\b"
-    r"|\b" + _MONTH + r"\.?[ \t]+\d{1,2}(?:st|nd|rd|th)?\b"
-    r"|\b\d{1,2}(?:st|nd|rd|th)?[ \t]+" + _MONTH + r"\b"
+    r"(?:No\.[ \t]*)?\d+[A-Za-z]?(?:[-.]\d+[A-Za-z]?)*\b(?![,.]\d)"
+    r"|\b" + _MONTH + r"\.?[ \t]+\d{1,2}(?:st|nd|rd|th)?\b(?![,.]\d)"
+    r"|\b(?<![.,])\d{1,2}(?:st|nd|rd|th)?[ \t]+" + _MONTH + r"\b"
     r"|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
     r"|\b\d+(?:st|nd|rd|th)\b"
     r"|\b(?:FY|CY|Q|H)\d+\b",
@@ -104,7 +112,8 @@ _NUMBER = re.compile(
     r"(?![\d]|[.,]\d)"
     r"(?P<unit>[ \t]?(?:%|percent\b|per[ \t]cent\b|percentage[ \t]points?\b|pp\b|bps\b|"
     r"basis[ \t]points?\b))?"
-    r"(?P<scale>[ \t]?(?:thousand|million|billion|trillion|mn|bn)\b|(?:k|m|b)\b)?"
+    r"(?P<scale>[ \t]?(?:thousand|million|billion|trillion|mn|bn|tn)\b|(?:k|mm|m|b|t)\b"
+    r"|(?P<spaced>[ \t](?:k|mm|m|b|t)\b))?"
     r"(?P<close>[ \t]*\))?"
     r"(?P<scale2>[ \t](?:thousand|million|billion|trillion)\b)?"
     r"(?![A-Za-z0-9])",
@@ -115,7 +124,18 @@ _YEAR = re.compile(r"(?:19|20)\d{2}")
 _GLUED = re.compile(
     r"(?<![\w.,])(?P<core>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?P<suffix>[A-Za-z]+)"
 )
-_GLUED_SCALES = {"k": "k", "m": "m", "mm": "m", "mn": "mn", "b": "b", "bn": "bn"}
+_GLUED_SCALES = {
+    "k": "k",
+    "m": "m",
+    "mm": "mm",
+    "mn": "mn",
+    "b": "b",
+    "bn": "bn",
+    "t": "t",
+    "tn": "tn",
+}
+# Digit groups, possibly joined by separators in a non-US layout ("1.234,5", "12,34,567").
+_GROUPED = re.compile(r"(?<![A-Za-z_\d.,])\d+(?:[.,]\d+)*")
 _SYMBOLS = {"US$": "USD", "\u20ac": "EUR", "\u00a3": "GBP"}
 _LETTERS_BEFORE = re.compile(r"[A-Za-z]+$")
 
@@ -182,8 +202,11 @@ def extract_numbers(
         symbol_group = "lead" if match.group("lead") else "currency"
         symbol = (match.group(symbol_group) or "").strip().upper()
         currency = bool(symbol)
-        if scale_key in {"k", "m", "b"} and not currency and not loose:
+        letter_scale = scale_key in _LETTER_SCALES and not currency and not loose
+        if letter_scale and not match.group("spaced"):
             continue  # "10b-5" or "3m" without a currency is an identifier, not an amount.
+        if letter_scale:
+            scale_key = inner_scale = ""  # "5 m" in evidence: a unit, not a scale
         signed = bool(match.group("sign") or match.group("sign2"))
         year_like = bool(_YEAR.fullmatch(core)) and not (
             currency or unit_text or scale_key or signed
@@ -204,6 +227,8 @@ def extract_numbers(
         if accounting_negative or signed:
             value = -value
         start, end = match.start(), match.end()
+        if match.group("spaced") and not scale_key:
+            end = match.start("scale")
         if match.group("scale2") and not bracketed:
             end = match.start("scale2")
         if not bracketed:
@@ -233,6 +258,21 @@ def extract_numbers(
         mentions.extend(_glued_numbers(text, masked, mentions, include_years))
         mentions.sort(key=lambda mention: mention.start)
     return mentions
+
+
+def unparsed_numbers(text: str, mentions: Sequence[NumberMention]) -> list[str]:
+    """Digit groups that no mention accounts for ("87,5", "\u20ac1.234,5", "12,34,567").
+
+    Verification treats them as unsupported rather than silently skipping them; letters
+    directly before digits ("A1", "Baa2") and masked identifiers or dates are ignored.
+    """
+    masked = _mask(text)
+    taken = [(mention.core_start, mention.core_end) for mention in mentions]
+    return [
+        text[match.start() : match.end()]
+        for match in _GROUPED.finditer(masked)
+        if not any(start < match.end() and match.start() < end for start, end in taken)
+    ]
 
 
 def _currency_token(masked: str, start: int, symbol: str) -> str:
@@ -297,8 +337,17 @@ _UNIT_SCALES: dict[str, UnitScale] = {
     "trillion": "trillion",
 }
 _ISO_CURRENCY = re.compile(r"[A-Z]{3}")
+# ISO 4217 active codes (20-F/6-K filers report in many of them), minus codes that are
+# also common capitalized words before or after numbers (ALL, TOP, CUP, SOS, BOB).
 _CURRENCY_CODES = frozenset(
-    "USD EUR GBP JPY CHF CAD AUD NZD CNY HKD SGD INR KRW SEK NOK DKK BRL MXN ZAR".split()
+    """AED AFN AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOV BRL BSD
+    BTN BWP BYN BZD CAD CDF CHE CHF CHW CLF CLP CNY COP COU CRC CVE CZK DJF DKK DOP DZD
+    EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR
+    IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD
+    MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO NOK NPR NZD
+    OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE
+    SRD SSP STN SVC SYP SZL THB TJS TMT TND TRY TTD TWD TZS UAH UGX USD UYU UZS VES VND
+    VUV WST XAF XCD XOF XPF YER ZAR ZMW ZWG""".split()
 )
 _CODE_BEFORE = re.compile(r"(?<![A-Za-z])([A-Z]{3})[ \t]?$")
 _CURRENCY_AFTER = re.compile(
@@ -339,6 +388,12 @@ _BOOLEAN = _Unit("boolean", display="boolean")
 _PERCENT = _Unit("percent", display="percent")
 
 
+# Evidence content of a value as a product of evidence quantities with exponents. A
+# value whose evidence cancels out (x / x, x - x, x * y / (x * y)) is a constant, so
+# constants built on it cannot pass as evidence-derived ("1 + 1 = 2" scaled to anything).
+Signature = tuple[tuple[str, Decimal], ...]
+
+
 @dataclass(frozen=True)
 class _Value:
     value: Decimal
@@ -346,6 +401,7 @@ class _Value:
     citation_ids: frozenset[str]
     unit: _Unit
     evidence_backed: bool
+    signature: Signature = ()
 
     @property
     def kind(self) -> _Kind:
@@ -464,6 +520,7 @@ def _bind_evidence(raw: Mapping[str, Any], step: int, citations: Mapping[str, Ci
         citation_ids=frozenset({citation_id}),
         unit=_evidence_unit(text, mention),
         evidence_backed=True,
+        signature=((f"q:{mention.operand_value.normalize()}", Decimal(1)),),
     )
 
 
@@ -489,6 +546,7 @@ def _operand(
             citation_ids=prior.citation_ids,
             unit=prior.unit,
             evidence_backed=prior.evidence_backed,
+            signature=prior.signature,
         )
     if keys == {"constant"}:
         constant = raw["constant"]
@@ -681,6 +739,43 @@ def _result_unit(op: str, operands: Sequence[_Value], step: int) -> _Unit:
     return _product(left, right, step) if op == "multiply" else _quotient(left, right, step)
 
 
+def _combine_signatures(left: Signature, right: Signature, sign: int) -> Signature:
+    exponents: dict[str, Decimal] = dict(left)
+    for key, exponent in right:
+        exponents[key] = exponents.get(key, Decimal(0)) + sign * exponent
+    return tuple(sorted((key, value) for key, value in exponents.items() if value))
+
+
+def _signature(op: str, operands: Sequence[_Value], value: Decimal, step: int) -> Signature:
+    """Evidence content of a step result; empty when the evidence cancels out."""
+    signatures = [operand.signature for operand in operands]
+    opaque: Signature = ((f"s:{step}", Decimal(1)),)
+    if op == "multiply":
+        return _combine_signatures(signatures[0], signatures[1], 1)
+    if op == "divide":
+        return _combine_signatures(signatures[0], signatures[1], -1)
+    if op == "exp":
+        exponent = operands[1]
+        if exponent.signature:
+            return opaque
+        return tuple((key, power * exponent.value) for key, power in signatures[0])
+    bound = [
+        signature
+        for operand, signature in zip(operands, signatures, strict=True)
+        if operand.unit.dim != "constant"
+    ]
+    same = len(set(bound)) == 1
+    if op == "percent_change":
+        return () if same else opaque
+    if op in {"add", "subtract"} or op in TABLE_OPS:
+        if same and value == 0:
+            return ()
+        if same and len(bound) == len(operands):
+            return bound[0]  # 2x or the larger of x and x: still x's evidence
+        return opaque
+    return opaque
+
+
 def _apply(op: str, values: list[Decimal], step: int) -> Decimal:
     if op in BINARY_OPS and len(values) != 2:
         raise ProgramError(f"Step #{step}: {op} takes exactly two arguments")
@@ -770,6 +865,7 @@ def run_program(arguments: Any, citations: Sequence[Citation]) -> Calculation:
             unit = _result_unit(op, operands, index)
             value = _bounded(_apply(op, [operand.value for operand in operands], index), index)
             citation_ids = frozenset().union(*(operand.citation_ids for operand in operands))
+            signature = _signature(op, operands, value, index)
             results.append(
                 _Value(
                     value=value,
@@ -778,7 +874,8 @@ def run_program(arguments: Any, citations: Sequence[Citation]) -> Calculation:
                     ),
                     citation_ids=citation_ids,
                     unit=unit,
-                    evidence_backed=True,
+                    evidence_backed=bool(signature),
+                    signature=signature,
                 )
             )
             trace.append(
@@ -789,7 +886,7 @@ def run_program(arguments: Any, citations: Sequence[Citation]) -> Calculation:
                     result=format_decimal(value),
                     kind=_public_kind(unit.kind),
                     citation_ids=sorted(citation_ids, key=lambda value: int(value[1:])),
-                    evidence_backed=True,
+                    evidence_backed=bool(signature),
                     unit=_public_unit(unit),
                 )
             )

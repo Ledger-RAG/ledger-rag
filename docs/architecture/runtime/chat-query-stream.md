@@ -74,7 +74,7 @@ The API also sends `activity` events at stage boundaries. The diagram omits them
 | 8 | Engine API | Sends sources and citations clipped to response bounds. This event is not a final answer. | None | [evidence_event](../../../services/engine/src/ledger_rag/generation/evidence.py#L58-L65), [stream](../../../services/engine/src/ledger_rag/api/app.py#L334-L383) |
 | 9-10 | RagService | Rejects unauthorized hits again, then builds a request-scoped graph state. | None durable | [generate](../../../services/engine/src/ledger_rag/orchestration/service.py#L140-L204) |
 | 11-13 | Chat graph | Offers `calculator`, `search_evidence` and enabled external tools. Rejects unknown tools and invalid arguments as tool errors. A batch that exceeds `LEDGER_MAX_TOOL_ROUNDS` (default 3) ends with empty content. `search_evidence` keeps the original principal and `as_of`. | Adds at most 12 citations | [model, tools](../../../services/engine/src/ledger_rag/orchestration/chat.py#L116-L186), [execute_tool](../../../services/engine/src/ledger_rag/generation/chat_tools.py#L27-L98); [budget tests](../../../services/engine/tests/unit/test_chat_graph.py#L215-L250), [corrective search test](../../../services/engine/tests/integration/test_resilience.py#L43-L87) |
-| 14-15 | Chat graph | Clears the draft when a marker is unknown, a paragraph lacks a marker or the text is too long. Checks each number against cited evidence or bound calculations. | None | [validation](../../../services/engine/src/ledger_rag/orchestration/chat.py#L212-L239), [validate_citations](../../../services/engine/src/ledger_rag/generation/evidence.py#L103-L119), [AnswerVerifier](../../../services/engine/src/ledger_rag/generation/verification.py#L292-L360) |
+| 14-15 | Chat graph | Clears the draft when a marker is unknown, a paragraph lacks a marker or the text is too long. Checks each number against cited evidence or bound calculations. | None | [validation](../../../services/engine/src/ledger_rag/orchestration/chat.py#L212-L239), [validate_citations](../../../services/engine/src/ledger_rag/generation/evidence.py#L103-L119), [AnswerVerifier](../../../services/engine/src/ledger_rag/generation/verification.py#L304-L372) |
 | 16 | RagService | Applies the abstention rules below. An abstention removes content, citations and calculations. | Records Prometheus timings and the abstention count | [generate](../../../services/engine/src/ledger_rag/orchestration/service.py#L228-L268), [decide](../../../services/engine/src/ledger_rag/generation/abstention.py#L42-L82), [observe](../../../services/engine/src/ledger_rag/api/app.py#L183-L188) |
 | 17 | Engine API | Sends `answer`, then `done`, and releases the slot. | None | [stream](../../../services/engine/src/ledger_rag/api/app.py#L334-L383); [stream contract test](../../../services/engine/tests/integration/test_chat_stream.py#L36-L115) |
 
@@ -87,7 +87,7 @@ Default: the validated content becomes the answer.
 |---|---|---|---|---|
 | 1 | The planner refused confidently, skipped retrieval and found no evidence | Abstain with `out_of_scope`; the graph skips the model | None | [plan node](../../../services/engine/src/ledger_rag/orchestration/chat.py#L80-L113), [decide](../../../services/engine/src/ledger_rag/generation/abstention.py#L66-L68) |
 | 2 | Validated content is empty | Add `no_validated_answer` | None | [decide](../../../services/engine/src/ledger_rag/generation/abstention.py#L70-L71) |
-| 3 | `LEDGER_VERIFICATION_MODE=enforce` (default) and a number is unsupported, or the optional verifier scores below its minimum | Add `verification_failed` | None | [_outcome](../../../services/engine/src/ledger_rag/generation/verification.py#L287-L290) |
+| 3 | `LEDGER_VERIFICATION_MODE=enforce` (default) and a number is unsupported, or the optional verifier scores below its minimum | Add `verification_failed` | None | [_outcome](../../../services/engine/src/ledger_rag/generation/verification.py#L299-L302) |
 | 4 | `LEDGER_ABSTAIN_MIN_TOP_SCORE` is set and the top score is lower or absent | Add `retrieval_score_below_threshold` | None | [decide](../../../services/engine/src/ledger_rag/generation/abstention.py#L74-L77) |
 | 5 | Content exists and citation coverage is below `LEDGER_ABSTAIN_MIN_CITATION_COVERAGE` (default 0) | Add `citation_coverage_below_threshold` | None | [decide](../../../services/engine/src/ledger_rag/generation/abstention.py#L78-L79) |
 | 6 | `LEDGER_ABSTAIN_MAX_TOOL_ERRORS` is set and tool errors exceed it | Add `tool_errors_above_threshold` | None | [decide](../../../services/engine/src/ledger_rag/generation/abstention.py#L80-L81) |
@@ -95,7 +95,7 @@ Default: the validated content becomes the answer.
 The thresholds are not calibrated ([abstention.py](../../../services/engine/src/ledger_rag/generation/abstention.py#L1-L12)).
 
 Rule 6 uses a strict comparison, so `LEDGER_ABSTAIN_MAX_TOOL_ERRORS=1` tolerates one tool error and abstains on the second.
-The setting accepts 0 ([config.py](../../../services/engine/src/ledger_rag/core/config.py#L150)). A value of 0 abstains on the first tool error ([test](../../../services/engine/tests/unit/test_verification.py#L331-L349)).
+The setting accepts 0 ([config.py](../../../services/engine/src/ledger_rag/core/config.py#L150)). A value of 0 abstains on the first tool error ([test](../../../services/engine/tests/unit/test_verification.py#L357-L375)).
 No test covers a count equal to a non-zero threshold.
 
 ## Failure behavior
@@ -110,7 +110,7 @@ No test covers a count equal to a non-zero threshold.
 | Retriever returns unauthorized evidence | Error before generation; no evidence reaches the model | [service.py](../../../services/engine/src/ledger_rag/orchestration/service.py#L97-L99), [corrective search test](../../../services/engine/tests/integration/test_chat_stream.py#L221-L269) |
 | Client disconnects | The producer task and graph are cancelled; the slot is released | [buffered_events](../../../services/engine/src/ledger_rag/api/streaming.py#L8-L33), [disconnect test](../../../services/engine/tests/integration/test_chat_stream.py#L270-L341) |
 | Planner rewrite, decision or decomposition endpoint fails | Falls back to a deterministic step and logs a fixed event; a failed sub-query search still fails retrieval | [planning fallbacks](../../ARCHITECTURE.md#query-planning) |
-| Optional groundedness verifier fails | Keeps the deterministic result and records `verifier_unavailable` | [verify_model](../../../services/engine/src/ledger_rag/generation/verification.py#L310-L360) |
+| Optional groundedness verifier fails | Keeps the deterministic result and records `verifier_unavailable` | [verify_model](../../../services/engine/src/ledger_rag/generation/verification.py#L322-L372) |
 
 Error responses and events carry sanitized text and the request ID.
 Logs carry exception class names, not prompts, documents or credentials.

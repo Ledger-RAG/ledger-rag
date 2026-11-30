@@ -33,7 +33,7 @@ from ledger_rag.core.models import (
     VerificationReason,
     VerificationStatus,
 )
-from ledger_rag.generation.program import NumberMention, extract_numbers
+from ledger_rag.generation.program import NumberMention, extract_numbers, unparsed_numbers
 from ledger_rag.orchestration.activity import ActivityCallback, activity
 
 logger = structlog.get_logger()
@@ -158,7 +158,10 @@ def check_numbers(
     by_id = {citation.id: citation for citation in citations}
     evidence: dict[str, list[_Reference]] = {
         citation.id: [
-            _Reference(mention=mention) for mention in extract_numbers(citation.quote, loose=True)
+            # A bare year ("As of December 31, 2023") is a date, never a reported amount.
+            _Reference(mention=mention)
+            for mention in extract_numbers(citation.quote, loose=True)
+            if not mention.year_like
         ]
         for citation in citations
     }
@@ -181,11 +184,20 @@ def check_numbers(
         for citation_ids, results in programs:
             if citation_ids & segment.citation_ids:
                 references.extend(results)
-        for mention in extract_numbers(segment.text, include_years=False, loose=True):
+        mentions = extract_numbers(segment.text, loose=True)
+        for mention in mentions:
+            if mention.year_like:
+                continue
             check.checked += 1
             if not any(matches(mention, reference, policy) for reference in references):
                 if len(check.unsupported) < MAX_REPORTED_NUMBERS:
                     check.unsupported.append(mention.text[:64])
+        # Digits in a layout the extractor cannot read ("87,5%", "\u20ac1.234,5") are
+        # never silently skipped: they cannot be verified, so they are unsupported.
+        for text in unparsed_numbers(segment.text, mentions):
+            check.checked += 1
+            if len(check.unsupported) < MAX_REPORTED_NUMBERS:
+                check.unsupported.append(text[:64])
     return check
 
 

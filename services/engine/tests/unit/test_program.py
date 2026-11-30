@@ -336,6 +336,41 @@ def test_constants_cannot_seed_or_offset_values(steps: list[tuple[str, list[Any]
         run_program(program(*steps), [citation()])
 
 
+@pytest.mark.parametrize(
+    "steps",
+    [
+        # x / x is 1, not evidence: 1 + 1, scaled, then applied to an amount fabricates it.
+        [
+            ("divide", [ev("USD 120 million"), ev("USD 120 million")]),
+            ("add", [{"ref": "#0"}, {"constant": 1}]),
+        ],
+        # (a / b) * (b / a) is 1 again, however it is spelled.
+        [
+            ("divide", [ev("USD 150 million"), ev("USD 120 million")]),
+            ("divide", [ev("USD 120 million"), ev("USD 150 million")]),
+            ("multiply", [{"ref": "#0"}, {"ref": "#1"}]),
+            ("add", [{"ref": "#2"}, {"constant": 1}]),
+        ],
+    ],
+)
+def test_evidence_that_cancels_out_is_not_evidence(steps: list[tuple[str, list[Any]]]) -> None:
+    with pytest.raises(ProgramError, match="evidence-bound"):
+        run_program(program(*steps), [citation()])
+
+
+def test_identity_ratio_cannot_fabricate_a_verified_amount() -> None:
+    quote = ev("$120 million")
+    steps = [
+        ("divide", [quote, quote]),
+        ("add", [{"ref": "#0"}, {"constant": 1}]),
+        ("multiply", [{"ref": "#1"}, {"constant": 4}]),
+        ("subtract", [{"ref": "#2"}, {"constant": 1}]),
+        ("multiply", [quote, {"ref": "#3"}]),
+    ]
+    with pytest.raises(ProgramError, match="evidence-bound"):
+        run_program(program(*steps), [citation("Net income was $120 million.")])
+
+
 def test_allowed_constant_roles_keep_lineage_and_kind() -> None:
     result = run_program(
         program(
