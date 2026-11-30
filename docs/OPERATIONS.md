@@ -359,6 +359,46 @@ may violate these; measure end-to-end before committing an SLO. SSE evidence
 arrival is not time-to-first-model-token or ASR/TTS latency. Set explicit upstream
 timeouts, per-tenant spending budgets, retry ceilings and overload responses.
 
+## Enterprise security, resilience & retrieval controls
+
+All new enterprise controls are configured via `LEDGER_*` environment variables in
+`services/engine/src/ledger_rag/core/config.py` and default to backward-compatible
+opt-in values:
+
+- **Token-bucket rate limiting (`security/ratelimit.py`):** Per-tenant and
+  per-principal token buckets separated by `chat`, `voice` and `admin` scopes
+  (`LEDGER_RATE_LIMIT_PER_MINUTE`, `LEDGER_RATE_LIMIT_CHAT_TENANT_PER_MINUTE`,
+  `LEDGER_RATE_LIMIT_VOICE_*`, `LEDGER_RATE_LIMIT_ADMIN_*`, `LEDGER_RATE_LIMIT_CAPACITY`).
+  `RequestMiddleware` emits `X-RateLimit-Limit`, `X-RateLimit-Remaining`,
+  `X-RateLimit-Reset` (and `Retry-After` on 429) on both 2xx and error responses.
+- **Financial-safe PII policy (`security/pii.py`):** `LEDGER_PII_MODE` (`off`,
+  `redact`, `block`), `LEDGER_PII_KINDS`, `LEDGER_PII_ALLOW_EMAIL_DOMAINS`,
+  `LEDGER_PII_SCAN_RESPONSES`. Applied at query ingress (REST, SSE, MCP, voice),
+  document ingestion (`POST /v1/documents`), and response egress while preserving
+  financial figures, percentages, CIKs, CUSIP/ISIN/SEDOL and space-separated table
+  numbers. Raw PII values are never logged or echoed.
+- **Tamper-evident audit trail (`observability/audit.py`):** Set
+  `LEDGER_AUDIT_LOG_PATH` (optional `LEDGER_AUDIT_HMAC_KEY` >= 16 bytes,
+  `LEDGER_AUDIT_FSYNC=true`) to write a SHA-256/HMAC hash-chained, `fcntl.flock`-locked
+  JSONL log (`verify_audit_file`) for `AUTH_FAILURE`, `RATE_LIMITED`, `PII_REDACTION`,
+  `QUERY` (written before SSE `answer`/`done`), `DOCUMENT_INGEST`, `ACL_CHANGE` and
+  `DOCUMENT_DELETE`. Fails closed with HTTP 500 `"Audit log unavailable"` on sink error.
+- **Failover LLM router (`generation/router.py`):** Configure
+  `LEDGER_LLM_FALLBACK_{PROVIDER,BASE_URL,API_KEY,MODEL,EXTRA_BODY}`,
+  `LEDGER_LLM_{PRIMARY,FALLBACK}_{RPM,TPM,RPD}`, and `LEDGER_LLM_BREAKER_*`. Fails
+  over only on quota exhaustion, open circuit, or retryable upstream errors; auth and
+  bad-request errors propagate immediately.
+- **Retrieval & orchestration controls:** `LEDGER_TABLE_BOOST_ENABLED` (CPU
+  table/period/scale reranker, outermost wrapper, voice-bypassed by default),
+  `LEDGER_QDRANT_ANN_STRATEGY` (`legacy`, `exact_small`, `hnsw_balanced`,
+  `hnsw_high_recall`, `scalar_int8_oversample`, `binary_oversample_rescore`), and
+  `LEDGER_CRAG_ENABLED` (chat-only bounded Corrective/Self-RAG with deadline guard;
+  voice never enters CRAG).
+- **Prometheus & Grafana (`deploy/observability/`):** Engine now emits
+  `ledger_reranker_seconds` (by `profile`) and
+  `ledger_citation_validation_failures_total` (by `reason`), matching the 27-panel
+  `dashboards/ledger-overview.json` and 16 rules in `alerts/ledger-alerts.yml`.
+
 ## Backup, restore, and cost controls
 
 * Qdrant: create collection snapshots through an authenticated admin workflow,

@@ -30,7 +30,9 @@ The first query verifies access; merely filling the form is not an auth test.
 
 Connecting/disconnecting clears the current conversations. Access tokens and
 chat state exist only in tab memory: no localStorage, sessionStorage, cookies,
-cross-tab sharing or browser analytics. Reloading clears them. Live questions
+cross-tab sharing or browser analytics (only an explicit Light or Dark theme
+choice is saved in `localStorage` inside `try/catch`; System/default writes
+nothing). Reloading clears tokens and chat state. Live questions
 and bounded conversation context are sent to the backend and its configured
 model providers; "tab-only" does not mean offline inference.
 
@@ -99,7 +101,10 @@ payloads without them still parse; the surfaces simply do not render.
 
 | Surface | Behavior |
 |---|---|
-| Calculation trace | Collapsed `<details>` per answer. Each step reads as `subtract(“USD 150 million” [C1], “USD 120 million” [C2]) = USD 30 million`. Evidence chips open the cited source and highlight the quoted span; step refs (`#0`) focus the earlier step; constants are dashed and labelled. Units, currency and scale come from the backend `unit` on each step and on the result, so a figure is never re-scaled by guesswork. The final result shows its unit and the exact backend value. |
+| Calculation audit | Collapsed `<details class="calc-trace">` per answer. Renders a tabular ledger of step, formula, bound operands, output and unit, plus the exact backend value and cited sources. Evidence chips open the cited source and highlight the quoted span; step refs (`#0`) focus the earlier step; constants are dashed and labelled. A client-side excerpt check flags any operand not matched verbatim in its returned quote (informational, not a recomputation). Units, currency and scale come from the backend `unit` on each step and on the result, so a figure is never re-scaled by guesswork. |
+| Pipeline rail | Seven-stage execution rail (`Planning`, `Retrieval`, `Reranking`, `Grading / Refining`, `Generation`, `Tools / Calculation`, `Verification`) driven strictly by received SSE activity events. Stages with no reported event on a finished turn read `not reported` (never inferred as `done` or `not used`); stopped turns read `stopped`. |
+| Evidence inspector | Splits sources into **Authorized filing evidence** and **External SEC / FRED evidence** (with a filter bar when both kinds appear; resets on turn change or hidden-citation selection). Inline `[n]` clicks highlight the active marker, flash and scroll its source card, and render an escape-aware Markdown pipe-table preview when present (declining malformed rows back to the raw excerpt). |
+| Starters & shortcuts | Five categorized preview starters, non-auto-sending live starters, UTC publication-cutoff presets (`Today (UTC)`), `Cmd/Ctrl+Enter` submit, `Shift+Enter` newline, and `Esc` to clear inspector selection without interfering with open dialogs. |
 | Verification badge | Footer pill (Verified, Unverified, Failed, Skipped) with groundedness score when present. Its disclosure lists mode, checked count, unsupported numbers and reasons; Escape or outside focus closes it. When enforce mode withheld the draft, it reports how many numbers failed (`unsupported_number_count`) without showing them. |
 | Unsupported numbers | Only for non-verified, non-abstained answers: exact mentions from `unsupported_numbers` are wrapped in `<mark>` through a remark plugin, never in links or code, with screen-reader text. |
 | Abstention | Calm notice with reasons, a "Thresholds uncalibrated" note when `calibrated` is false, and rephrasing tips. The trace is hidden because the backend clears the citations it references. |

@@ -310,7 +310,30 @@ collections without recomputing vectors.
 Before switching production traffic, verify model/query parity, ACL/date behavior,
 known retrieval fixtures and database health/indexing. Retain the prior collection
 and serving configuration for rollback. There is no distributed online replacement
-coordinator or automatic release gate in this implementation.
+coordinator in this implementation.
+
+## Document parsers, incremental builds & promotion gate
+
+- **Parsers (`services/engine/src/ledger_rag/ingestion/parsers/`):** `ParserRegistry`
+  provides dependency-free native parsers for SEC EDGAR HTML (PART/Item headings,
+  `colspan`/`rowspan`, `$`/`%` cell merging, page breaks), Markdown, CSV/TSV and plain
+  text, plus a lazy-imported **Docling** adapter (`docling.py`) for PDF/DOCX/PPTX/XLSX.
+  Unsupported formats raise `UnsupportedFormatError` and missing optional `docling`
+  raises `ParserUnavailableError` (no silent fallback). `corpus/sources.py` supports
+  `kind = "files"` manifests with explicit `published_at` and path-escape checks.
+- **Hierarchical chunking (`ingestion/hierarchical.py`):** opt-in parent-child chunker
+  preserving complete tables, section breadcrumbs, and verbatim unit/exception lines
+  (e.g. `(in millions, except per share amounts)`), with bounded output budgets and
+  ACL-rechecked `ParentChildExpander`. Requires a dedicated index identity and explicit
+  migration before replacing `v1`/`v2`/`v3`.
+- **Incremental builds & promotion gate (`corpus/promotion.py`, `corpus/cli.py`):**
+  `python -m ledger_rag.corpus diff`, `build --base serving|NAME [--promote]`, `gate`,
+  and `rollback [--to BUILD]`. Unchanged chunks reuse stored dense vectors only after
+  verifying tenant ownership, embedding/chunk identity, dimensions and finiteness;
+  ACL disagreements across chunks trigger re-write. When `[gate]` is configured in the
+  corpus spec, promotion requires a golden fixture passing NDCG@k/MRR/Recall@k floors
+  and independent tenant/ACL/`as_of` isolation checks (`gate_failed` builds are never
+  promotable or rollback targets).
 
 ## Validation and sources
 

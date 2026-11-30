@@ -410,3 +410,26 @@ recreated or deleted.
   `ledger_rag.evaluation.datasets.schema`. Point the harness at a collection
   through `LEDGER_QDRANT_COLLECTION` and `LEDGER_EMBEDDING_SPACE_ID`, using the
   embedding space id above.
+
+## Dataset integrity audit & multi-LLM benchmark matrix
+
+- **Integrity & leakage audit (`evaluation/datasets/quality.py`):** audits any
+  normalized dataset for duplicate IDs, missing gold documents/units/tables,
+  malformed numeric/yes-no answers, exact & normalized train/dev/test question or
+  document overlap, cross-dataset overlap (`cross_dataset_overlap`), cross-tenant
+  gold evidence, `eval_only` items in train splits, and invalid publication dates.
+  Includes `finqa_build`, a document-level `SecFiling` adapter, and a streaming
+  DocFinQA adapter (upstream field names & license require explicit caller config).
+- **Unified benchmark scoring (`evaluation/benchmarks/suite.py`, `golden.py`):**
+  normalizes FinQA, TAT-QA, DocFinQA and SEC-QA items, strips gold fields before
+  passing `BenchmarkQuery` to arms, computes scale/unit-aware exact & tolerant
+  numeric match, retrieval Recall/Hit/MRR/NDCG@k, citation P/R, answered-only
+  ECE/Brier/selective accuracy, abstention P/R, and cluster-bootstrap CIs.
+- **Multi-LLM benchmark matrix CLI (`python -m ledger_rag.evaluation.matrix_cli`):**
+  - `audit`: run the dataset integrity & split-leakage check.
+  - `run`: evaluate a matrix of `(provider, model, reasoning_mode, retrieval_profile)`
+    arms (`openai`, `vllm`, `anthropic`, `replay-gold`) with denominator-preserving
+    failure accounting, resumable `responses.jsonl` caching, `--allow-test` guard on
+    held-out splits, and Pareto accuracy/latency/cost leaderboards (`matrix.json`,
+    `leaderboard.md`).
+  - `score`: re-score an existing checkpoint without API calls.
