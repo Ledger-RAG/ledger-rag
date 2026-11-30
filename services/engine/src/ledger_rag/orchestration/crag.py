@@ -727,14 +727,36 @@ async def validation(state: CragState, runtime: Runtime[CragContext]) -> CragUpd
         if abstain is not None:
             span.set_attribute("rag.crag.abstain_reason", abstain)
     if context.verifier is not None and verification is not None:
-        verification = await context.verifier.verify_model(
-            verification,
-            content=content,
-            question=context.query.question,
-            citations=citations,
-            profile=context.query.profile,
-            on_activity=context.on_activity,
-        )
+        verifier = context.verifier
+        # The model check is an optional step: without time for it, abstain explicitly
+        # instead of releasing an answer the run could not finish verifying.
+        runs_model = verifier.model is not None and verification.status == "verified" and content
+        timed_out = bool(runs_model) and not _has_time(context)
+        if not timed_out:
+            try:
+                verification = await _bounded(
+                    context,
+                    verifier.verify_model(
+                        verification,
+                        content=content,
+                        question=context.query.question,
+                        citations=citations,
+                        profile=context.query.profile,
+                        on_activity=context.on_activity,
+                    ),
+                )
+            except TimeoutError:
+                # Only the run's deadline lands here (the verifier handles its own timeout
+                # and fails open); caller cancellation is a CancelledError and propagates.
+                timed_out = True
+        if timed_out:
+            return {
+                "content": "",
+                "citations": [],
+                "calculations": [],
+                "verification": verifier.check("", [], []),
+                "abstain_reason": "deadline_exceeded",
+            }
     return {
         "content": content,
         "citations": citations,

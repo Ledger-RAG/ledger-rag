@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import date
 from typing import Any
@@ -547,3 +548,123 @@ async def test_uninformative_question_consults_grader_and_deadline_abstains_befo
         ),
     )
     assert state["abstain_reason"] == "deadline_exceeded" and state["content"] == ""
+
+
+class SlowGroundedness:
+    """A groundedness model whose call outlives any deadline; records its fate."""
+
+    name = "slow"
+
+    def __init__(self) -> None:
+        self.started = False
+        self.cancelled = False
+        self.entered = asyncio.Event()
+
+    async def verify(self, *, question: str, contexts: list[str], answer: str) -> Any:
+        self.started = True
+        self.entered.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+    async def close(self) -> None:
+        pass
+
+
+async def test_overlong_final_verifier_abstains_at_the_deadline(
+    settings: Settings, principal: Principal, query: QueryRequest
+) -> None:  # E6
+    import time
+
+    model = SlowGroundedness()
+    verifier = AnswerVerifier(settings.model_copy(update={"verification_mode": "enforce"}), model)
+    started = time.monotonic()
+    state = await run_crag(
+        initial_state(query, [make_hit(REVENUE)]),
+        context(
+            FakeProvider([{"content": "Revenue was USD 120 million [C1]."}]),
+            Recorder(),
+            principal,
+            query,
+            settings,
+            verifier=verifier,
+            deadline=time.monotonic() + 0.3,
+            config=CragConfig(min_step_seconds=0.0),
+        ),
+    )
+    assert time.monotonic() - started < 5
+    assert model.started and model.cancelled
+    assert state["abstain_reason"] == "deadline_exceeded"
+    assert state["content"] == "" and state["citations"] == []
+    assert state["verification"] is not None and state["verification"].status == "skipped"
+
+
+async def test_exhausted_budget_before_validation_skips_the_model_verifier(
+    settings: Settings, principal: Principal, query: QueryRequest
+) -> None:  # E6
+    now = [100.0]
+
+    class Slowpoke(FakeProvider):
+        async def complete(
+            self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+        ) -> dict[str, Any]:
+            result = await super().complete(messages, tools)
+            now[0] = 200.0  # generation consumed the whole budget
+            return result
+
+    model = SlowGroundedness()
+    state = await run_crag(
+        initial_state(query, [make_hit(REVENUE)]),
+        context(
+            Slowpoke([{"content": "Revenue was USD 120 million [C1]."}]),
+            Recorder(),
+            principal,
+            query,
+            settings,
+            verifier=AnswerVerifier(
+                settings.model_copy(update={"verification_mode": "enforce"}), model
+            ),
+            deadline=150.0,
+            clock=lambda: now[0],
+        ),
+    )
+    assert not model.started
+    assert state["abstain_reason"] == "deadline_exceeded" and state["content"] == ""
+
+
+async def test_cancellation_during_final_verification_propagates(
+    settings: Settings, principal: Principal, query: QueryRequest
+) -> None:  # E6
+    import asyncio
+    import time
+
+    model = SlowGroundedness()
+    task = asyncio.create_task(
+        run_crag(
+            initial_state(query, [make_hit(REVENUE)]),
+            context(
+                FakeProvider([{"content": "Revenue was USD 120 million [C1]."}]),
+                Recorder(),
+                principal,
+                query,
+                settings,
+                verifier=AnswerVerifier(
+                    settings.model_copy(
+                        update={
+                            "verification_mode": "enforce",
+                            "groundedness_verifier_timeout_seconds": 20.0,
+                        }
+                    ),
+                    model,
+                ),
+                deadline=time.monotonic() + 60,
+            ),
+        )
+    )
+    await asyncio.wait_for(model.entered.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert model.cancelled
