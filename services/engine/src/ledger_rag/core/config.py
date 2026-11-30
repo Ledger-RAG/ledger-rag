@@ -41,7 +41,7 @@ def validate_service_url(endpoint: str, *, https: bool = False) -> None:
     ):
         raise ValueError("Service endpoints must be HTTP URLs without embedded credentials")
     if https and parsed.scheme != "https":
-        raise ValueError("Production reranker endpoints must use HTTPS")
+        raise ValueError("Production service endpoints must use HTTPS")
 
 
 class Settings(BaseSettings):
@@ -274,9 +274,7 @@ class Settings(BaseSettings):
                 "LEDGER_LLM_FALLBACK_BASE_URL and LEDGER_LLM_FALLBACK_MODEL are required "
                 "with LEDGER_LLM_FALLBACK_PROVIDER"
             )
-        validate_service_url(self.llm_fallback_base_url)
-        if self.environment == "production" and self.llm_fallback_base_url.startswith("http:"):
-            raise ValueError("Production LLM fallback endpoint must use HTTPS")
+        validate_service_url(self.llm_fallback_base_url, https=self.environment == "production")
         reserved = sorted(LLM_RESERVED_BODY_KEYS & set(self.llm_fallback_extra_body))
         if reserved:
             raise ValueError(f"LEDGER_LLM_FALLBACK_EXTRA_BODY cannot set {', '.join(reserved)}")

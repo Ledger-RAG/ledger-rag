@@ -25,6 +25,7 @@ from ledger_rag.generation.evidence import (
     generation_messages,
     validate_citations,
 )
+from ledger_rag.generation.router import RouterProvider
 from ledger_rag.generation.verification import (
     AnswerVerifier,
     GroundednessVerifier,
@@ -151,6 +152,8 @@ class RagService:
             not authorized(hit.chunk, principal, query) for hit in hits
         ):
             raise RuntimeError("Unauthorized generation evidence")
+        if isinstance(self.provider, RouterProvider):
+            self.provider.begin_request()  # abstained turns must not report a stale failover
         citations = citations_from_hits(hits)
         messages = generation_messages(query, citations)
         start = time.perf_counter()

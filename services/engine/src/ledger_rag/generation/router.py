@@ -69,6 +69,7 @@ class Reservation:
     """Tokens held against the TPM window until the call settles."""
 
     entry: list[float]  # [timestamp, tokens]
+    day_stamp: float | None = None  # RPD window timestamp, when RPD is limited
 
 
 class QuotaLedger:
@@ -116,7 +117,7 @@ class QuotaLedger:
         self._minute.append(entry)
         if limits.rpd:
             self._day.append(now)
-        return Reservation(entry)
+        return Reservation(entry, now if limits.rpd else None)
 
     def _tpm_wait(self, now: float, excess: float) -> float:
         """Seconds until enough of the oldest tokens leave the window to free ``excess``."""
@@ -128,7 +129,22 @@ class QuotaLedger:
         return MINUTE  # the request alone exceeds the whole window; wait for it to drain
 
     def settle(self, reservation: Reservation, tokens: int) -> None:
+        """Replace the reserved estimate with ``tokens`` (the request still counts)."""
         reservation.entry[1] = float(tokens)
+
+    def refund(self, reservation: Reservation) -> None:
+        """Drop a reservation entirely: the call never consumed provider quota."""
+        for index, entry in enumerate(self._minute):
+            if entry is reservation.entry:
+                del self._minute[index]
+                break
+        else:
+            return  # already pruned out of the window; nothing was held
+        if reservation.day_stamp is not None:
+            try:
+                self._day.remove(reservation.day_stamp)
+            except ValueError:
+                pass
 
 
 @dataclass
@@ -155,26 +171,35 @@ class CircuitBreaker:
             return "half_open"
         return "open"
 
-    def allow(self) -> bool:
-        """Admit a call (claiming the half-open probe slot) or report it blocked."""
+    def allow(self) -> tuple[bool, bool]:
+        """``(allowed, is_probe)``: admit a call (claiming the half-open probe slot).
+
+        Only the holder of the probe (``is_probe``) may pass ``is_probe=True`` back to
+        ``success``/``failure``/``release``; every other call must pass ``False`` so a
+        concurrent cancellation can never free the slot and admit a second probe.
+        """
         state = self.state
         if state == "open" or (state == "half_open" and self._probing):
-            return False
+            return False, False
         if state == "half_open":
             self._probing = True
-        return True
+            return True, True
+        return True, False
 
-    def success(self) -> None:
+    def success(self, *, is_probe: bool = False) -> None:
         self._failures = 0
         self._opened_at = None
-        self._probing = False
+        if is_probe:
+            self._probing = False
 
-    def release(self) -> None:
+    def release(self, *, is_probe: bool = False) -> None:
         """The call proved nothing about health (cancelled, or the caller's own error)."""
-        self._probing = False
+        if is_probe:
+            self._probing = False
 
-    def failure(self) -> None:
-        self._probing = False
+    def failure(self, *, is_probe: bool = False) -> None:
+        if is_probe:
+            self._probing = False
         self._failures += 1
         if self._opened_at is not None or self._failures >= self.threshold:
             self._opened_at = self.clock()
@@ -247,6 +272,10 @@ class RouterProvider:
         """Model that served the current request, else the primary's."""
         return _served.get() or self.routes[0].provider.model
 
+    def begin_request(self) -> None:
+        """Forget the model that served a previous request in this context."""
+        _served.set(None)
+
     def subscribe(self, listener: Callable[[RouterEvent], None]) -> None:
         self._listeners.append(listener)
 
@@ -280,6 +309,7 @@ class RouterProvider:
     async def complete(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
     ) -> dict[str, Any]:
+        self.begin_request()  # a failed or abstained call never reports a prior model
         wanted = estimate_tokens(messages, tools) + self._output_tokens
         last: _Failure | None = None
         for position, route in enumerate(self.routes):
@@ -288,28 +318,29 @@ class RouterProvider:
                 if last is None:
                     raise TimeoutError("LLM deadline exhausted before any provider was tried")
                 break  # too late to try another provider; report the failure we have
-            admitted = self._admit(route, wanted)
-            if isinstance(admitted, _Failure):
-                last = admitted
+            admission = self._admit(route, wanted)
+            if isinstance(admission, _Failure):
+                last = admission
                 self._emit(
                     RouterEvent(
                         "skipped",
                         route.name,
                         route.provider.model,
-                        admitted.reason,
+                        admission.reason,
                         breaker=route.breaker.state,
                         next_provider=self._next(position),
                     )
                 )
                 continue
+            admitted, probe = admission
             started = time.monotonic()
             try:
                 result = await route.provider.complete(messages, tools)
             except ProviderError as error:
                 latency = round((time.monotonic() - started) * 1000, 1)
                 if not error.retryable:
-                    route.breaker.release()
-                    route.ledger.settle(admitted, 0)
+                    route.breaker.release(is_probe=probe)
+                    route.ledger.refund(admitted)
                     self._emit(
                         RouterEvent(
                             "rejected",
@@ -321,7 +352,8 @@ class RouterProvider:
                         )
                     )
                     raise
-                route.breaker.failure()
+                route.breaker.failure(is_probe=probe)
+                route.ledger.settle(admitted, 0)  # a failed call must not pin its estimate
                 last = _Failure(
                     error.kind, "rate_limited" if error.kind == "rate_limited" else "unavailable"
                 )
@@ -338,10 +370,10 @@ class RouterProvider:
                 )
                 continue
             except BaseException:  # cancelled, deadline or a bug: says nothing about health
-                route.breaker.release()
-                route.ledger.settle(admitted, 0)
+                route.breaker.release(is_probe=probe)
+                route.ledger.refund(admitted)
                 raise
-            route.breaker.success()
+            route.breaker.success(is_probe=probe)
             route.ledger.settle(admitted, wanted - self._output_tokens + completion_tokens(result))
             latency = round((time.monotonic() - started) * 1000, 1)
             if last is not None:
@@ -366,14 +398,15 @@ class RouterProvider:
         self._emit(RouterEvent("exhausted", "", reason=last.reason))
         raise ProviderError("All configured LLM providers are unavailable", kind=last.kind)
 
-    def _admit(self, route: Route, wanted: int) -> Reservation | _Failure:
-        """A quota reservation, or why the route cannot take this request."""
-        if not route.breaker.allow():
+    def _admit(self, route: Route, wanted: int) -> tuple[Reservation, bool] | _Failure:
+        """A quota reservation and probe flag, or why the route cannot take this request."""
+        allowed, probe = route.breaker.allow()
+        if not allowed:
             return _Failure("circuit_open", "unavailable")
         try:
-            return route.ledger.reserve(wanted)
+            return route.ledger.reserve(wanted), probe
         except QuotaExceeded as exceeded:
-            route.breaker.release()
+            route.breaker.release(is_probe=probe)
             return _Failure(f"quota_exhausted:{exceeded.dimension}", "rate_limited")
 
     def _next(self, position: int) -> str:

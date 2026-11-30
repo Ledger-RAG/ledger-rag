@@ -131,22 +131,50 @@ def test_ledger_unlimited_by_default() -> None:
 def test_breaker_half_open_single_probe() -> None:
     clock = Clock()
     breaker = CircuitBreaker(2, 30.0, clock=clock)
-    assert breaker.allow()
+    assert breaker.allow() == (True, False)
     breaker.failure()
     assert breaker.state == "closed"
     breaker.failure()
-    assert breaker.state == "open" and not breaker.allow()
+    assert breaker.state == "open" and breaker.allow() == (False, False)
     clock.now += 30
     assert breaker.state == "half_open"
-    assert breaker.allow() and not breaker.allow()  # one probe only
-    breaker.failure()  # failed probe re-opens for a full window
+    assert breaker.allow() == (True, True) and breaker.allow() == (False, False)  # one probe
+    breaker.failure(is_probe=True)  # failed probe re-opens for a full window
     assert breaker.state == "open"
     clock.now += 30
-    assert breaker.allow()
-    breaker.release()  # cancelled probe: next caller may probe
-    assert breaker.allow()
-    breaker.success()
-    assert breaker.state == "closed" and breaker.allow()
+    assert breaker.allow() == (True, True)
+    breaker.release(is_probe=True)  # cancelled probe: next caller may probe
+    assert breaker.allow() == (True, True)
+    breaker.success(is_probe=True)
+    assert breaker.state == "closed" and breaker.allow() == (True, False)
+
+
+def test_non_probe_release_cannot_free_the_probe_slot() -> None:
+    clock = Clock()
+    breaker = CircuitBreaker(1, 30.0, clock=clock)
+    assert breaker.allow() == (True, False)  # admitted while closed: not a probe
+    breaker.failure()
+    assert breaker.state == "open"
+    clock.now += 30
+    assert breaker.allow() == (True, True)  # the one probe
+    breaker.release()  # a concurrent non-probe call is cancelled
+    assert breaker.allow() == (False, False)  # still exactly one probe in flight
+    breaker.failure()  # a late non-probe failure does not free it either
+    assert breaker.allow() == (False, False)
+    breaker.release(is_probe=True)
+    clock.now += 30
+    assert breaker.allow() == (True, True)
+
+
+def test_ledger_refund_removes_every_window_entry() -> None:
+    clock = Clock()
+    ledger = QuotaLedger(QuotaLimits(rpm=1, tpm=100, rpd=1), clock=clock)
+    held = ledger.reserve(60)
+    ledger.refund(held)
+    assert ledger.usage() == {"rpm": 0, "tpm": 0, "rpd": 0}
+    ledger.reserve(60)  # nothing left pinned: RPM and RPD admit again
+    ledger.refund(held)  # refunding twice or after another reservation is a no-op
+    assert ledger.usage() == {"rpm": 1, "tpm": 60, "rpd": 1}
 
 
 async def test_primary_success_never_touches_fallback() -> None:
@@ -302,6 +330,90 @@ async def test_cancellation_releases_probe_and_quota() -> None:
     assert route_.ledger.usage()["tpm"] == 0
 
 
+@pytest.mark.parametrize("kind", ["bad_request", "auth"])
+async def test_rejected_call_refunds_rpm_rpd_and_tpm(kind: str) -> None:
+    clock = Clock()
+    error = ProviderError("no", kind=kind, status=400)  # type: ignore[arg-type]
+    provider, _ = router(
+        Fake("gemini", error), Fake("qwen"), clock, primary_limits=QuotaLimits(1, 100_000, 1)
+    )
+    with pytest.raises(ProviderError):
+        await provider.complete(MESSAGES)
+    assert provider.routes[0].ledger.usage() == {"rpm": 0, "tpm": 0, "rpd": 0}
+    assert (await provider.complete(MESSAGES))["content"] == "gemini"  # quota was not burned
+
+
+async def test_cancelled_call_refunds_rpm_and_rpd() -> None:
+    class Hang(Fake):
+        async def complete(self, messages: Any, tools: Any = None) -> dict[str, Any]:
+            await asyncio.sleep(10)
+            return {}
+
+    provider, _ = router(
+        Hang("gemini"), Fake("qwen"), Clock(), primary_limits=QuotaLimits(1, 100_000, 1)
+    )
+    task = asyncio.create_task(provider.complete(MESSAGES))
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert provider.routes[0].ledger.usage() == {"rpm": 0, "tpm": 0, "rpd": 0}
+
+
+async def test_retryable_failure_does_not_pin_estimated_tokens() -> None:
+    provider, _ = router(
+        Fake("gemini", UNAVAILABLE), Fake("qwen"), Clock(),
+        primary_limits=QuotaLimits(10, 100_000, 10),
+    )  # fmt: skip
+    await provider.complete(MESSAGES)  # fails over
+    usage = provider.routes[0].ledger.usage()
+    assert usage["tpm"] == 0 and usage["rpm"] == 1  # the attempt counts, its estimate does not
+
+
+async def test_concurrent_cancellation_cannot_admit_a_second_probe() -> None:
+    clock = Clock()
+
+    class Hang(Fake):
+        async def complete(self, messages: Any, tools: Any = None) -> dict[str, Any]:
+            await asyncio.sleep(10)
+            return {}
+
+    provider, _ = router(Hang("gemini"), Fake("qwen"), clock)
+    breaker = provider.routes[0].breaker
+    assert breaker.allow() == (True, False)  # a non-probe call already in flight
+    for _ in range(2):
+        breaker.failure()
+    clock.now += 31
+    probe = asyncio.create_task(provider.complete(MESSAGES))
+    await asyncio.sleep(0.01)
+    breaker.release()  # the earlier non-probe call is cancelled
+    assert breaker.allow() == (False, False)
+    probe.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe
+    assert breaker.allow() == (True, True)
+
+
+async def test_served_model_does_not_leak_between_sequential_requests() -> None:
+    primary, fallback = Fake("gemini", UNAVAILABLE), Fake("qwen")
+    provider, _ = router(primary, fallback, Clock())
+    await provider.complete(MESSAGES)
+    assert provider.model == "qwen"
+    primary.outcomes, fallback.outcomes = [UNAVAILABLE], [UNAVAILABLE]
+    with pytest.raises(ProviderError):  # a later failed request in the same task
+        await provider.complete(MESSAGES)
+    assert provider.model == "gemini"
+    provider.routes[0].breaker.success()
+    await provider.complete(MESSAGES)
+    assert provider.model == "gemini"
+    fallback.outcomes = [{"content": "x", "tool_calls": []}]
+    primary.outcomes = [UNAVAILABLE]
+    await provider.complete(MESSAGES)
+    assert provider.model == "qwen"
+    provider.begin_request()  # an abstained turn never calls complete()
+    assert provider.model == "gemini"
+
+
 async def test_telemetry_has_no_content_and_listener_errors_are_isolated() -> None:
     primary, fallback = Fake("gemini", UNAVAILABLE), Fake("qwen")
     provider, events = router(primary, fallback, Clock())
@@ -342,6 +454,22 @@ def llm_settings(**extra: Any) -> Settings:
         llm_base_url="https://primary.test/v1",
         **extra,
     )
+
+
+def test_production_fallback_https_check_is_case_insensitive() -> None:
+    from ledger_rag.core.config import validate_service_url
+
+    with pytest.raises(ValueError, match="HTTPS"):
+        validate_service_url("HTTP://f.test/v1", https=True)
+    validate_service_url("HTTPS://f.test/v1", https=True)
+    fields: dict[str, Any] = {
+        "llm_fallback_provider": "openai",
+        "llm_fallback_model": "qwen",
+        "llm_fallback_base_url": "HTTP://f.test/v1",
+    }
+    llm_settings(**fields)  # outside production a plain-HTTP fallback is allowed
+    with pytest.raises(ValidationError, match="HTTPS"):
+        llm_settings(environment="production", **fields)
 
 
 def test_settings_validate_fallback() -> None:
