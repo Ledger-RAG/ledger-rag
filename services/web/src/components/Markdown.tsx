@@ -13,11 +13,13 @@ export const Markdown = memo(function Markdown({
   citations,
   onCitation,
   unsupported,
+  activeCitationId,
 }: {
   text: string;
   citations: Citation[];
   onCitation: (citation: Citation) => void;
   unsupported?: string[];
+  activeCitationId?: string;
 }) {
   const key = unsupported?.join("\u0000") ?? "";
   const plugins = useMemo(
@@ -48,7 +50,8 @@ export const Markdown = memo(function Markdown({
               const citation = citations.find((item) => item.id === id);
               return citation ? (
                 <button
-                  className="citation-inline"
+                  className={`citation-inline ${id === activeCitationId ? "active" : ""}`}
+                  aria-current={id === activeCitationId ? "true" : undefined}
                   onClick={() => onCitation(citation)}
                   aria-label={`View citation ${id}: ${citation.title}`}
                 >

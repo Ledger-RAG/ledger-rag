@@ -26,6 +26,8 @@ import {
   CalculationTrace,
   VerificationBadge,
 } from "./Grounding";
+import { PipelineRail } from "./PipelineRail";
+import { evidenceGroup } from "../evidence";
 const Markdown = lazy(() =>
   import("./Markdown").then((module) => ({ default: module.Markdown })),
 );
@@ -37,6 +39,7 @@ export function Response({
   onRun,
   onRetry,
   onNotice,
+  activeCitationId,
 }: {
   turn: Turn;
   onCitation: (citation: Citation, quote?: string) => void;
@@ -44,6 +47,7 @@ export function Response({
   onRun: () => void;
   onRetry: () => void;
   onNotice: (message: string) => void;
+  activeCitationId?: string;
 }) {
   const artifacts = useMemo(
     () => extractArtifacts(turn.answer?.answer ?? ""),
@@ -84,6 +88,9 @@ export function Response({
               <span className="example-badge">CURATED EXAMPLE</span>
             )}
           </div>
+          {(turn.activities.length > 0 || pending) && (
+            <PipelineRail turn={turn} />
+          )}
           {(turn.activities.length > 0 || pending) && (
             <details className="activity-trace" open={pending}>
               <summary>
@@ -174,6 +181,7 @@ export function Response({
                   text={answer.answer}
                   citations={answer.citations}
                   onCitation={onCitation}
+                  activeCitationId={activeCitationId}
                   unsupported={unsupported}
                 />
               </Suspense>
@@ -248,7 +256,7 @@ export function Response({
                 {turn.answer.citations.length} sources
               </button>
               <span
-                className={`answer-outcome ${turn.answer.abstained ? "abstained" : ""}`}
+                className={`answer-outcome ${turn.answer.abstained ? "abstained" : "grounded"}`}
               >
                 <Check size={13} />
                 {turn.demo
@@ -257,6 +265,13 @@ export function Response({
                     ? "Abstained"
                     : "References checked"}
               </span>
+              {turn.answer.citations.some(
+                (item) => evidenceGroup(item) === "external",
+              ) && (
+                <span className="evidence-tag external">
+                  External SEC / FRED
+                </span>
+              )}
               {verification && (
                 <VerificationBadge
                   verification={verification}
