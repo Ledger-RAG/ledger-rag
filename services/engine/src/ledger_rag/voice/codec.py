@@ -218,11 +218,14 @@ class WavStreamParser:
     def feed(self, chunk: bytes) -> bytes:
         if self.sample_rate is None:
             self._header.extend(chunk)
-            if len(self._header) > self.max_header_bytes:
-                raise ValueError("WAV header too large")
             payload = self._parse_header()
             if payload is None:
+                # Only an incomplete header is bounded; the first network chunk of a
+                # non-streaming server may carry the header and many kilobytes of audio.
+                if len(self._header) > self.max_header_bytes:
+                    raise ValueError("WAV header too large")
                 return b""
+            self._header = bytearray()
             chunk = payload
         block = 2 * self.channels
         data = self._carry + chunk

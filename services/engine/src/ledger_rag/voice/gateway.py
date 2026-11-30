@@ -48,8 +48,29 @@ BUSY_PROMPT = (
 FAILURE_PROMPT = (
     "I'm sorry, something went wrong on my side. I can transfer you to an agent if you'd like."
 )
+TOO_LONG_PROMPT = (
+    "That answer is too detailed to read out over the phone. Please use the chat workspace."
+)
 _CITATION = re.compile(r"\s*\[C\d+\]")
-_MARKUP = re.compile(r"[*_#`>|~]+")
+# Markdown that carries no meaning when spoken. Comparison and approximation signs do
+# carry meaning ("> 20%", "~5%"), so they become words instead of being dropped.
+_BLOCK_MARKUP = re.compile(r"(?m)^[ \t]*(?:#{1,6}|>+)[ \t]+")
+_MARKUP = re.compile(r"[*_#`|]+|~~")
+_SYMBOLS = (
+    ("\u2265", " at least "),
+    ("\u2264", " at most "),
+    (">=", " at least "),
+    ("<=", " at most "),
+    (">", " more than "),
+    ("<", " less than "),
+    ("~", " about "),
+)
+_SENTENCE_END = re.compile(r"[.!?](?=\s|$)")
+_LAST_WORD = re.compile(r"(\S+)$")
+# A period after these (or after a single letter, as in "U.S.") rarely ends a sentence.
+_ABBREVIATIONS = frozenset(
+    "inc co corp ltd llc plc vs no nos mr mrs ms dr st jr sr approx est fig dept etc".split()
+)
 # Common Whisper hallucinations on silence/noise; never worth a RAG round trip.
 _NOISE = {"you", "thank you", "thanks for watching", "thank you for watching", "uh", "um", "hmm"}
 _RECOVERABLE = (
@@ -159,17 +180,43 @@ class VoiceDependencies:
 
 
 def to_speakable(answer: Answer, max_chars: int) -> str:
-    """Strip citation markers/markup and keep at most ``max_chars`` (sentence-aligned)."""
+    """Strip citation markers/markup and keep at most ``max_chars``.
+
+    A validated sentence is never cut in half (a cut at "$12." or "did not" would speak a
+    different claim): the answer is shortened at a sentence end, or replaced by a fixed
+    phrase when not even its first sentence fits.
+    """
     if answer.abstained:
         return ABSTENTION_PROMPT
-    text = _CITATION.sub("", answer.answer)
-    text = " ".join(_MARKUP.sub(" ", text).split())
-    if len(text) > max_chars:
-        cut = text[:max_chars]
-        end = max(cut.rfind(". "), cut.rfind("? "), cut.rfind("! "), cut.rfind("."))
-        cut = cut[: end + 1] if end >= max_chars // 3 else cut.rsplit(" ", 1)[0] + "."
-        text = cut.strip()
-    return text or ABSTENTION_PROMPT
+    text = _plain(answer.answer)
+    if not text:
+        return ABSTENTION_PROMPT
+    if len(text) <= max_chars:
+        return text
+    ends = [end for end in _sentence_ends(text) if end <= max_chars]
+    return text[: ends[-1]].strip() if ends else TOO_LONG_PROMPT
+
+
+def _plain(text: str) -> str:
+    text = _BLOCK_MARKUP.sub("", _CITATION.sub("", text))
+    text = _MARKUP.sub(" ", text)
+    for symbol, words in _SYMBOLS:
+        text = text.replace(symbol, words)
+    return " ".join(text.split())
+
+
+def _sentence_ends(text: str) -> list[int]:
+    """End offsets of sentences; decimals ("12.4") and abbreviations never end one."""
+    ends = []
+    for match in _SENTENCE_END.finditer(text):
+        word = _LAST_WORD.search(text, 0, match.start())
+        token = word.group(1).rsplit(".", 1)[-1].lower() if word else ""
+        if match.group() == "." and (
+            len(token) == 1 and token.isalpha() or token in _ABBREVIATIONS
+        ):
+            continue
+        ends.append(match.end())
+    return ends
 
 
 def is_meaningful(transcript: str) -> bool:
@@ -444,6 +491,7 @@ __all__ = [
     "MarkEvent",
     "TranscriptEvent",
     "TurnMetrics",
+    "TOO_LONG_PROMPT",
     "TurnMetricsEvent",
     "VoiceDependencies",
     "VoiceEvent",

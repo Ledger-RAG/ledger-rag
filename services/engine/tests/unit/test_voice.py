@@ -32,6 +32,7 @@ from ledger_rag.voice.codec import (
 )
 from ledger_rag.voice.gateway import (
     ABSTENTION_PROMPT,
+    TOO_LONG_PROMPT,
     AnswerEvent,
     AudioEvent,
     ClearEvent,
@@ -146,6 +147,16 @@ def test_stream_parser_handles_extra_chunks_stereo_and_unknown_size() -> None:
     assert parser.feed(header + stereo[:5]) == samples_to_pcm16([200])
     assert parser.feed(stereo[5:]) == samples_to_pcm16([-200])
     assert parser.sample_rate == 24000
+
+
+def test_stream_parser_accepts_a_first_chunk_larger_than_the_header_cap() -> None:
+    # Non-streaming TTS servers return the header and a lot of audio in one chunk.
+    pcm = tone(16000, 1000)
+    assert len(pcm) > WavStreamParser.max_header_bytes
+    parser = WavStreamParser()
+    assert parser.feed(build_wav(pcm, 16000)) == pcm
+    with pytest.raises(ValueError, match="too large"):
+        WavStreamParser().feed(b"RIFF\x00\x00\x00\x00WAVE" + b"LIST" + b"\xff" * 9000)
 
 
 # --- VAD -------------------------------------------------------------------------------
@@ -396,6 +407,14 @@ def test_speakable_text_and_transcript_filter() -> None:
     assert to_speakable(answer, 50) == "Revenue was USD 120 million in 2024."
     abstained = answer.model_copy(update={"answer": ABSTENTION, "abstained": True})
     assert to_speakable(abstained, 400) == ABSTENTION_PROMPT
+    # The last "." before the limit is a decimal point: never speak "$12." as the figure.
+    decimal = answer.model_copy(
+        update={"answer": "Aurora reported total net revenue of $12.4 billion in 2024. [C1]"}
+    )
+    for limit in (40, 50, 58):
+        assert to_speakable(decimal, limit) == TOO_LONG_PROMPT
+    signs = answer.model_copy(update={"answer": "Margin was > 20% and ~5% growth. [C1]"})
+    assert to_speakable(signs, 400) == "Margin was more than 20% and about 5% growth."
     assert is_meaningful(QUESTION)
     assert not any(is_meaningful(text) for text in ["", "  ", ".", "Thank you.", "uh", "a"])
 
