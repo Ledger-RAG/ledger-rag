@@ -6,13 +6,13 @@ request deadline by ``core.retry``; other statuses fail fast and sanitized.
 
 import json
 import re
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
 from ledger_rag.core.config import Settings
 from ledger_rag.core.contracts import Provider
-from ledger_rag.core.retry import RetryPolicy, send_with_retries
+from ledger_rag.core.retry import RETRYABLE_STATUS, RetryPolicy, send_with_retries
 from ledger_rag.generation.reasoning import message_reasoning, split_reasoning
 
 
@@ -21,7 +21,42 @@ class _ReasoningOnly(ValueError):
 
 
 class ProviderError(RuntimeError):
-    """A sanitized upstream transport or protocol failure."""
+    """A sanitized upstream transport or protocol failure.
+
+    ``kind`` drives failover (``generation.router``): only ``unavailable`` (transport,
+    408/425/5xx) and ``rate_limited`` (429) may be retried on another provider.
+    ``auth``, ``bad_request`` and ``invalid_response`` never are: they would repeat
+    on the same request or hide a misconfiguration.
+    """
+
+    RETRYABLE = frozenset({"unavailable", "rate_limited"})
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: Literal[
+            "unavailable", "rate_limited", "auth", "bad_request", "invalid_response"
+        ] = "invalid_response",
+        status: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.status = status
+
+    @property
+    def retryable(self) -> bool:
+        return self.kind in self.RETRYABLE
+
+
+def _status_kind(status: int) -> Literal["unavailable", "rate_limited", "auth", "bad_request"]:
+    if status == 429:
+        return "rate_limited"
+    if status in RETRYABLE_STATUS or status >= 500:
+        return "unavailable"
+    if status in {401, 403}:
+        return "auth"
+    return "bad_request"
 
 
 def _endpoint(base: str, suffix: str) -> str:
@@ -181,9 +216,12 @@ class _HTTPProvider:
             )
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            raise ProviderError(f"LLM endpoint returned HTTP {exc.response.status_code}") from None
+            status = exc.response.status_code
+            raise ProviderError(
+                f"LLM endpoint returned HTTP {status}", kind=_status_kind(status), status=status
+            ) from None
         except httpx.HTTPError:
-            raise ProviderError("LLM endpoint transport failure") from None
+            raise ProviderError("LLM endpoint transport failure", kind="unavailable") from None
         try:
             return response.json()
         except ValueError:
@@ -386,9 +424,37 @@ class AnthropicProvider(_HTTPProvider):
             raise ProviderError("Invalid Anthropic completion response") from None
 
 
-def make_provider(settings: Settings) -> Provider:
-    if settings.provider == "extractive":
+def _single_provider(settings: Settings, kind: str) -> Provider:
+    if kind == "extractive":
         return ExtractiveProvider()
-    if settings.provider == "openai":
+    if kind == "openai":
         return OpenAIProvider(settings)
     return AnthropicProvider(settings)
+
+
+def fallback_settings(settings: Settings) -> Settings:
+    """Settings whose ``llm_*`` endpoint fields describe the failover provider.
+
+    The primary's generation controls (temperature, seed, reasoning effort) carry over
+    except for Anthropic, which cannot accept seed or reasoning effort.
+    """
+    update: dict[str, Any] = {
+        "provider": settings.llm_fallback_provider,
+        "llm_base_url": settings.llm_fallback_base_url,
+        "llm_api_key": settings.llm_fallback_api_key,
+        "llm_model": settings.llm_fallback_model,
+        "llm_extra_body": dict(settings.llm_fallback_extra_body),
+    }
+    if settings.llm_fallback_provider == "anthropic":
+        update.update(llm_seed=None, llm_reasoning_effort=None)
+    return settings.model_copy(update=update)
+
+
+def make_provider(settings: Settings) -> Provider:
+    primary = _single_provider(settings, settings.provider)
+    if not settings.llm_fallback_provider:
+        return primary
+    from ledger_rag.generation.router import make_router
+
+    fallback = _single_provider(fallback_settings(settings), settings.llm_fallback_provider)
+    return make_router(settings, primary, fallback)

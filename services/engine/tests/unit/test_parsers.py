@@ -355,7 +355,7 @@ def test_files_source_builds_documents_through_the_corpus_pipeline(tmp_path: Pat
     planned = plan(spec(), documents)
     assert planned.passed
     sections = {c.metadata.get("section") for c in planned.chunks["acme-10k"]}
-    assert "PART II > Item 7. Management’s Discussion and Analysis" in sections
+    assert sections == {"PART II"} and planned.chunks["kpi"][0].metadata["parser"] == "native"
 
     (root / "manifest.jsonl").write_text(
         '{"file":"../escape.txt","id":"x","published_at":"2025-01-01"}\n'

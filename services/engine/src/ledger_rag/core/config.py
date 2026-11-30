@@ -63,6 +63,22 @@ class Settings(BaseSettings):
     llm_api_key: SecretStr | None = None
     llm_model: str = ""
     llm_timeout_seconds: float = Field(default=20, gt=0, le=120)
+    # Optional failover provider (generation.router): used only for quota, circuit-open
+    # and retryable upstream failures of the primary, never for auth or bad requests.
+    llm_fallback_provider: Literal["", "openai", "anthropic"] = ""
+    llm_fallback_base_url: str = ""
+    llm_fallback_api_key: SecretStr | None = None
+    llm_fallback_model: str = ""
+    llm_fallback_extra_body: dict[str, Any] = Field(default_factory=dict)
+    # Local sliding-window quotas per provider; 0 means unlimited for that dimension.
+    llm_primary_rpm: int = Field(default=0, ge=0, le=1_000_000)
+    llm_primary_tpm: int = Field(default=0, ge=0, le=1_000_000_000)
+    llm_primary_rpd: int = Field(default=0, ge=0, le=100_000_000)
+    llm_fallback_rpm: int = Field(default=0, ge=0, le=1_000_000)
+    llm_fallback_tpm: int = Field(default=0, ge=0, le=1_000_000_000)
+    llm_fallback_rpd: int = Field(default=0, ge=0, le=100_000_000)
+    llm_breaker_failures: int = Field(default=5, ge=1, le=100)
+    llm_breaker_reset_seconds: float = Field(default=30, gt=0, le=3600)
     embedding_base_url: str = "https://api.openai.com/v1"
     embedding_api_key: SecretStr | None = None
     embedding_model: str = "text-embedding-3-small"
@@ -246,6 +262,27 @@ class Settings(BaseSettings):
     def mcp_token_audience(self) -> str:
         """Audience MCP tokens must carry (RFC 8707); defaults to the resource URL."""
         return self.mcp_audience or self.mcp_resource_url
+
+    @model_validator(mode="after")
+    def validate_llm_fallback(self) -> "Settings":
+        if not self.llm_fallback_provider:
+            return self
+        if self.provider == "extractive":
+            raise ValueError("An LLM fallback needs a primary LLM provider, not extractive")
+        if not self.llm_fallback_base_url or not self.llm_fallback_model:
+            raise ValueError(
+                "LEDGER_LLM_FALLBACK_BASE_URL and LEDGER_LLM_FALLBACK_MODEL are required "
+                "with LEDGER_LLM_FALLBACK_PROVIDER"
+            )
+        validate_service_url(self.llm_fallback_base_url)
+        if self.environment == "production" and self.llm_fallback_base_url.startswith("http:"):
+            raise ValueError("Production LLM fallback endpoint must use HTTPS")
+        reserved = sorted(LLM_RESERVED_BODY_KEYS & set(self.llm_fallback_extra_body))
+        if reserved:
+            raise ValueError(f"LEDGER_LLM_FALLBACK_EXTRA_BODY cannot set {', '.join(reserved)}")
+        if len(json.dumps(self.llm_fallback_extra_body)) > 4096:
+            raise ValueError("LEDGER_LLM_FALLBACK_EXTRA_BODY is limited to 4 KiB of JSON")
+        return self
 
     @model_validator(mode="after")
     def validate_grounding(self) -> "Settings":
