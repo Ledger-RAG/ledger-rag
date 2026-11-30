@@ -32,6 +32,11 @@ redactor = PiiRedactor()
         ("call 212-555-0147", "phone", "212-555-0147"),
         ("call +1 212 555 0147", "phone", "+1 212 555 0147"),
         ("call +44 20 7946 0958", "phone", "+44 20 7946 0958"),
+        ("phone 212 555 0147 ext 3", "phone", "212 555 0147"),
+        ("Fax: 212 555 0147", "phone", "212 555 0147"),
+        ("Wire to gb82west12345698765432 today", "iban", "gb82west12345698765432"),
+        ("IBAN de89 3704 0044 0532 0130 00.", "iban", "de89 3704 0044 0532 0130 00"),
+        ("IBAN De89 3704 0044 0532 0130 00.", "iban", "De89 3704 0044 0532 0130 00"),
     ],
 )
 def test_detects_each_kind(text: str, kind: str, marker: str) -> None:
@@ -159,3 +164,21 @@ def test_validators() -> None:
 def test_linear_time_on_hostile_input() -> None:
     hostile = "1 " * 200_000 + "a" * 200_000 + "@" * 1000
     assert redactor.process(hostile).counts == {}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Net sales 394 328 3654",
+        "Table: 365 817 1234 rows",
+        "Revenue was 212 555 0147 thousand",
+    ],
+)
+def test_bare_space_separated_digit_groups_are_not_phones(text: str) -> None:
+    assert redactor.process(text).counts == {}
+
+
+def test_email_allowlist_is_case_insensitive_for_the_policy_too() -> None:
+    policy = PiiPolicy(allow_email_domains=frozenset({"Apple.COM"}))
+    assert policy.allow_email_domains == frozenset({"apple.com"})
+    assert PiiRedactor(policy).process("ir@apple.com").counts == {}

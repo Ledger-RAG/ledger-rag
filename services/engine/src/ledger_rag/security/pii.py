@@ -74,6 +74,10 @@ class PiiPolicy:
     def __post_init__(self) -> None:
         # Fail at construction: a bad template would otherwise surface on the first request.
         self.placeholder.format(kind="X")
+        # Domains compare case-insensitively; store them lowercase whatever the caller passed.
+        object.__setattr__(
+            self, "allow_email_domains", frozenset(d.lower() for d in self.allow_email_domains)
+        )
 
 
 @dataclass(frozen=True)
@@ -157,6 +161,7 @@ _IBAN_LENGTHS: dict[str, int] = {
 
 
 def iban_valid(compact: str) -> bool:
+    compact = compact.upper()
     if _IBAN_LENGTHS.get(compact[:2]) != len(compact):
         return False
     rearranged = compact[4:] + compact[:4]
@@ -196,13 +201,15 @@ _SSN_BARE_RE = re.compile(rf"{_NUM_BEFORE}\d{{9}}{_NUM_AFTER}")
 _EIN_RE = re.compile(rf"{_NUM_BEFORE}(\d{{2}})-(\d{{7}}){_NUM_AFTER}")
 _ABA_RE = _SSN_BARE_RE
 _IBAN_RE = re.compile(
-    r"(?<![A-Za-z0-9])[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?(?![A-Za-z0-9])",
+    re.IGNORECASE,
 )
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,24}"
     r"(?![A-Za-z0-9\-])"
 )
-# Separators are mandatory in national numbers so plain 10-digit figures never match.
+# National numbers need separators; a bare space-separated 3/3/4 digit group additionally needs
+# a nearby phone cue (see ``_detect_phone``) because tables and figures look exactly like it.
 _PHONE_RE = re.compile(
     r"(?<![\w$.,/\-+])(?:"
     r"(?:\+?1[ .\-]?)?(?:\(\d{3}\)[ .\-]?|\d{3}[ .\-])\d{3}[ .\-]\d{4}"
@@ -212,6 +219,7 @@ _PHONE_RE = re.compile(
 
 _SSN_CUE = re.compile(r"(?:\bssn\b|social\s+security|\bss\s*#|\bsocial\s+sec\b)", re.IGNORECASE)
 _ABA_CUE = re.compile(r"(?:\baba\b|\brtn\b|routing|\btransit\s+number)", re.IGNORECASE)
+_PHONE_CUE = re.compile(r"\b(?:tel(?:ephone)?|phone|call|fax|mobile|cell)\b", re.IGNORECASE)
 _CUE_WINDOW = 40
 
 
@@ -281,7 +289,15 @@ def _detect_iban(text: str) -> list[_Span]:
 
 
 def _detect_phone(text: str) -> list[_Span]:
-    return [_Span(m.start(), m.end(), PiiKind.PHONE) for m in _PHONE_RE.finditer(text)]
+    spans = []
+    for match in _PHONE_RE.finditer(text):
+        raw = match.group()
+        # Parentheses, an international plus, dashes or dots read as a phone number; digits
+        # separated only by spaces ("394 328 3654") do so only next to a cue word.
+        formatted = any(char in raw for char in "()+-.")
+        if formatted or _has_cue(text, match.start(), _PHONE_CUE):
+            spans.append(_Span(match.start(), match.end(), PiiKind.PHONE))
+    return spans
 
 
 class PiiRedactor:

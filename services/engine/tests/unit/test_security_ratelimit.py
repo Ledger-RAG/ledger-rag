@@ -153,3 +153,35 @@ def test_default_limits_and_protocol() -> None:
 def test_decision_without_retry_after_omits_header() -> None:
     decision = RateLimitDecision(True, 5, 4, 1, None, Bucket.CHAT, "tenant")
     assert "Retry-After" not in decision.headers()
+
+
+async def test_busy_front_key_does_not_block_eviction_of_idle_full_keys() -> None:
+    clock = Clock()
+    limiter = InMemoryRateLimiter(
+        {Bucket.CHAT: BucketLimits(BucketPolicy(1, 0.001), BucketPolicy(5, 100.0))},
+        capacity=4,
+        clock=clock,
+    )
+    assert (await limiter.acquire(Bucket.CHAT, "t1", "a")).allowed
+    assert (await limiter.acquire(Bucket.CHAT, "t2", "b")).allowed
+    clock.now += 1  # both tenant keys refill; the slow principal keys stay spent
+    # The LRU front is a still-spending principal key, but idle full keys sit behind it.
+    admitted = await limiter.acquire(Bucket.CHAT, "t3", "c")
+    assert admitted.allowed
+    assert len(limiter._states) <= 4
+
+
+def test_limiter_capacity_must_hold_a_principal_and_tenant_key() -> None:
+    for capacity in (-1, 0, 1):
+        with pytest.raises(ValueError, match="at least 2"):
+            InMemoryRateLimiter(capacity=capacity)
+    InMemoryRateLimiter(capacity=2)
+
+
+def test_per_minute_burst_validation() -> None:
+    assert BucketPolicy.per_minute(60).capacity == 60
+    assert BucketPolicy.per_minute(60, burst=5).capacity == 5
+    with pytest.raises(ValueError, match="Burst"):
+        BucketPolicy.per_minute(60, burst=0)
+    with pytest.raises(ValueError, match="Burst"):
+        BucketPolicy.per_minute(60, burst=-3)

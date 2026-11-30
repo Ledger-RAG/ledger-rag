@@ -262,7 +262,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(ledger_abstentions_total[$__rate_interval])) / (sum(rate(ledger_retrieval_seconds_count[$__rate_interval])) > 0)",
+          "expr": "sum(rate(ledger_abstentions_total[$__rate_interval])) / (sum(rate(ledger_generation_seconds_count[$__rate_interval])) > 0)",
           "legendFormat": "",
           "range": true
         }

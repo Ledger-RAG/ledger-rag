@@ -6,21 +6,39 @@ An optional HMAC key keeps an attacker who can write the log but lacks the key f
 recomputing the chain; anchor the latest hash in an external WORM store to also detect tail
 truncation (``expected_head`` in ``verify_audit_chain``).
 
-Audit records are separate from debug telemetry and are shaped to make leaking content hard:
-the schema is a closed allowlist, free-text fields do not exist, and every string must be a
-short token-like identifier (no whitespace), so a prompt, document passage or credential
-cannot be recorded by accident (AGENTS.md: never log credentials, raw financial documents,
-prompts or audio). Failures to persist raise ``AuditWriteError``; there is no silent drop.
+Audit records are separate from debug telemetry and are shaped to make leaking content hard.
+This is a best-effort guard against accidental recording, not a guarantee. Enforced:
+
+- the schema is a closed allowlist with no free-text fields;
+- every string is a short identifier without whitespace or control characters;
+- ``request_id`` is a UUID or hex-and-dash identifier; ``outcome``, ``reason``, ``mode``,
+  ``bucket`` and ``scope`` are lowercase snake_case codes (``^[a-z0-9_]{1,40}$``);
+- tenant, subject, role, document id and policy decision strings must not start with a
+  well-known credential prefix (``sk-``, ``AKIA``, ``ghp_``, ``glpat-``, ``xoxb-``, ``eyJ``,
+  ``Bearer``) or match the deterministic PII detectors (SSN, email, card, IBAN, phone, ...);
+- decision keys are short snake_case names, and are rejected when any underscore-separated
+  segment is a sensitive word such as ``prompt``, ``query``, ``token``, ``secret``,
+  ``password`` or ``audio`` (``max_tokens`` and ``context_chunks`` are fine).
+
+Not enforced: a short opaque value that merely looks like an identifier can still carry
+content, so callers must pass identifiers and fixed codes only (AGENTS.md: never log
+credentials, raw financial documents, prompts or audio). Failures to persist raise
+``AuditWriteError``; there is no silent drop. ``JsonlFileAuditSink`` serializes writers with
+an exclusive ``flock`` and the logger re-reads the chain head under that lock, so several
+processes sharing one file extend a single chain, and a failed write resynchronizes the chain
+from the sink on the next record instead of forking it.
 """
 
 import asyncio
+import contextlib
+import fcntl
 import hashlib
 import hmac
 import json
 import os
 import re
 import threading
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -31,24 +49,35 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StringConstraints,
     ValidationError,
     field_validator,
 )
 
 from ledger_rag.core.models import Principal
+from ledger_rag.security.pii import PiiRedactor
 
 GENESIS_HASH = "0" * 64
 MAX_DOC_IDS = 200
 MAX_DECISIONS = 16
 # Identifiers only: no whitespace or control characters, so prose cannot be recorded.
 _TOKEN = re.compile(r"^[^\s\x00-\x1f\x7f]{1,256}$")
-_JWT_SHAPE = re.compile(r"^(?:Bearer|eyJ[\w\-]{8,}\.)")
+# Well-known credential prefixes, at the start of a value or after a non-alphanumeric.
+_SECRET_PREFIX = re.compile(r"(?<![A-Za-z0-9])(?:sk-|AKIA|ghp_|glpat-|xoxb-|eyJ|(?i:bearer))")
 _KEY = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
-_FORBIDDEN_KEYS = re.compile(
-    r"(prompt|query|question|answer|text|content|body|passage|quote|secret|token|password"
-    r"|credential|authorization|audio|transcript|api_?key)",
-    re.IGNORECASE,
-)
+_CODE_PATTERN = r"^[a-z0-9_]{1,40}$"
+_CODE = re.compile(_CODE_PATTERN)
+_REQUEST_ID_PATTERN = r"^[0-9a-fA-F][0-9a-fA-F\-]{7,63}$"
+_REQUEST_ID = re.compile(_REQUEST_ID_PATTERN)
+# Whole snake_case segments, so ``max_tokens`` and ``context_chunks`` stay allowed.
+_FORBIDDEN_SEGMENTS = frozenset(
+    {
+        "prompt", "prompts", "query", "queries", "question", "answer", "text", "content",
+        "body", "passage", "quote", "secret", "secrets", "token", "password", "passwords",
+        "credential", "credentials", "authorization", "audio", "transcript", "apikey",
+    }
+)  # fmt: skip
+_PII = PiiRedactor()
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -66,13 +95,22 @@ class AuditWriteError(RuntimeError):
     """The sink could not durably record an entry; callers must not proceed silently."""
 
 
+def _forbidden_key(key: str) -> bool:
+    segments = key.split("_")
+    if any(segment in _FORBIDDEN_SEGMENTS for segment in segments):
+        return True
+    return any(a == "api" and b == "key" for a, b in zip(segments, segments[1:], strict=False))
+
+
 def _check_token(value: str) -> str:
-    if not _TOKEN.match(value) or _JWT_SHAPE.match(value):
+    if not _TOKEN.match(value) or _SECRET_PREFIX.search(value) or _PII.count(value):
         raise ValueError("Audit values must be short identifiers, not free text or credentials")
     return value
 
 
 Token = Annotated[str, AfterValidator(_check_token)]
+Code = Annotated[str, StringConstraints(pattern=_CODE_PATTERN)]
+RequestId = Annotated[str, StringConstraints(pattern=_REQUEST_ID_PATTERN)]
 DecisionValue = str | int | bool
 
 
@@ -85,10 +123,10 @@ class AuditEntry(BaseModel):
     tenant_id: Token | None = None
     subject: Token | None = None
     roles: list[Token] = Field(default_factory=list, max_length=32)
-    request_id: Token | None = None
+    request_id: RequestId | None = None
     as_of: date | None = None
     doc_ids: list[Token] = Field(default_factory=list, max_length=MAX_DOC_IDS)
-    outcome: Token | None = None
+    outcome: Code | None = None
     citation_count: int | None = Field(default=None, ge=0)
     abstained: bool | None = None
     latency_ms: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -101,7 +139,7 @@ class AuditEntry(BaseModel):
     @classmethod
     def _decisions_are_tokens(cls, value: dict[str, DecisionValue]) -> dict[str, DecisionValue]:
         for key, item in value.items():
-            if not _KEY.match(key) or _FORBIDDEN_KEYS.search(key):
+            if not _KEY.match(key) or _forbidden_key(key):
                 raise ValueError("Audit decision keys must be short snake_case metadata names")
             if isinstance(item, str):
                 _check_token(item)
@@ -170,14 +208,43 @@ class InMemoryAuditSink:
 
 
 class JsonlFileAuditSink:
-    """Append-only JSONL file, mode 0600. ``fsync`` trades throughput for durability."""
+    """Append-only JSONL file, mode 0600. ``fsync`` trades throughput for durability.
+
+    ``exclusive()`` holds an advisory ``flock`` (reentrant within a process) so the logger can
+    read the head and append as one step even when several processes share the file."""
 
     def __init__(self, path: Path | str, *, fsync: bool = True) -> None:
         self.path = Path(path)
         self.fsync = fsync
+        self._guard = threading.RLock()
+        self._fd: int | None = None
+        self._depth = 0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         os.close(fd)
+
+    @contextlib.contextmanager
+    def exclusive(self) -> Iterator[None]:
+        with self._guard:
+            if self._depth == 0:
+                try:
+                    fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                except OSError as exc:
+                    raise AuditWriteError("Audit sink lock failed") from exc
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except OSError as exc:
+                    os.close(fd)
+                    raise AuditWriteError("Audit sink lock failed") from exc
+                self._fd = fd
+            self._depth += 1
+            try:
+                yield
+            finally:
+                self._depth -= 1
+                if self._depth == 0 and self._fd is not None:
+                    fd, self._fd = self._fd, None
+                    os.close(fd)  # closing releases the flock
 
     def head(self) -> ChainHead | None:
         last = self._last_line()
@@ -192,6 +259,14 @@ class JsonlFileAuditSink:
         return ChainHead(seq=entry.seq, entry_hash=entry.entry_hash)
 
     def _last_line(self) -> str | None:
+        try:
+            return self._read_last_line()
+        except UnicodeDecodeError as exc:
+            raise AuditWriteError("Audit file tail is not valid UTF-8; refusing to extend") from exc
+        except OSError as exc:
+            raise AuditWriteError("Audit file tail could not be read") from exc
+
+    def _read_last_line(self) -> str | None:
         size = self.path.stat().st_size
         if size == 0:
             return None
@@ -209,15 +284,13 @@ class JsonlFileAuditSink:
     def append(self, line: str) -> None:
         payload = (line + "\n").encode()
         try:
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            try:
-                written = os.write(fd, payload)
+            with self.exclusive():
+                assert self._fd is not None
+                written = os.write(self._fd, payload)
                 if written != len(payload):
                     raise OSError("Short write to audit log")
                 if self.fsync:
-                    os.fsync(fd)
-            finally:
-                os.close(fd)
+                    os.fsync(self._fd)
         except OSError as exc:
             raise AuditWriteError("Audit sink write failed") from exc
 
@@ -225,11 +298,10 @@ class JsonlFileAuditSink:
 # --- logger -----------------------------------------------------------------------------
 
 
-def _token(value: str, field: str) -> str:
-    try:
-        return _check_token(value)
-    except ValueError:
-        raise ValueError(f"Audit {field} must be a short identifier without whitespace") from None
+def _code(value: str, field: str) -> str:
+    if not _CODE.match(value):
+        raise ValueError(f"Audit {field} must be a lowercase snake_case code")
+    return value
 
 
 class AuditLogger:
@@ -248,7 +320,17 @@ class AuditLogger:
         self._hmac_key = hmac_key
         self._clock = clock
         self._lock = threading.Lock()
-        head = sink.head()
+        # Sinks that can lock across processes let us re-read the live head on every record.
+        self._exclusive: Callable[[], contextlib.AbstractContextManager[None]] | None = getattr(
+            sink, "exclusive", None
+        )
+        self._seq = 0
+        self._prev = GENESIS_HASH
+        self._sync()
+        self._stale = False
+
+    def _sync(self) -> None:
+        head = self.sink.head()
         self._seq = 0 if head is None else head.seq + 1
         self._prev = GENESIS_HASH if head is None else head.entry_hash
 
@@ -274,10 +356,16 @@ class AuditLogger:
         subject: str | None = None,
     ) -> AuditEntry:
         """Append one entry. Raises ``ValueError`` for content-shaped input and
-        ``AuditWriteError`` when the sink fails; the chain does not advance on failure."""
+        ``AuditWriteError`` when the sink fails; the next call re-reads the head from the sink."""
         if principal is not None:
             tenant_id, subject = principal.tenant_id, principal.subject
-        with self._lock:
+        with self._lock, self._exclusive() if self._exclusive else contextlib.nullcontext():
+            # After a failed append the write may or may not have landed (fsync EIO), and
+            # another process may have extended the file: trust the sink, not our counters.
+            if self._stale or self._exclusive is not None:
+                self._stale = True
+                self._sync()
+                self._stale = False
             unsigned = {
                 "seq": self._seq,
                 "timestamp": self._clock().astimezone(UTC).isoformat(timespec="milliseconds"),
@@ -308,7 +396,11 @@ class AuditLogger:
             entry = entry.model_copy(
                 update={"entry_hash": compute_entry_hash(entry, self._hmac_key)}
             )
-            self.sink.append(_canonical(entry.model_dump(mode="json")).decode())
+            try:
+                self.sink.append(_canonical(entry.model_dump(mode="json")).decode())
+            except BaseException:
+                self._stale = True
+                raise
             self._seq += 1
             self._prev = entry.entry_hash
             return entry
@@ -365,7 +457,7 @@ class AuditLogger:
             principal=principal,
             request_id=request_id,
             doc_ids=doc_ids,
-            outcome=_token(outcome, "outcome"),
+            outcome=_code(outcome, "outcome"),
             decisions=decisions,
         )
 
@@ -377,7 +469,7 @@ class AuditLogger:
             AuditEventType.AUTH_FAILURE,
             request_id=request_id,
             tenant_id=tenant_id,
-            outcome=_token(reason, "reason"),
+            outcome=_code(reason, "reason"),
         )
 
     def pii_redaction(
@@ -395,7 +487,7 @@ class AuditLogger:
             request_id=request_id,
             outcome="blocked" if blocked else "redacted",
             pii_counts=counts,
-            decisions={"pii_mode": _token(mode, "mode")},
+            decisions={"pii_mode": _code(mode, "mode")},
         )
 
     def rate_limited(
@@ -406,7 +498,7 @@ class AuditLogger:
             principal=principal,
             request_id=request_id,
             outcome="denied",
-            decisions={"bucket": _token(bucket, "bucket"), "scope": _token(scope, "scope")},
+            decisions={"bucket": _code(bucket, "bucket"), "scope": _code(scope, "scope")},
         )
 
 

@@ -45,7 +45,9 @@ class BucketPolicy:
 
     @classmethod
     def per_minute(cls, limit: int, burst: int | None = None) -> "BucketPolicy":
-        return cls(capacity=burst or limit, refill_per_second=limit / 60)
+        if burst is not None and burst < 1:
+            raise ValueError("Burst must be at least one token")
+        return cls(capacity=limit if burst is None else burst, refill_per_second=limit / 60)
 
 
 @dataclass(frozen=True)
@@ -102,6 +104,9 @@ class RateLimiter(Protocol):
     ) -> RateLimitDecision: ...
 
 
+_EVICTION_SCAN = 256
+
+
 class _State:
     __slots__ = ("tokens", "updated")
 
@@ -121,6 +126,9 @@ class InMemoryRateLimiter:
         capacity: int = 50_000,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if capacity < 2:
+            # One request can create a principal key and a tenant key at once.
+            raise ValueError("Limiter key capacity must be at least 2")
         merged = default_limits()
         merged.update(limits or {})
         self.limits = merged
@@ -209,13 +217,27 @@ class InMemoryRateLimiter:
 
     def _make_room(self, needed: int, now: float) -> bool:
         """Evict only fully refilled keys: they are indistinguishable from fresh ones, so
-        eviction can never grant extra quota. Fail closed when every key is still spending."""
-        while len(self._states) + needed > self.capacity:
-            key, state = next(iter(self._states.items()))
+        eviction can never grant extra quota. Fail closed when no key is fully refilled.
+
+        Scans from the idlest key and skips keys still spending, so one busy tenant at the
+        front of the LRU order cannot block admission while idle keys behind it are full.
+        The scan is bounded to ``_EVICTION_SCAN`` keys per call."""
+        excess = len(self._states) + needed - self.capacity
+        if excess <= 0:
+            return True
+        victims: list[tuple[str, ...]] = []
+        for scanned, (key, state) in enumerate(self._states.items()):
+            if scanned >= _EVICTION_SCAN:
+                break
             policy = self._policy_for(key)
             refilled = state.tokens + (now - state.updated) * policy.refill_per_second
-            if refilled < policy.capacity:
-                return False
+            if refilled >= policy.capacity:
+                victims.append(key)
+                if len(victims) == excess:
+                    break
+        if len(victims) < excess:
+            return False
+        for key in victims:
             del self._states[key]
         return True
 

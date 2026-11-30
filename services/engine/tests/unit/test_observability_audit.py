@@ -1,4 +1,6 @@
 import json
+import os
+import threading
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -19,6 +21,8 @@ from ledger_rag.observability.audit import (
 
 PRINCIPAL = Principal(subject="user-1", tenant_id="acme", roles=["reader"], groups=["analyst"])
 KEY = b"0123456789abcdef-test-key"
+REQ_1 = "3f2c9d1e-8a4b-4c5d-9e6f-0123456789ab"
+REQ_2 = "7b1d2c3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e"
 
 
 def fixed_clock() -> datetime:
@@ -28,7 +32,7 @@ def fixed_clock() -> datetime:
 def populate(logger: AuditLogger) -> None:
     logger.query(
         PRINCIPAL,
-        request_id="req-1",
+        request_id=REQ_1,
         as_of=date(2024, 3, 31),
         doc_ids=["aapl-10k-2023", "msft-10k-2023", "aapl-10k-2023"],
         citation_count=2,
@@ -39,8 +43,8 @@ def populate(logger: AuditLogger) -> None:
     logger.document_mutation(AuditEventType.DOCUMENT_INGEST, PRINCIPAL, doc_ids=["doc-9"])
     logger.document_mutation(AuditEventType.ACL_CHANGE, PRINCIPAL, doc_ids=["doc-9"])
     logger.document_mutation(AuditEventType.DOCUMENT_DELETE, PRINCIPAL, doc_ids=["doc-9"])
-    logger.auth_failure("invalid_token", request_id="req-2")
-    logger.pii_redaction(PRINCIPAL, {"ssn": 1, "email": 2}, mode="redact", request_id="req-1")
+    logger.auth_failure("invalid_token", request_id=REQ_2)
+    logger.pii_redaction(PRINCIPAL, {"ssn": 1, "email": 2}, mode="redact", request_id=REQ_1)
     logger.rate_limited(PRINCIPAL, bucket="chat", scope="tenant")
 
 
@@ -63,7 +67,7 @@ def test_query_entry_content_is_metadata_only() -> None:
     sink = InMemoryAuditSink()
     AuditLogger(sink, clock=fixed_clock).query(
         PRINCIPAL,
-        request_id="req-1",
+        request_id=REQ_1,
         as_of=date(2024, 3, 31),
         doc_ids=["a", "b", "a"],
         citation_count=3,
@@ -157,17 +161,55 @@ def test_hmac_chain_rejects_unkeyed_recompute() -> None:
         {"outcome": "Bearer sk-abcdefghijklmnop"},
         {"outcome": "eyJhbGciOiJSUzI1NiJ9.payload.sig"},
         {"pii_counts": {"ssn": -1}},
+        {"request_id": "req-1 with spaces"},
+        {"request_id": "not-hex-zzzz"},
+        {"outcome": "Answered"},
+        {"outcome": "x" * 41},
+        {"outcome": "has-dash"},
+        {"subject": "sk-abcdefghijklmnop"},
+        {"subject": "AKIAIOSFODNN7EXAMPLE"},
+        {"subject": "ghp_abcdefghijklmnopqrstuvwxyz0123456789"},
+        {"subject": "glpat-abcdefghijklmnopqrst"},
+        {"subject": "xoxb-1234-5678-abcdef"},
+        {"subject": "eyJhbGciOiJIUzI1NiJ9"},
+        {"subject": "jane.doe@example.com"},
+        {"subject": "078-05-1120"},
+        {"doc_ids": ["sk-abcdefghijklmnop"]},
+        {"doc_ids": ["jane.doe@example.com"]},
+        {"decisions": {"profile": "xoxb-1234-5678-abcdef"}},
+        {"decisions": {"owner": "078-05-1120"}},
+        {"decisions": {"owner": "jane@example.com"}},
+        {"decisions": {"user_query": "x"}},
+        {"decisions": {"auth_token": "x"}},
+        {"decisions": {"audio_ref": "x"}},
+        {"decisions": {"api_key_id": "x"}},
     ],
 )
 def test_content_shaped_input_is_rejected_without_echo(kwargs: dict[str, object]) -> None:
     sink = InMemoryAuditSink()
     logger = AuditLogger(sink)
     with pytest.raises(ValueError) as info:
-        logger.record(AuditEventType.QUERY, principal=PRINCIPAL, **kwargs)  # type: ignore[arg-type]
+        # A principal would override ``subject``, so identity fields are passed directly.
+        principal = None if "subject" in kwargs else PRINCIPAL
+        logger.record(AuditEventType.QUERY, principal=principal, **kwargs)  # type: ignore[arg-type]
     message = str(info.value)
-    assert "Apple" not in message and "sk-" not in message and "passage" not in message
+    for leaked in ("Apple", "sk-", "passage", "example.com", "078-05", "AKIA", "ghp_"):
+        assert leaked not in message
     assert sink.lines == []
     logger.record(AuditEventType.QUERY, principal=PRINCIPAL)  # chain did not advance wrongly
+    assert verify_audit_chain(sink.lines).valid
+
+
+def test_benign_keys_and_identifiers_are_accepted() -> None:
+    sink = InMemoryAuditSink()
+    AuditLogger(sink).record(
+        AuditEventType.QUERY,
+        principal=PRINCIPAL,
+        request_id=REQ_1,
+        doc_ids=["0000320193-23-000106", "aapl-10k-2023", "desk-1"],
+        outcome="cost_exceeds_capacity",
+        decisions={"context_chunks": 4, "max_tokens": 512, "reranked": True, "profile": "chat"},
+    )
     assert verify_audit_chain(sink.lines).valid
 
 
@@ -175,6 +217,10 @@ def test_helper_validation() -> None:
     logger = AuditLogger(InMemoryAuditSink())
     with pytest.raises(ValueError, match="reason"):
         logger.auth_failure("token was bad")
+    with pytest.raises(ValueError, match="reason"):
+        logger.auth_failure("Invalid-Token")
+    with pytest.raises(ValueError, match="mode"):
+        logger.pii_redaction(PRINCIPAL, {}, mode="Redact")
     with pytest.raises(ValueError, match="document mutation"):
         logger.document_mutation(AuditEventType.QUERY, PRINCIPAL, doc_ids=[])
 
@@ -239,6 +285,77 @@ def test_sink_failure_raises_and_does_not_advance_chain() -> None:
     logger.auth_failure("invalid_token")
     assert verify_audit_chain(sink.lines).valid
     assert json.loads(sink.lines[0])["seq"] == 0
+
+
+def test_file_sink_rejects_non_utf8_tail(tmp_path: Path) -> None:
+    path = tmp_path / "audit.jsonl"
+    path.write_bytes(b'{"seq": 0}\n\xff\xfe\x80broken\n')
+    with pytest.raises(AuditWriteError):
+        JsonlFileAuditSink(path).head()
+    with pytest.raises(AuditWriteError):
+        AuditLogger(JsonlFileAuditSink(path))
+
+
+def test_failed_fsync_resyncs_instead_of_forking_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "audit.jsonl"
+    logger = AuditLogger(JsonlFileAuditSink(path), clock=fixed_clock)
+    logger.auth_failure("invalid_token")
+    real_fsync = os.fsync
+    calls = {"n": 0}
+
+    def flaky_fsync(fd: int) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError(5, "EIO")  # the bytes were written but durability is unknown
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", flaky_fsync)
+    with pytest.raises(AuditWriteError):
+        logger.auth_failure("expired_token")
+    logger.auth_failure("revoked_token")
+    result = verify_audit_file(path)
+    assert result.valid, result.reason
+    assert result.entries == 3
+    assert result.head_hash == logger.head_hash
+
+
+def test_failed_append_resyncs_for_sinks_without_locking() -> None:
+    class LandsThenFails(InMemoryAuditSink):
+        fail = True
+
+        def append(self, line: str) -> None:
+            super().append(line)
+            if self.fail:
+                self.fail = False
+                raise AuditWriteError("ack lost")
+
+    sink = LandsThenFails()
+    logger = AuditLogger(sink)
+    with pytest.raises(AuditWriteError):
+        logger.auth_failure("invalid_token")
+    logger.auth_failure("invalid_token")
+    assert verify_audit_chain(sink.lines).valid
+    assert [json.loads(line)["seq"] for line in sink.lines] == [0, 1]
+
+
+def test_two_writers_share_one_chain(tmp_path: Path) -> None:
+    path = tmp_path / "audit.jsonl"
+    loggers = [AuditLogger(JsonlFileAuditSink(path, fsync=False)) for _ in range(2)]
+
+    def write(logger: AuditLogger) -> None:
+        for _ in range(25):
+            logger.auth_failure("invalid_token")
+
+    threads = [threading.Thread(target=write, args=(logger,)) for logger in loggers]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    result = verify_audit_file(path)
+    assert result.valid, result.reason
+    assert result.entries == 50
 
 
 async def test_async_record() -> None:
