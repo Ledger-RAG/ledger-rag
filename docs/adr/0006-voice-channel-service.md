@@ -102,7 +102,10 @@ and upgraded only after the voice regression suite passes.
    cover capacity exhaustion (`1013`), `max_message_bytes` (pre-start `1008` and
    mid-session `1009`), `max_call_seconds` (normal `1000` close), and engine
    failure parity (`401`/`403` error log and silent `1008`; `429`/`5xx`/timeout/connection
-   error speaking the fixed unavailable prompt then closing `1013`).
+   error speaking the fixed busy (`429`) or failure prompt, then closing `1013`)
+   ([EngineClient.answer](../../services/voice/src/ledger_voice/engine.py#L142-L167),
+   [_SessionWebSocket](../../services/voice/src/ledger_voice/app.py#L60-L90),
+   [session close handlers](../../services/voice/src/ledger_voice/app.py#L153-L189)).
 3. **Barge-in.** Caller speech during playback sends Twilio `clear` and cancels
    in-flight engine and TTS work, releasing session capacity. Automated tests in
    [`test_voice_app.py`](../../services/voice/tests/test_voice_app.py) assert
@@ -119,15 +122,32 @@ and upgraded only after the voice regression suite passes.
 6. **Contract.** CI checks the engine `Answer` fixtures against the voice
    client models.
 
+### Gate status (2026-12-03)
+
+| Gate | Status | Evidence |
+|---|---|---|
+| 1. Validated speech only | Passes in CI | `test_voice_pipeline.py` structural guard and speech-path tests |
+| 2. Security parity | Passes in CI | `test_voice_app.py` and `test_voice_engine.py` (signature, token, origin, bounds, engine failure close codes) |
+| 3. Barge-in | Passes in CI with fake speech services; **live call not run** | `test_voice_app.py` barge-in tests; the live check is in the runbook |
+| 4. Long sessions on Modal | **Not run** (paid) | [Voice live gates runbook](../VOICE_LIVE_GATES.md) |
+| 5. Latency | **Not run** (paid); the per-stage split also needs turn-commit and TTS first-byte instrumentation | [Voice live gates runbook](../VOICE_LIVE_GATES.md) |
+| 6. Contract | Passes in CI | `test_generated_engine_fixtures_satisfy_the_voice_contract` |
+
+CI runs these tests through the root `pytest` test paths, which include
+`services/voice/tests` ([pyproject.toml](../../pyproject.toml#L47-L53)).
+The in-process gateway therefore stays.
+
 ## Consequences and follow-ups
 
 - `services/voice` (package `ledger_voice`) with a Modal app and the `modal-voice`
   secret target carrying only the speech key, Twilio credentials, the stream-token
-  key and its engine credential. Implemented 2026-11-09: signed webhook with per-call
+  key and its engine credential. In dev, that credential is the demo token
+  ([manifest](../../config/secrets.toml#L75-L80)); no per-line principal exists yet. Implemented 2026-11-09: signed webhook with per-call
   single-use tokens, Pipecat pipeline without an LLM and a structural guard, answer
   step that owns turn detection (avoiding Pipecat's system-before-data frame race),
   INFO logging floor (Pipecat logs transcripts at DEBUG) and a Twilio simulator for
-  gate 5. Not yet exercised with live ElevenLabs, Twilio or Modal.
+  gate 5. Not yet exercised with live ElevenLabs, Twilio or Modal; the
+  [live gates runbook](../VOICE_LIVE_GATES.md) lists the paid runs and their cost.
 - [Architecture](../ARCHITECTURE.md#4-voice-lifecycle) marks the in-process
   gateway as transitional.
 - Latency follow-up that keeps the invariant: the engine validates numbers per

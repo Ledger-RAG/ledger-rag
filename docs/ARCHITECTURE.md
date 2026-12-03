@@ -330,7 +330,9 @@ interoperability and mouth-to-ear latency remain unverified.
 the engine process into a separate `ledger-voice` service. That service calls
 `/v1/query` with `profile=voice` as a per-line service principal and builds its
 media pipeline on Pipecat with no LLM service. The in-process gateway described
-here stays until that service passes the ADR's gates. The lifecycle and bounds
+here stays until that service passes the ADR's gates; the ADR records each gate's
+status, and the [live gates runbook](VOICE_LIVE_GATES.md) lists the paid runs
+that remain. The lifecycle and bounds
 below remain requirements either way.
 
 ```mermaid
@@ -371,7 +373,11 @@ Sources: [gateway](../services/engine/src/ledger_rag/voice/gateway.py),
 ## 5. Identity, secrets and operations
 
 OIDC signature/issuer/audience/expiry validation and tenant/group claims are
-implemented. Demo credentials are local-only. Postgres RLS is **not** the
+implemented. Demo credentials are dev-only: production settings refuse demo auth
+([config.py](../services/engine/src/ledger_rag/core/config.py#L471-L473)). The
+[manifest](../config/secrets.toml#L75-L80) delivers the dev demo token locally and
+to the dev `modal-voice` target, so the dev voice deployment can call a demo-mode
+engine. Postgres RLS is **not** the
 authorization system currently running; it is a future control-plane option.
 
 The optional [MCP adapter](MCP.md) exposes read-only query and evidence tools

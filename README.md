@@ -1,5 +1,7 @@
 # Ledger RAG
 
+[![CI](https://github.com/Ledger-RAG/ledger-rag/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Ledger-RAG/ledger-rag/actions/workflows/ci.yml)
+
 **Evidence-first financial-disclosure intelligence, reusable across chat and voice.**
 
 The problem: financial assistants confidently confuse reporting periods, misread
@@ -186,6 +188,7 @@ of concurrency capacity.
 - [Single-container Modal ingestion and database uploads](docs/INGESTION.md)
 - [Evaluation and experiment design](docs/EVALUATION.md)
 - [Measured validation results and remaining promotion gates](docs/VALIDATION.md)
+- [Voice live gates runbook: the paid Modal, ElevenLabs and Twilio runs](docs/VOICE_LIVE_GATES.md)
 
 Start with a modular monolith for the synchronous query path. Extract indexing,
 model serving, and voice adapters when their scaling/failure domains require it.

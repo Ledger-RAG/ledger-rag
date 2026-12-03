@@ -53,4 +53,5 @@ capacity exhaustion, `max_message_bytes`, `max_call_seconds`, and engine
 in-flight engine/TTS cancellation, task cleanup, and session capacity), and 6
 (engine `Answer` contract fixtures) using mocked engine/speech services. The
 ADR's live gates (15-minute Modal sessions, measured latency, real barge-in on a
-call) are still open.
+call) are still open; the [live gates runbook](../../docs/VOICE_LIVE_GATES.md) lists
+the paid runs, their prerequisites and expected cost.

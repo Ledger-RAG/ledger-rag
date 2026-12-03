@@ -7,7 +7,8 @@ One warm CPU container (``LEDGER_VOICE_MIN_CONTAINERS``, default 0 to avoid idle
 serves the Twilio webhook and media WebSockets; each call is one WebSocket on a
 container that accepts up to ``LEDGER_VOICE_CALLS_PER_CONTAINER`` concurrent calls.
 The function timeout exceeds the longest call. ADR 0006 gate 4 must confirm that a
-15-minute Modal WebSocket survives before real traffic. Dependencies come from the
+15-minute Modal WebSocket survives before real traffic
+(docs/VOICE_LIVE_GATES.md). Dependencies come from the
 hash-pinned ``requirements.txt`` exported from ``uv.lock`` by
 ``scripts/export_requirements.py`` (``Image.uv_sync`` does not support uv workspaces).
 """
@@ -27,6 +28,15 @@ MAX_CALL_SECONDS = 900
 REGION = os.environ.get("LEDGER_VOICE_REGION") or None
 
 
+# Per-deployment addresses that the deploying shell may set (docs/VOICE_LIVE_GATES.md):
+# non-secret, so they are baked into the image like the rest of the profile.
+DEPLOY_OVERRIDES = (
+    "LEDGER_VOICE_ENGINE_URL",
+    "LEDGER_VOICE_PUBLIC_URL",
+    "LEDGER_VOICE_ALLOWED_NUMBERS",
+)
+
+
 def _profile() -> dict[str, str]:
     """Non-secret ``LEDGER_VOICE_*`` settings of the target environment's profile."""
     name = os.environ.get("LEDGER_PROFILE") or os.environ.get("MODAL_ENVIRONMENT", "dev")
@@ -36,6 +46,7 @@ def _profile() -> dict[str, str]:
         key, sep, value = line.strip().partition("=")
         if sep and key.startswith("LEDGER_VOICE_") and not key.startswith("#"):
             values[key] = value
+    values.update({key: os.environ[key] for key in DEPLOY_OVERRIDES if os.environ.get(key)})
     return values
 
 

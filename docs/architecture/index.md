@@ -31,7 +31,7 @@ Also read [index contracts](../ARCHITECTURE.md#3-retrieval-and-index-contracts) 
 
 ## Operate the system
 
-[Operations](../OPERATIONS.md), [secrets](../SECRETS.md), [validation record](../VALIDATION.md) and [agent workflows](../AGENT_WORKFLOWS.md).
+[Operations](../OPERATIONS.md), [secrets](../SECRETS.md), [validation record](../VALIDATION.md), [voice live gates runbook](../VOICE_LIVE_GATES.md) and [agent workflows](../AGENT_WORKFLOWS.md).
 
 ## Coverage
 
