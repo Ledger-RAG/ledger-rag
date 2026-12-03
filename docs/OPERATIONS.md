@@ -469,6 +469,14 @@ scanning uses the pinned Gitleaks CLI for checkout and full history; it does not
 depend on a paid organization Action license. No image publishing/cloud
 deployment occurs automatically.
 
+On pull requests and branch pushes, a `changes` job runs the web, Python-quality
+and image jobs only when their inputs change (filters in
+[ci.yml](../.github/workflows/ci.yml)); a skipped job reports success. Secret
+scanning always runs; every push to `main` or a tag, any change to the workflow and
+a failed change detection run every job. Require the `ci-ok` check, which fails if
+any job failed or was cancelled: a skipped matrix job reports only `quality`, so a
+required `quality (3.11)` check would wait forever.
+
 Container tags and manifest digests were checked against their registries on
 2026-10-31: uv 0.13.6, Python 3.11.14, Qdrant 1.20.0, Collector 0.164.0, Prometheus 3.15.1, Grafana 13.3.0, Loki 3.7.9,
 Tempo **2.10.10**, Gitleaks 8.30.1. Tempo 2 is intentional for the lightweight
