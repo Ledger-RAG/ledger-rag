@@ -8,7 +8,77 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  # Decides which jobs this change needs. Job-level `if` (not workflow `paths`) lets a
+  # skipped job report success instead of leaving a check pending; require `ci-ok`
+  # (below), since a skipped matrix job reports no per-version checks. Pushes to main
+  # and tags run everything, and a failed detection runs everything (fail open).
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      web: ${{ steps.filter.outputs.web }}
+      quality: ${{ steps.filter.outputs.quality }}
+      image: ${{ steps.filter.outputs.image }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            workflow: &workflow
+              - .github/workflows/ci.yml
+            engine: &engine
+              - pyproject.toml
+              - uv.lock
+              - services/engine/pyproject.toml
+              - services/engine/src/**
+            web:
+              - *workflow
+              - services/web/**
+              - contracts/**
+              # docker compose --profile chat config
+              - compose.yaml
+              # test:live starts the engine on the seed data
+              - *engine
+              - data/examples.jsonl
+            quality:
+              - *workflow
+              - '**/*.py'
+              - '**/pyproject.toml'
+              - uv.lock
+              - services/engine/**
+              - services/voice/**
+              - tools/ledgerctl/**
+              - compute/**
+              - scripts/**
+              - contracts/**
+              # dump_contract_fixtures.py --check compares the web fixtures
+              - services/web/src/fixtures/**
+              # tests read the seed, eval and config data
+              - data/**
+              - config/**
+              # check_agent_skills.py: skills, agent guidance and the links they hold
+              - .agents/**
+              - .claude/skills/**
+              - .mcp.json
+              - AGENTS.md
+              - CLAUDE.md
+              - docs/AGENT_WORKFLOWS.md
+              - docs/research/**
+              - deleted|renamed: '**'
+            image:
+              - *workflow
+              - *engine
+              - services/engine/Dockerfile
+              - .dockerignore
+              - services/voice/pyproject.toml
+              - tools/ledgerctl/pyproject.toml
+              - compose.yaml
   web:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))) || needs.changes.outputs.web == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -35,6 +105,8 @@ jobs:
       - run: docker build -t ledger-workspace:ci services/web
       - run: docker compose --profile chat config --quiet
   quality:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))) || needs.changes.outputs.quality == 'true') }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -61,6 +133,8 @@ jobs:
       - run: uv run --frozen python scripts/export_requirements.py --check
       - run: uv build --all-packages --no-sources
   image:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))) || needs.changes.outputs.image == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -72,6 +146,7 @@ jobs:
           push: false
           tags: ledger-engine:ci
       - run: docker compose config --quiet
+  # Always runs: a credential can be committed in any file, so every change is an input.
   secrets:
     runs-on: ubuntu-latest
     steps:
@@ -82,3 +157,15 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git /repo --redact
           docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f dir /repo --redact
+  # The one check to require: a skipped matrix job reports only `quality`, never
+  # `quality (3.11)`, so per-version checks would wait forever on a skipped run.
+  ci-ok:
+    if: ${{ always() }}
+    needs: [changes, web, quality, image, secrets]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "needs: $RESULTS"
+          case " $RESULTS " in *" failure "*|*" cancelled "*) exit 1 ;; esac
