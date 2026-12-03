@@ -107,7 +107,8 @@ class EngineAnswerProcessor(UserTurnProcessor):
             if reply.close_code is not None and self._on_close is not None:
                 await self._on_close(reply.close_code)
         finally:
-            self._task = None
+            if self._task is asyncio.current_task():
+                self._task = None
 
     async def _cancel_answer(self) -> None:
         if self._task is not None and not self._task.done():

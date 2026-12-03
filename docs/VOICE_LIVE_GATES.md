@@ -62,17 +62,25 @@ Stop it (Ctrl+C) as soon as the runs finish.
 
 ```bash
 ledgerctl push dev --target modal-voice      # adds LEDGER_VOICE_ENGINE_TOKEN to the secret
-LEDGER_VOICE_ENGINE_URL=https://<name>.trycloudflare.com \
-LEDGER_VOICE_PUBLIC_URL=https://<workspace>-dev--ledger-voice-serve.modal.run \
-LEDGER_VOICE_ALLOWED_NUMBERS=+1XXXXXXXXXX \
+LEDGER_DEPLOY_VOICE_ENGINE_URL=https://<name>.trycloudflare.com \
+LEDGER_DEPLOY_VOICE_PUBLIC_URL=https://<workspace>-dev--ledger-voice-serve.modal.run \
+LEDGER_DEPLOY_VOICE_ALLOWED_NUMBERS=+1XXXXXXXXXX \
+LEDGER_DEPLOY_VOICE_IDLE_TIMEOUT_SECONDS=960 \
   ledgerctl modal -- deploy services/voice/modal_app.py
-curl -fsS https://<workspace>-dev--ledger-voice-serve.modal.run/health
+curl -fsS https://<workspace>-dev--ledger-voice-serve.modal.run/health/ready
 ```
 
 `modal deploy` prints the endpoint URL. If it differs from the `PUBLIC_URL` you guessed,
 deploy again with the printed one: Twilio signs requests against that exact URL.
-The three variables are the only deploy-time overrides `modal_app.py` accepts
-(`DEPLOY_OVERRIDES`); secrets come only from the `ledger-voice` Modal Secret.
+These four `LEDGER_DEPLOY_VOICE_*` variables are the only deploy-time overrides
+`modal_app.py` accepts (`DEPLOY_OVERRIDES`). They use their own prefix because
+`ledgerctl` replaces any `LEDGER_VOICE_*` value from the shell with the profile's.
+Secrets come only from the `ledger-voice` Modal Secret.
+
+The idle timeout matters for gate 4: by default the service hangs up after 120 s
+without caller speech, transcripts or bot speech (`LEDGER_VOICE_IDLE_TIMEOUT_SECONDS`).
+The gate-4 simulator streams silence after one question, so the deployment raises the
+idle timeout above the 900 s call limit. Redeploy without that variable after the runs.
 
 ## 3. Gate 4: a 15-minute session survives on Modal
 
@@ -91,8 +99,8 @@ ledgerctl modal -- app logs ledger-voice    # in another terminal, during the ru
 Pass when all hold:
 
 - the simulator reports a reply (`end_of_audio_to_first_reply_ms` is not null) and
-  `server_closed_early_with` is the service's normal close, after roughly 900 s of
-  wall time (`time` shows about 15 minutes, not less);
+  `server_closed_early_with` is `1000` (the call-duration limit's normal close), after
+  roughly 900 s of wall time (`time` shows about 15 minutes, not less);
 - the logs show `voice_session_closed` with `seconds` of about 900 and no
   `voice_session_failed`.
 
@@ -111,12 +119,14 @@ for i in 1 2 3 4 5; do
     say -o /tmp/q.wav --data-format=LEI16@8000 "$q"
     ledgerctl run -- uv run --package ledger-voice ledger-voice-sim /tmp/q.wav \
       --url wss://<workspace>-dev--ledger-voice-serve.modal.run/twilio/media --wait 8 \
-      --output /tmp/reply.wav | tee -a /tmp/gate5-sim.jsonl
+      --output /tmp/reply.wav | tee -a /tmp/gate5-sim.log
   done
 done
 ```
 
-That is 20 samples. Report p50 and p95 of `end_of_audio_to_first_reply_ms`, and the
+That is 20 samples. Each run prints a JSON object followed by a `reply audio:` line,
+so take `end_of_audio_to_first_reply_ms` from each object in `/tmp/gate5-sim.log`.
+Report its p50 and p95, and the
 p50 and p95 of `engine_ms` from the `voice_turn` log lines, with the sample counts.
 
 Real phone call (Twilio transport and real barge-in): point the trial number's
@@ -139,7 +149,8 @@ ledgerctl modal -- app stop ledger-voice
 ```
 
 `min_containers` is 0, so an idle deployment costs nothing, but stopping the app also
-closes the public webhook.
+closes the public webhook. Before any later real traffic, redeploy without
+`LEDGER_DEPLOY_VOICE_IDLE_TIMEOUT_SECONDS` so the 120 s idle hang-up applies again.
 
 ## Results
 

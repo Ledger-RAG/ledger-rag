@@ -475,7 +475,9 @@ and image jobs only when their inputs change (filters in
 scanning always runs; every push to `main` or a tag, any change to the workflow and
 a failed change detection run every job. Require the `ci-ok` check, which fails if
 any job failed or was cancelled: a skipped matrix job reports only `quality`, so a
-required `quality (3.11)` check would wait forever.
+required `quality (3.11)` check would wait forever. Each `quality` matrix job fails
+after 30 minutes, so a hung test cannot idle for hours
+([timeout](../.github/workflows/ci.yml#L108-L110)).
 
 Container tags and manifest digests were checked against their registries on
 2026-10-31: uv 0.13.6, Python 3.11.14, Qdrant 1.20.0, Collector 0.164.0, Prometheus 3.15.1, Grafana 13.3.0, Loki 3.7.9,

@@ -175,7 +175,7 @@ async def run_pipecat_session(
             audio_out_sample_rate=TELEPHONY_SAMPLE_RATE,
             enable_metrics=True,
         ),
-        idle_timeout_secs=120,
+        idle_timeout_secs=settings.idle_timeout_seconds,
     )
     worker_ref.append(worker)
 

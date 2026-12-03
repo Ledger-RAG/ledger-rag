@@ -28,13 +28,10 @@ MAX_CALL_SECONDS = 900
 REGION = os.environ.get("LEDGER_VOICE_REGION") or None
 
 
-# Per-deployment addresses that the deploying shell may set (docs/VOICE_LIVE_GATES.md):
-# non-secret, so they are baked into the image like the rest of the profile.
-DEPLOY_OVERRIDES = (
-    "LEDGER_VOICE_ENGINE_URL",
-    "LEDGER_VOICE_PUBLIC_URL",
-    "LEDGER_VOICE_ALLOWED_NUMBERS",
-)
+# Per-deployment values the deploying shell may set as LEDGER_DEPLOY_VOICE_<NAME>
+# (docs/VOICE_LIVE_GATES.md). A separate prefix, because `ledgerctl` overwrites
+# LEDGER_VOICE_* from the profile. Non-secret, so baked into the image like the profile.
+DEPLOY_OVERRIDES = ("ENGINE_URL", "PUBLIC_URL", "ALLOWED_NUMBERS", "IDLE_TIMEOUT_SECONDS")
 
 
 def _profile() -> dict[str, str]:
@@ -46,7 +43,9 @@ def _profile() -> dict[str, str]:
         key, sep, value = line.strip().partition("=")
         if sep and key.startswith("LEDGER_VOICE_") and not key.startswith("#"):
             values[key] = value
-    values.update({key: os.environ[key] for key in DEPLOY_OVERRIDES if os.environ.get(key)})
+    for name in DEPLOY_OVERRIDES:
+        if value := os.environ.get(f"LEDGER_DEPLOY_VOICE_{name}"):
+            values[f"LEDGER_VOICE_{name}"] = value
     return values
 
 

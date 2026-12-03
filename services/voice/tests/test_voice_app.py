@@ -313,17 +313,30 @@ def _send_twilio_audio(ws: Any, stream_sid: str, *, tone_ms: int, silence_ms: in
         send_pcm(np.zeros(8000 * silence_ms // 1000, dtype=np.int16))
 
 
+class _CallsFinished:
+    """Counts finished calls; each ``wait`` consumes one, so a later call never sees
+    an earlier call's completion."""
+
+    def __init__(self) -> None:
+        self._done = threading.Semaphore(0)
+
+    def set(self) -> None:
+        self._done.release()
+
+    def wait(self, timeout: float) -> bool:
+        return self._done.acquire(timeout=timeout)
+
+
 def _tracked_session() -> tuple[
     Callable[[Any, StreamStart, VoiceRuntime], Any],
     list[list[str]],
-    threading.Event,
+    _CallsFinished,
 ]:
     """Wrap ``run_pipecat_session`` to record any tasks left running after a call."""
     leaked: list[list[str]] = []
-    finished = threading.Event()
+    finished = _CallsFinished()
 
     async def runner(ws: Any, start: StreamStart, runtime: VoiceRuntime) -> None:
-        finished.clear()
         before = set(asyncio.all_tasks())
         try:
             await run_pipecat_session(ws, start, runtime)

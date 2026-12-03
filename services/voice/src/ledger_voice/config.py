@@ -46,6 +46,8 @@ class VoiceSettings(BaseSettings):
     # Bounds.
     max_calls: int = Field(default=16, ge=1, le=1000)
     max_call_seconds: int = Field(default=900, ge=30, le=7200)
+    # Hang up after this long without caller speech, transcripts or bot speech.
+    idle_timeout_seconds: int = Field(default=120, ge=10, le=7200)
     max_transcript_chars: int = Field(default=600, ge=20, le=4000)
     max_spoken_chars: int = Field(default=400, ge=40, le=4000)
     max_message_bytes: int = Field(default=65_536, ge=1024, le=1_048_576)

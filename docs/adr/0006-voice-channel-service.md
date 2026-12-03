@@ -115,6 +115,13 @@ and upgraded only after the voice regression suite passes.
 4. **Long sessions on Modal.** A 15-minute WebSocket session survives with the
    function timeout above the session limit. Modal's documentation pages checked
    on 2026-11-09 state no WebSocket duration or idle limit, so this is measured.
+   The service itself hangs up after `LEDGER_VOICE_IDLE_TIMEOUT_SECONDS` (default
+   120 s) without caller speech, transcripts or bot speech
+   ([idle_timeout_seconds](../../services/voice/src/ledger_voice/config.py#L49-L50),
+   [pipeline worker](../../services/voice/src/ledger_voice/app.py#L171-L179)). The
+   gate-4 deployment raises it above the call limit through
+   `LEDGER_DEPLOY_VOICE_IDLE_TIMEOUT_SECONDS`
+   ([DEPLOY_OVERRIDES](../../services/voice/modal_app.py#L31-L49)).
 5. **Latency.** End-of-speech to first audio byte sent to Twilio is measured per
    stage (turn commit, engine, TTS first byte, transport) on recorded 8 kHz
    financial questions, reported as p50/p95 with sample counts. The engine hop
