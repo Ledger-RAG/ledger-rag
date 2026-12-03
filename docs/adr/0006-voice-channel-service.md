@@ -98,8 +98,17 @@ and upgraded only after the voice regression suite passes.
    ([_authenticate](../../services/engine/src/ledger_rag/voice/transport.py#L103-L144),
    [audit-outage test](../../services/engine/tests/integration/test_enterprise_wiring.py#L598-L616)).
    The engine applies the same role-before-quota order to `POST /v1/query`.
+   Automated tests in [`services/voice/tests`](../../services/voice/tests/) now
+   cover capacity exhaustion (`1013`), `max_message_bytes` (pre-start `1008` and
+   mid-session `1009`), `max_call_seconds` (normal `1000` close), and engine
+   failure parity (`401`/`403` error log and silent `1008`; `429`/`5xx`/timeout/connection
+   error speaking the fixed unavailable prompt then closing `1013`).
 3. **Barge-in.** Caller speech during playback sends Twilio `clear` and cancels
-   in-flight engine and TTS work, releasing session capacity.
+   in-flight engine and TTS work, releasing session capacity. Automated tests in
+   [`test_voice_app.py`](../../services/voice/tests/test_voice_app.py) assert
+   `clear`, cancellation of both in-flight engine and TTS work, zero leaked
+   tasks, and restored `max_calls` capacity with fake speech services; live
+   barge-in on a real call with Twilio and ElevenLabs remains open.
 4. **Long sessions on Modal.** A 15-minute WebSocket session survives with the
    function timeout above the session limit. Modal's documentation pages checked
    on 2026-11-09 state no WebSocket duration or idle limit, so this is measured.

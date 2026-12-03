@@ -88,6 +88,44 @@ async def test_engine_client_contract_and_failure_mapping() -> None:
     await client.close()
 
 
+@pytest.mark.parametrize("status_code", [401, 403])
+async def test_engine_auth_failures_never_speak_and_request_1008_close(status_code: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, text="invalid bearer secret")
+
+    client = EngineClient(settings(), httpx.MockTransport(handler))
+    reply = await client.answer("What was revenue?")
+    assert (reply.text, reply.outcome, reply.close_code) == ("", "unauthorized", 1008)
+    await client.close()
+
+
+@pytest.mark.parametrize(
+    ("outcome_source", "expected_text", "expected_outcome"),
+    [
+        (httpx.Response(429, text="quota exhausted detail"), BUSY_PROMPT, "busy"),
+        (httpx.Response(500, text="audit log down detail"), FAILURE_PROMPT, "failed"),
+        (httpx.Response(503, text="upstream outage detail"), FAILURE_PROMPT, "failed"),
+        (httpx.ReadTimeout("engine timed out"), FAILURE_PROMPT, "failed"),
+        (httpx.ConnectError("connection refused: secret-host"), FAILURE_PROMPT, "failed"),
+    ],
+)
+async def test_engine_unavailable_failures_speak_fixed_phrase_and_request_1013_close(
+    outcome_source: httpx.Response | Exception,
+    expected_text: str,
+    expected_outcome: str,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if isinstance(outcome_source, Exception):
+            raise outcome_source
+        return outcome_source
+
+    client = EngineClient(settings(), httpx.MockTransport(handler))
+    reply = await client.answer("What was revenue?")
+    assert (reply.text, reply.outcome, reply.close_code) == (expected_text, expected_outcome, 1013)
+    assert "detail" not in reply.text and "secret-host" not in reply.text
+    await client.close()
+
+
 async def test_engine_transport_errors_become_a_fixed_phrase() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused: secret-host")

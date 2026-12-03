@@ -185,3 +185,52 @@ def test_answer_step_keeps_the_turn_processor_lifecycle_hooks() -> None:
     # Shadowing these would break turn-controller shutdown on cancel/end.
     for name in ("_cancel", "_stop", "_stop_controllers", "_cleanup"):
         assert getattr(EngineAnswerProcessor, name) is getattr(UserTurnProcessor, name), name
+
+
+async def test_answer_step_suppresses_speech_on_auth_close_and_forwards_unavailable_close() -> None:
+    class CloseEngine:
+        def __init__(self, reply: Reply) -> None:
+            self._reply = reply
+
+        async def answer(self, _transcript: str) -> Reply:
+            return self._reply
+
+    closed: list[int] = []
+
+    async def on_close(code: int) -> None:
+        closed.append(code)
+
+    auth_proc = EngineAnswerProcessor(
+        CloseEngine(Reply("", "unauthorized", 1.0, close_code=1008)),
+        on_close=on_close,
+        user_turn_strategies=ExternalUserTurnStrategies(),
+    )
+    down, _ = await run_test(
+        auth_proc,
+        frames_to_send=[
+            ProposedUserStartedSpeakingFrame(),
+            transcription("What was revenue in 2024?"),
+            ProposedUserStoppedSpeakingFrame(),
+            SleepFrame(sleep=0.4),
+        ],
+    )
+    assert not any(isinstance(frame, TTSSpeakFrame) for frame in down)
+    assert closed == [1008]
+
+    closed.clear()
+    unavail_proc = EngineAnswerProcessor(
+        CloseEngine(Reply("Unavailable.", "failed", 1.0, close_code=1013)),
+        on_close=on_close,
+        user_turn_strategies=ExternalUserTurnStrategies(),
+    )
+    down, _ = await run_test(
+        unavail_proc,
+        frames_to_send=[
+            ProposedUserStartedSpeakingFrame(),
+            transcription("What was revenue in 2024?"),
+            ProposedUserStoppedSpeakingFrame(),
+            SleepFrame(sleep=0.4),
+        ],
+    )
+    assert [f.text for f in down if isinstance(f, TTSSpeakFrame)] == ["Unavailable."]
+    assert closed == [1013]
