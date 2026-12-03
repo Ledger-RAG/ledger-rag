@@ -86,6 +86,24 @@ the corpus pipeline produces its cached summaries
 Development seed loading uses the same profile and fails startup under v3
 ([seed load](../services/engine/src/ledger_rag/api/app.py#L153-L171)).
 
+### Module boundaries
+
+Three import-linter contracts guard the module graph, with indirect imports
+included:
+
+- **Adapters stay at the edge.** Core, retrieval, ingestion, generation,
+  orchestration, planning, reasoning, external, corpus, evaluation and training
+  modules never import the `api`, `mcp_adapter` or `voice` adapters.
+- **Offline code stays out of the serving path.** The API, MCP and voice
+  adapters plus core serving modules never import `evaluation`, `training` or
+  `corpus` code.
+- **Compute jobs never import the HTTP layer.** Modal jobs in `compute` never
+  import `api`, `mcp_adapter` or `voice`.
+
+CI enforces these rules in the quality job with import-linter
+(`uv run --frozen lint-imports`); the contracts live in `[tool.importlinter]`
+in [pyproject.toml](../pyproject.toml).
+
 ## 2. Query execution and evidence boundary
 
 ```mermaid
