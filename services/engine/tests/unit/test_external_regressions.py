@@ -285,7 +285,9 @@ async def test_shutdown_awaits_orphan_already_draining_outside_coalescing_map() 
     )
     shutdown = None
     try:
-        await asyncio.wait_for(closing.wait(), 0.2)
+        await asyncio.wait_for(
+            closing.wait(), 5.0
+        )  # a wall-clock bound only; loaded CI runners are slow
         assert not data.sec.http._inflight and data.sec.http._tasks
         shutdown = asyncio.create_task(data.aclose())
         await asyncio.sleep(0.01)

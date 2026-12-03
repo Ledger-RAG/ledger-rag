@@ -118,8 +118,13 @@ test("live SSE carries history, citations, actual run metadata and no secret per
   await expect(
     context.getByText("browser-contract-test", { exact: true }),
   ).toBeVisible();
-  await expect(context.getByText("12 ms", { exact: true })).toBeVisible();
-  await expect(context.getByText("80 ms", { exact: true })).toBeVisible();
+  // Match each value by its label: the measured browser round trip can equal either.
+  const metric = (label: string) =>
+    context
+      .locator("dt", { hasText: label })
+      .locator("xpath=following-sibling::dd[1]");
+  await expect(metric("Retrieval")).toHaveText("12 ms");
+  await expect(metric("Generation + tools")).toHaveText("80 ms");
   if (isMobile)
     await page
       .getByRole("button", { name: "Close Research context", exact: true })
