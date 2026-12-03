@@ -313,6 +313,9 @@ def _send_twilio_audio(ws: Any, stream_sid: str, *, tone_ms: int, silence_ms: in
         send_pcm(np.zeros(8000 * silence_ms // 1000, dtype=np.int16))
 
 
+_PORTAL_TASK = "anyio.from_thread.BlockingPortal."
+
+
 class _CallsFinished:
     """Counts finished calls; each ``wait`` consumes one, so a later call never sees
     an earlier call's completion."""
@@ -342,7 +345,12 @@ def _tracked_session() -> tuple[
             await run_pipecat_session(ws, start, runtime)
         finally:
             await asyncio.sleep(0)
-            after = {task.get_name() for task in asyncio.all_tasks() - before if not task.done()}
+            after = {
+                task.get_name()
+                for task in asyncio.all_tasks() - before
+                # TestClient's own calls from the client thread run as portal tasks.
+                if not task.done() and not task.get_name().startswith(_PORTAL_TASK)
+            }
             leaked.append(sorted(after))
             finished.set()
 

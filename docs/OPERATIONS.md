@@ -460,7 +460,8 @@ shared limiter explicit follow-up infrastructure, not assumed features.
 
 ## CI and verified baseline
 
-CI runs locked `uv sync`, Ruff, strict mypy, pytest on Python 3.11–3.13, package
+CI runs locked `uv sync`, Ruff, strict mypy, import-linter module boundary contracts
+(once, on Python 3.12; [ci.yml](../.github/workflows/ci.yml#L133-L135)), pytest on Python 3.11–3.13, package
 build, a threshold-gated synthetic evaluation (`ledger_rag.evaluation.harness --smoke`),
 image build and Compose schema validation. Synthetic smoke gates are not an
 independent real-world quality benchmark. The production Docker image
@@ -477,7 +478,7 @@ a failed change detection run every job. Require the `ci-ok` check, which fails 
 any job failed or was cancelled: a skipped matrix job reports only `quality`, so a
 required `quality (3.11)` check would wait forever. Each `quality` matrix job fails
 after 30 minutes, so a hung test cannot idle for hours
-([timeout](../.github/workflows/ci.yml#L108-L110)).
+([timeout](../.github/workflows/ci.yml#L109-L110)).
 
 Container tags and manifest digests were checked against their registries on
 2026-10-31: uv 0.13.6, Python 3.11.14, Qdrant 1.20.0, Collector 0.164.0, Prometheus 3.15.1, Grafana 13.3.0, Loki 3.7.9,

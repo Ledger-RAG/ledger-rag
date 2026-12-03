@@ -91,9 +91,10 @@ Development seed loading uses the same profile and fails startup under v3
 Four import-linter contracts guard the module graph, with indirect imports
 included:
 
-- **Adapters stay at the edge.** Core, retrieval, ingestion, generation,
-  orchestration, planning, reasoning, external, corpus, evaluation and training
-  modules never import the `api`, `mcp_adapter` or `voice` adapters.
+- **Adapters stay at the edge.** Core, security, observability, retrieval,
+  ingestion, generation, orchestration, planning, reasoning, external, corpus,
+  evaluation and training modules never import the `api`, `mcp_adapter` or
+  `voice` adapters.
 - **Offline code stays out of the serving path.** The API, MCP and voice
   adapters plus core serving modules never import `evaluation`, `training` or
   `corpus` code.
@@ -102,9 +103,10 @@ included:
 - **The voice service is an engine client.** `ledger_voice` never imports
   `ledger_rag`; it reaches the engine only over its public HTTP API.
 
-CI enforces these rules in the quality job with import-linter
-(`uv run --frozen lint-imports`); the contracts live in `[tool.importlinter]`
-in [pyproject.toml](../pyproject.toml).
+CI enforces these rules once per run, in the Python 3.12 quality job, with
+import-linter ([`uv run --frozen lint-imports`](../.github/workflows/ci.yml#L133-L135));
+the contracts live in `[tool.importlinter]` in
+[pyproject.toml](../pyproject.toml#L44-L112).
 
 ## 2. Query execution and evidence boundary
 

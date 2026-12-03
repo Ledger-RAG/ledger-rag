@@ -141,7 +141,7 @@ and upgraded only after the voice regression suite passes.
 | 6. Contract | Passes in CI | `test_generated_engine_fixtures_satisfy_the_voice_contract` |
 
 CI runs these tests through the root `pytest` test paths, which include
-`services/voice/tests` ([pyproject.toml](../../pyproject.toml#L47-L53)).
+`services/voice/tests` ([pyproject.toml](../../pyproject.toml#L118-L124)).
 The in-process gateway therefore stays.
 
 ## Consequences and follow-ups
