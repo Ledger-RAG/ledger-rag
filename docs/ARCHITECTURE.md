@@ -88,7 +88,7 @@ Development seed loading uses the same profile and fails startup under v3
 
 ### Module boundaries
 
-Three import-linter contracts guard the module graph, with indirect imports
+Four import-linter contracts guard the module graph, with indirect imports
 included:
 
 - **Adapters stay at the edge.** Core, retrieval, ingestion, generation,
@@ -99,6 +99,8 @@ included:
   `corpus` code.
 - **Compute jobs never import the HTTP layer.** Modal jobs in `compute` never
   import `api`, `mcp_adapter` or `voice`.
+- **The voice service is an engine client.** `ledger_voice` never imports
+  `ledger_rag`; it reaches the engine only over its public HTTP API.
 
 CI enforces these rules in the quality job with import-linter
 (`uv run --frozen lint-imports`); the contracts live in `[tool.importlinter]`

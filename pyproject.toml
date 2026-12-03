@@ -45,7 +45,7 @@ mypy_path = "services/engine/src"
 # docs/ARCHITECTURE.md "Module boundaries". Keep contracts strong: fix the import,
 # not the contract.
 [tool.importlinter]
-root_packages = ["ledger_rag", "compute"]
+root_packages = ["ledger_rag", "compute", "ledger_voice"]
 
 [[tool.importlinter.contracts]]
 name = "Adapters stay at the edge"
@@ -104,6 +104,12 @@ forbidden_modules = [
     "ledger_rag.mcp_adapter",
     "ledger_rag.voice",
 ]
+
+[[tool.importlinter.contracts]]
+name = "The voice service is an engine client, not an engine module"
+type = "forbidden"
+source_modules = ["ledger_voice"]
+forbidden_modules = ["ledger_rag"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
