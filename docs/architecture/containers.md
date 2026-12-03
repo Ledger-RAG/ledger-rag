@@ -65,7 +65,7 @@ No owner is recorded for any unit.
 | Unit | Status | Evidence |
 |---|---|---|
 | Engine | Runs locally and in Compose; production runtime is being defined | [OPERATIONS.md](../OPERATIONS.md#production-status) |
-| `ledger-voice` | Implemented; not deployed or measured with live calls | [modal_app.py](../../services/voice/modal_app.py), [ADR 0006](../adr/0006-voice-channel-service.md) |
+| `ledger-voice` | Implemented; not deployed or measured with live calls. Gates 4 and 5 need paid live runs | [modal_app.py](../../services/voice/modal_app.py), [ADR 0006](../adr/0006-voice-channel-service.md#gate-status-2026-12-03), [live gates runbook](../VOICE_LIVE_GATES.md) |
 | Modal serving and jobs | Ephemeral measured runs exist; no production warm tier | [ARCHITECTURE.md](../ARCHITECTURE.md#1-current-system-boundaries), [EVALUATION.md](../EVALUATION.md) |
 | Observability stack | Reference configuration with one starter dashboard and 16 alert rules; thresholds are unmeasured; no log shipper | [ARCHITECTURE.md](../ARCHITECTURE.md#5-identity-secrets-and-operations), [compose.yaml](../../compose.yaml#L72-L93) |
 

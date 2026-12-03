@@ -47,5 +47,11 @@ need `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, a public HTTPS URL
 uv run pytest services/voice/tests
 ```
 
-The ADR's live gates (15-minute Modal sessions, measured latency, real barge-in on a
-call) are still open.
+Automated tests cover ADR 0006 gates 1, 2 (signature/token/origin checks,
+capacity exhaustion, `max_message_bytes`, `max_call_seconds`, and engine
+`401`/`403`/`429`/`5xx`/transport failure close codes), 3 (barge-in `clear`,
+in-flight engine/TTS cancellation, task cleanup, and session capacity), and 6
+(engine `Answer` contract fixtures) using mocked engine/speech services. The
+ADR's live gates (15-minute Modal sessions, measured latency, real barge-in on a
+call) are still open; the [live gates runbook](../../docs/VOICE_LIVE_GATES.md) lists
+the paid runs, their prerequisites and expected cost.

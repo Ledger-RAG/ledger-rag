@@ -56,6 +56,7 @@ tokens are operator-only by manifest rule. See [secrets](../SECRETS.md).
   `wait-for-secrets.py`, the Modal projection and JWT scripts and the
   `workload_identity` helper) are removed. Historical validation records that
   mention them remain as history.
-- Release gates: a first live `ledgerctl push dev` against the Modal workspace,
-  a Cloudflare target once the Worker exists, and a CI identity as a separate
-  recipient before automated deploys.
+- Release gates: a first live `ledgerctl push dev` against the Modal workspace
+  (done 2026-11-09 for every dev Modal target, per `ledgerctl status`; prod targets
+  are not pushed yet), a Cloudflare target once the Worker exists, and a CI identity
+  as a separate recipient before automated deploys.

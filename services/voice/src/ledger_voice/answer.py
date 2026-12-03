@@ -35,6 +35,7 @@ class Answerer(Protocol):
 
 
 ReplyHook = Callable[[str, Reply], Awaitable[None]]
+CloseHook = Callable[[int], Awaitable[None]]
 
 
 class EngineAnswerProcessor(UserTurnProcessor):
@@ -44,12 +45,14 @@ class EngineAnswerProcessor(UserTurnProcessor):
         *,
         max_transcript_chars: int = 600,
         on_reply: ReplyHook | None = None,
+        on_close: CloseHook | None = None,
         user_turn_strategies: UserTurnStrategies | None = None,
     ) -> None:
         super().__init__(user_turn_strategies=user_turn_strategies or UserTurnStrategies())
         self._engine = engine
         self._max_chars = max_transcript_chars
         self._on_reply = on_reply
+        self._on_close = on_close
         self._parts: list[str] = []
         self._task: asyncio.Task[None] | None = None
         self.add_event_handler("on_user_turn_started", self._turn_started)
@@ -95,10 +98,17 @@ class EngineAnswerProcessor(UserTurnProcessor):
             self._parts.append(text.strip()[:room])
 
     async def _answer(self, transcript: str) -> None:
-        reply = await self._engine.answer(transcript)
-        if self._on_reply is not None:
-            await self._on_reply(transcript, reply)
-        await self.push_frame(TTSSpeakFrame(reply.text, append_to_context=False))
+        try:
+            reply = await self._engine.answer(transcript)
+            if self._on_reply is not None:
+                await self._on_reply(transcript, reply)
+            if reply.text:
+                await self.push_frame(TTSSpeakFrame(reply.text, append_to_context=False))
+            if reply.close_code is not None and self._on_close is not None:
+                await self._on_close(reply.close_code)
+        finally:
+            if self._task is asyncio.current_task():
+                self._task = None
 
     async def _cancel_answer(self) -> None:
         if self._task is not None and not self._task.done():

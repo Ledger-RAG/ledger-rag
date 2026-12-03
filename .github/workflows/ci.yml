@@ -106,6 +106,8 @@ jobs:
       - run: docker compose --profile chat config --quiet
   quality:
     needs: changes
+    # A hung test (e.g. a WebSocket receive that never returns) fails instead of idling for hours.
+    timeout-minutes: 30
     if: ${{ !cancelled() && (needs.changes.result != 'success' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))) || needs.changes.outputs.quality == 'true') }}
     runs-on: ubuntu-latest
     strategy:

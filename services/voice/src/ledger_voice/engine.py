@@ -11,9 +11,12 @@ from dataclasses import dataclass
 from typing import Literal
 
 import httpx
+import structlog
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ledger_voice.config import VoiceSettings
+
+logger = structlog.get_logger()
 
 # Fixed phrases: the only text voice speaks that did not come from a validated answer.
 ABSTENTION_PROMPT = "I'm sorry, I couldn't find that in the documents I'm allowed to use."
@@ -50,7 +53,7 @@ _SPACE_BEFORE_PUNCTUATION = re.compile(r"\s+([.,;:!?%])")
 # Frequent STT output on noise; never worth an engine round trip.
 _NOISE = {"you", "thank you", "thanks for watching", "thank you for watching", "uh", "um", "hmm"}
 
-Outcome = Literal["answered", "abstained", "too_long", "busy", "failed"]
+Outcome = Literal["answered", "abstained", "too_long", "busy", "failed", "unauthorized"]
 
 
 class EngineAnswer(BaseModel):
@@ -70,6 +73,7 @@ class Reply:
     outcome: Outcome
     engine_ms: float
     request_id: str | None = None
+    close_code: int | None = None
 
 
 def _plain(text: str) -> str:
@@ -143,10 +147,16 @@ class EngineClient:
                 "/v1/query", json={"question": question, "profile": "voice"}
             )
         except httpx.HTTPError:
-            return Reply(FAILURE_PROMPT, "failed", _ms(start))
+            return Reply(FAILURE_PROMPT, "failed", _ms(start), close_code=1013)
         elapsed = _ms(start)
+        if response.status_code in (401, 403):
+            # Service credential is invalid or lacks the reader role: never speak, close 1008.
+            logger.error("voice_engine_auth_failed", status_code=response.status_code)
+            return Reply("", "unauthorized", elapsed, close_code=1008)
         if response.status_code == 429:
-            return Reply(BUSY_PROMPT, "busy", elapsed)
+            return Reply(BUSY_PROMPT, "busy", elapsed, close_code=1013)
+        if response.status_code >= 500:
+            return Reply(FAILURE_PROMPT, "failed", elapsed, close_code=1013)
         if response.status_code != 200:
             return Reply(FAILURE_PROMPT, "failed", elapsed)
         try:

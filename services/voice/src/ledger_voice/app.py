@@ -13,10 +13,10 @@ from the engine's public API (``profile=voice``).
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import structlog
@@ -44,6 +44,7 @@ class StreamStart:
 
 
 SessionRunner = Callable[[WebSocket, StreamStart, "VoiceRuntime"], Awaitable[None]]
+SpeechFactory = Callable[[VoiceSettings], tuple[Any, Any]]
 
 
 @dataclass
@@ -53,6 +54,40 @@ class VoiceRuntime:
     verifier: TokenVerifier | None
     sessions: asyncio.Semaphore
     run_session: SessionRunner
+    make_speech: SpeechFactory | None = None
+
+
+class _SessionWebSocket:
+    """Enforces ``max_message_bytes`` mid-call and applies session close codes on disconnect."""
+
+    def __init__(self, websocket: WebSocket, max_message_bytes: int) -> None:
+        self._ws = websocket
+        self._limit = max_message_bytes
+        self.close_code: int | None = None
+
+    async def receive(self) -> MutableMapping[str, Any]:
+        frame = await self._ws.receive()
+        if frame.get("type") == "websocket.receive":
+            raw = frame.get("text")
+            size = (
+                len(raw.encode("utf-8")) if isinstance(raw, str) else len(frame.get("bytes") or b"")
+            )
+            if size > self._limit:
+                logger.warning("voice_message_too_large")
+                self.close_code = 1009
+                return {"type": "websocket.disconnect", "code": 1009}
+        return frame
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        target = self.close_code if self.close_code is not None else code
+        if (
+            self._ws.client_state != WebSocketState.DISCONNECTED
+            and self._ws.application_state != WebSocketState.DISCONNECTED
+        ):
+            await self._ws.close(code=target, reason=reason)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ws, name)
 
 
 def _public_ws_url(public_url: str) -> str:
@@ -65,6 +100,7 @@ async def run_pipecat_session(
     websocket: WebSocket, start: StreamStart, runtime: VoiceRuntime
 ) -> None:
     """One call: Twilio serializer + FastAPI transport around the Ledger pipeline."""
+    from pipecat.frames.frames import EndFrame
     from pipecat.pipeline.worker import PipelineParams, PipelineWorker
     from pipecat.serializers.twilio import TwilioFrameSerializer
     from pipecat.transports.websocket.fastapi import (
@@ -77,6 +113,7 @@ async def run_pipecat_session(
     from ledger_voice.pipeline import TELEPHONY_SAMPLE_RATE, build_pipeline, speech_services
 
     settings = runtime.settings
+    session_ws = _SessionWebSocket(websocket, settings.max_message_bytes)
     token = settings.twilio_auth_token.get_secret_value() if settings.twilio_auth_token else None
     # Hang up through the REST API only for the configured account (never for simulators).
     hang_up = bool(token and settings.twilio_account_sid == start.account_sid)
@@ -88,7 +125,7 @@ async def run_pipecat_session(
         params=TwilioFrameSerializer.InputParams(auto_hang_up=hang_up),
     )
     transport = FastAPIWebsocketTransport(
-        websocket=websocket,
+        websocket=cast(WebSocket, session_ws),
         params=FastAPIWebsocketParams(
             audio_in_enabled=True,
             audio_out_enabled=True,
@@ -113,9 +150,22 @@ async def run_pipecat_session(
             spoken_chars=len(reply.text),
         )
 
-    stt, tts = speech_services(settings)
+    worker_ref: list[PipelineWorker] = []
+
+    async def on_close(code: int) -> None:
+        session_ws.close_code = code
+        worker = worker_ref[0]
+        if code == 1008:
+            await worker.cancel(reason="engine auth failed")
+        else:
+            await worker.queue_frame(EndFrame(reason=f"engine_{code}"))
+
+    stt, tts = (runtime.make_speech or speech_services)(settings)
     answer = EngineAnswerProcessor(
-        runtime.engine, max_transcript_chars=settings.max_transcript_chars, on_reply=on_reply
+        runtime.engine,
+        max_transcript_chars=settings.max_transcript_chars,
+        on_reply=on_reply,
+        on_close=on_close,
     )
     pipeline = build_pipeline(transport.input(), transport.output(), answer, stt=stt, tts=tts)
     worker = PipelineWorker(
@@ -125,13 +175,18 @@ async def run_pipecat_session(
             audio_out_sample_rate=TELEPHONY_SAMPLE_RATE,
             enable_metrics=True,
         ),
-        idle_timeout_secs=120,
+        idle_timeout_secs=settings.idle_timeout_seconds,
     )
+    worker_ref.append(worker)
 
     async def on_disconnected(_transport: Any, _websocket: Any) -> None:
         await worker.cancel(reason="caller disconnected")
 
+    async def on_session_timeout(_transport: Any, _websocket: Any) -> None:
+        await worker.queue_frame(EndFrame(reason="call duration limit"))
+
     transport.add_event_handler("on_client_disconnected", on_disconnected)
+    transport.add_event_handler("on_session_timeout", on_session_timeout)
 
     runner = WorkerRunner(handle_sigint=False)
     await runner.add_workers(worker)
@@ -144,6 +199,7 @@ def create_app(
     *,
     run_session: SessionRunner = run_pipecat_session,
     engine: EngineClient | None = None,
+    make_speech: SpeechFactory | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -157,6 +213,7 @@ def create_app(
             verifier=TokenVerifier(secret, resolved.stream_token_seconds) if secret else None,
             sessions=asyncio.Semaphore(resolved.max_calls),
             run_session=run_session,
+            make_speech=make_speech,
         )
         try:
             yield
@@ -262,7 +319,7 @@ async def _await_start(websocket: WebSocket, runtime: VoiceRuntime) -> StreamSta
                 raise WebSocketDisconnect(frame.get("code", 1000))
             raw = frame.get("text")
             # Twilio sends JSON text frames only; a binary frame is a protocol violation.
-            if not isinstance(raw, str) or len(raw) > limit:
+            if not isinstance(raw, str) or len(raw.encode("utf-8")) > limit:
                 return None
             message = json.loads(raw)
             if not isinstance(message, dict):
@@ -288,7 +345,10 @@ async def _await_start(websocket: WebSocket, runtime: VoiceRuntime) -> StreamSta
 
 
 async def _close(websocket: WebSocket, code: int) -> None:
-    if websocket.client_state != WebSocketState.DISCONNECTED:
+    if (
+        websocket.client_state != WebSocketState.DISCONNECTED
+        and websocket.application_state != WebSocketState.DISCONNECTED
+    ):
         try:
             await websocket.close(code=code)
         except RuntimeError:

@@ -91,9 +91,10 @@ Development seed loading uses the same profile and fails startup under v3
 Four import-linter contracts guard the module graph, with indirect imports
 included:
 
-- **Adapters stay at the edge.** Core, retrieval, ingestion, generation,
-  orchestration, planning, reasoning, external, corpus, evaluation and training
-  modules never import the `api`, `mcp_adapter` or `voice` adapters.
+- **Adapters stay at the edge.** Core, security, observability, retrieval,
+  ingestion, generation, orchestration, planning, reasoning, external, corpus,
+  evaluation and training modules never import the `api`, `mcp_adapter` or
+  `voice` adapters.
 - **Offline code stays out of the serving path.** The API, MCP and voice
   adapters plus core serving modules never import `evaluation`, `training` or
   `corpus` code.
@@ -102,9 +103,10 @@ included:
 - **The voice service is an engine client.** `ledger_voice` never imports
   `ledger_rag`; it reaches the engine only over its public HTTP API.
 
-CI enforces these rules in the quality job with import-linter
-(`uv run --frozen lint-imports`); the contracts live in `[tool.importlinter]`
-in [pyproject.toml](../pyproject.toml).
+CI enforces these rules once per run, in the Python 3.12 quality job, with
+import-linter ([`uv run --frozen lint-imports`](../.github/workflows/ci.yml#L133-L135));
+the contracts live in `[tool.importlinter]` in
+[pyproject.toml](../pyproject.toml#L44-L112).
 
 ## 2. Query execution and evidence boundary
 
@@ -350,7 +352,9 @@ interoperability and mouth-to-ear latency remain unverified.
 the engine process into a separate `ledger-voice` service. That service calls
 `/v1/query` with `profile=voice` as a per-line service principal and builds its
 media pipeline on Pipecat with no LLM service. The in-process gateway described
-here stays until that service passes the ADR's gates. The lifecycle and bounds
+here stays until that service passes the ADR's gates; the ADR records each gate's
+status, and the [live gates runbook](VOICE_LIVE_GATES.md) lists the paid runs
+that remain. The lifecycle and bounds
 below remain requirements either way.
 
 ```mermaid
@@ -391,7 +395,11 @@ Sources: [gateway](../services/engine/src/ledger_rag/voice/gateway.py),
 ## 5. Identity, secrets and operations
 
 OIDC signature/issuer/audience/expiry validation and tenant/group claims are
-implemented. Demo credentials are local-only. Postgres RLS is **not** the
+implemented. Demo credentials are dev-only: production settings refuse demo auth
+([config.py](../services/engine/src/ledger_rag/core/config.py#L471-L473)). The
+[manifest](../config/secrets.toml#L75-L80) delivers the dev demo token locally and
+to the dev `modal-voice` target, so the dev voice deployment can call a demo-mode
+engine. Postgres RLS is **not** the
 authorization system currently running; it is a future control-plane option.
 
 The optional [MCP adapter](MCP.md) exposes read-only query and evidence tools
