@@ -20,6 +20,7 @@ dev = [
     "pytest-asyncio>=0.25,<2",
     "ruff>=0.11,<1",
     "mypy>=1.15,<2",
+    "import-linter>=2.17,<3",
     "pyyaml>=6,<7",
 ]
 
@@ -39,6 +40,76 @@ known-first-party = ["ledger_rag", "ledger_voice", "ledgerctl", "compute", "scri
 strict = true
 packages = ["ledger_rag"]
 mypy_path = "services/engine/src"
+
+# Enforced in CI (`uv run --frozen lint-imports`) and documented in
+# docs/ARCHITECTURE.md "Module boundaries". Keep contracts strong: fix the import,
+# not the contract.
+[tool.importlinter]
+root_packages = ["ledger_rag", "compute", "ledger_voice"]
+
+[[tool.importlinter.contracts]]
+name = "Adapters stay at the edge"
+type = "forbidden"
+source_modules = [
+    "ledger_rag.core",
+    "ledger_rag.security",
+    "ledger_rag.observability",
+    "ledger_rag.retrieval",
+    "ledger_rag.ingestion",
+    "ledger_rag.generation",
+    "ledger_rag.orchestration",
+    "ledger_rag.planning",
+    "ledger_rag.reasoning",
+    "ledger_rag.external",
+    "ledger_rag.corpus",
+    "ledger_rag.evaluation",
+    "ledger_rag.training",
+]
+forbidden_modules = [
+    "ledger_rag.api",
+    "ledger_rag.mcp_adapter",
+    "ledger_rag.voice",
+]
+
+[[tool.importlinter.contracts]]
+name = "Offline code stays out of the serving path"
+type = "forbidden"
+source_modules = [
+    "ledger_rag.api",
+    "ledger_rag.mcp_adapter",
+    "ledger_rag.voice",
+    "ledger_rag.core",
+    "ledger_rag.security",
+    "ledger_rag.observability",
+    "ledger_rag.retrieval",
+    "ledger_rag.ingestion",
+    "ledger_rag.generation",
+    "ledger_rag.orchestration",
+    "ledger_rag.planning",
+    "ledger_rag.reasoning",
+    "ledger_rag.external",
+]
+forbidden_modules = [
+    "ledger_rag.evaluation",
+    "ledger_rag.training",
+    "ledger_rag.corpus",
+]
+
+[[tool.importlinter.contracts]]
+name = "Compute jobs never import the HTTP layer"
+type = "forbidden"
+source_modules = ["compute"]
+forbidden_modules = [
+    "ledger_rag.api",
+    "ledger_rag.mcp_adapter",
+    "ledger_rag.voice",
+]
+
+[[tool.importlinter.contracts]]
+name = "The voice service is an engine client, not an engine module"
+type = "forbidden"
+source_modules = ["ledger_voice"]
+forbidden_modules = ["ledger_rag"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
