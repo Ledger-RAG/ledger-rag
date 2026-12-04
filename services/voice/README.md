@@ -21,6 +21,7 @@ Twilio --> /twilio/voice (signature check, per-call token)
 | `tokens.py` | Short-lived, single-use, call-bound stream tokens |
 | `logs.py` | Logging floor at INFO (Pipecat logs transcripts at DEBUG) |
 | `simulate.py` | Twilio simulator: plays a WAV as a call, measures end of speech to first reply audio |
+| `latency.py` | Per-stage reply latency (`voice_turn_latency` logs) and the `ledger-voice-latency` p50/p95 summarizer |
 | `modal_app.py` | Modal deployment (not deployed yet) |
 
 ## Run locally

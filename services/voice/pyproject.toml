@@ -23,6 +23,7 @@ dependencies = [
 [project.scripts]
 ledger-voice = "ledger_voice.app:main"
 ledger-voice-sim = "ledger_voice.simulate:main"
+ledger-voice-latency = "ledger_voice.latency:main"
 
 [build-system]
 requires = ["hatchling"]

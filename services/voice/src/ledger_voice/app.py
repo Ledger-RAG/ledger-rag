@@ -27,6 +27,7 @@ from twilio.twiml.voice_response import Connect, VoiceResponse
 
 from ledger_voice.config import VoiceSettings
 from ledger_voice.engine import EngineClient
+from ledger_voice.latency import TurnLatency
 from ledger_voice.logs import configure_logging
 from ledger_voice.tokens import TokenVerifier, mint
 
@@ -58,12 +59,26 @@ class VoiceRuntime:
 
 
 class _SessionWebSocket:
-    """Enforces ``max_message_bytes`` mid-call and applies session close codes on disconnect."""
+    """Enforces ``max_message_bytes`` mid-call, applies session close codes on disconnect
+    and marks when a reply's first audio is written (gate 5 transport stage)."""
 
-    def __init__(self, websocket: WebSocket, max_message_bytes: int) -> None:
+    def __init__(
+        self, websocket: WebSocket, max_message_bytes: int, latency: TurnLatency | None = None
+    ) -> None:
         self._ws = websocket
         self._limit = max_message_bytes
+        self._latency = latency
         self.close_code: int | None = None
+
+    async def send_text(self, data: str) -> None:
+        await self._ws.send_text(data)
+        if self._latency is not None and self._latency.awaiting_audio_send:
+            try:
+                is_media = json.loads(data).get("event") == "media"
+            except (ValueError, AttributeError):
+                is_media = False
+            if is_media:
+                self._latency.audio_sent()
 
     async def receive(self) -> MutableMapping[str, Any]:
         frame = await self._ws.receive()
@@ -113,7 +128,14 @@ async def run_pipecat_session(
     from ledger_voice.pipeline import TELEPHONY_SAMPLE_RATE, build_pipeline, speech_services
 
     settings = runtime.settings
-    session_ws = _SessionWebSocket(websocket, settings.max_message_bytes)
+    call = start.call_sid[-6:]
+
+    def log_turn_latency(record: dict[str, Any]) -> None:
+        # Numbers only, like voice_turn; ``turn`` matches that turn's voice_turn line.
+        logger.info("voice_turn_latency", call=call, turn=turn, **record)
+
+    latency = TurnLatency(emit=log_turn_latency)
+    session_ws = _SessionWebSocket(websocket, settings.max_message_bytes, latency)
     token = settings.twilio_auth_token.get_secret_value() if settings.twilio_auth_token else None
     # Hang up through the REST API only for the configured account (never for simulators).
     hang_up = bool(token and settings.twilio_account_sid == start.account_sid)
@@ -142,7 +164,7 @@ async def run_pipecat_session(
         # Counts and timings only: no transcript or answer text in logs.
         logger.info(
             "voice_turn",
-            call=start.call_sid[-6:],
+            call=call,
             turn=turn,
             outcome=reply.outcome,
             engine_ms=reply.engine_ms,
@@ -166,8 +188,11 @@ async def run_pipecat_session(
         max_transcript_chars=settings.max_transcript_chars,
         on_reply=on_reply,
         on_close=on_close,
+        latency=latency,
     )
-    pipeline = build_pipeline(transport.input(), transport.output(), answer, stt=stt, tts=tts)
+    pipeline = build_pipeline(
+        transport.input(), transport.output(), answer, stt=stt, tts=tts, latency=latency
+    )
     worker = PipelineWorker(
         pipeline,
         params=PipelineParams(
@@ -190,8 +215,17 @@ async def run_pipecat_session(
 
     runner = WorkerRunner(handle_sigint=False)
     await runner.add_workers(worker)
-    async with asyncio.timeout(settings.max_call_seconds + 30):
-        await runner.run()
+    try:
+        async with asyncio.timeout(settings.max_call_seconds + 30):
+            await runner.run()
+    finally:
+        if latency.records:
+            logger.info(
+                "voice_call_latency",
+                call=call,
+                turns=len(latency.records),
+                stages=json.dumps(latency.call_summary(), separators=(",", ":")),
+            )
 
 
 def create_app(
