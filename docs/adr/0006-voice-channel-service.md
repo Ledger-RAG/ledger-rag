@@ -104,8 +104,8 @@ and upgraded only after the voice regression suite passes.
    failure parity (`401`/`403` error log and silent `1008`; `429`/`5xx`/timeout/connection
    error speaking the fixed busy (`429`) or failure prompt, then closing `1013`)
    ([EngineClient.answer](../../services/voice/src/ledger_voice/engine.py#L142-L167),
-   [_SessionWebSocket](../../services/voice/src/ledger_voice/app.py#L60-L90),
-   [session close handlers](../../services/voice/src/ledger_voice/app.py#L153-L189)).
+   [_SessionWebSocket](../../services/voice/src/ledger_voice/app.py#L61-L105),
+   [session close handlers](../../services/voice/src/ledger_voice/app.py#L175-L214)).
 3. **Barge-in.** Caller speech during playback sends Twilio `clear` and cancels
    in-flight engine and TTS work, releasing session capacity. Automated tests in
    [`test_voice_app.py`](../../services/voice/tests/test_voice_app.py) assert
@@ -118,14 +118,31 @@ and upgraded only after the voice regression suite passes.
    The service itself hangs up after `LEDGER_VOICE_IDLE_TIMEOUT_SECONDS` (default
    120 s) without caller speech, transcripts or bot speech
    ([idle_timeout_seconds](../../services/voice/src/ledger_voice/config.py#L49-L50),
-   [pipeline worker](../../services/voice/src/ledger_voice/app.py#L171-L179)). The
+   [pipeline worker](../../services/voice/src/ledger_voice/app.py#L196-L204)). The
    gate-4 deployment raises it above the call limit through
    `LEDGER_DEPLOY_VOICE_IDLE_TIMEOUT_SECONDS`
    ([DEPLOY_OVERRIDES](../../services/voice/modal_app.py#L31-L49)).
 5. **Latency.** End-of-speech to first audio byte sent to Twilio is measured per
    stage (turn commit, engine, TTS first byte, transport) on recorded 8 kHz
    financial questions, reported as p50/p95 with sample counts. The engine hop
-   is included.
+   is included. The service logs one `voice_turn_latency` record per turn with a spoken reply,
+   including the fixed busy and failure prompts. Each record holds the turn `outcome`
+   and numbers only, with no transcript or answer text: VAD stop wait, turn commit,
+   engine, TTS first byte, transport, and `server_ms` from estimated end of speech to
+   the first reply `media` write
+   ([TurnLatency](../../services/voice/src/ledger_voice/latency.py#L74-L143),
+   [TTSAudioProbe](../../services/voice/src/ledger_voice/pipeline.py#L43-L54),
+   [first media write](../../services/voice/src/ledger_voice/app.py#L73-L81)).
+   An interrupted turn, or a turn without audio, logs nothing.
+   `server_ms` excludes network time to and from the caller. The simulator's
+   `end_of_audio_to_first_reply_ms` includes it. At call end, the service logs one
+   `voice_call_latency` summary with p50, p95 and sample counts per stage over
+   answered, abstained and too-long turns
+   ([call summary](../../services/voice/src/ledger_voice/app.py#L218-L228)).
+   `ledger-voice-latency` reports p50, p95 and sample counts per stage from saved logs
+   and simulator output. By default it leaves out busy and failed turns, whose engine
+   time is a rejection or a client timeout. The `--all-outcomes` flag includes them
+   ([main](../../services/voice/src/ledger_voice/latency.py#L214-L237)).
 6. **Contract.** CI checks the engine `Answer` fixtures against the voice
    client models.
 
@@ -137,7 +154,7 @@ and upgraded only after the voice regression suite passes.
 | 2. Security parity | Passes in CI | `test_voice_app.py` and `test_voice_engine.py` (signature, token, origin, bounds, engine failure close codes) |
 | 3. Barge-in | Passes in CI with fake speech services; **live call not run** | `test_voice_app.py` barge-in tests; the live check is in the runbook |
 | 4. Long sessions on Modal | **Not run** (paid) | [Voice live gates runbook](../VOICE_LIVE_GATES.md) |
-| 5. Latency | **Not run** (paid); the per-stage split also needs turn-commit and TTS first-byte instrumentation | [Voice live gates runbook](../VOICE_LIVE_GATES.md) |
+| 5. Latency | **Not run** (paid); per-stage instrumentation exists and passes local tests with fake speech services | [Voice live gates runbook](../VOICE_LIVE_GATES.md); `test_voice_latency.py` and the per-stage log test in `test_voice_app.py` |
 | 6. Contract | Passes in CI | `test_generated_engine_fixtures_satisfy_the_voice_contract` |
 
 CI runs these tests through the root `pytest` test paths, which include

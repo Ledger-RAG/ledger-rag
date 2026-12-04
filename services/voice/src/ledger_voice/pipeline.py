@@ -1,6 +1,7 @@
 """Pipecat pipeline for one call: telephony audio in, validated speech out.
 
-    transport in -> VAD -> STT -> EngineAnswer (turn detection + answer) -> TTS -> transport out
+    transport in -> VAD -> STT -> EngineAnswer (turn detection + answer) -> TTS
+        -> [latency probe] -> transport out
 
 There is deliberately no LLM service (ADR 0006). ``assert_speech_path`` enforces
 that structure for every pipeline built here, failing the call rather than
@@ -10,9 +11,10 @@ running a pipeline that could speak unvalidated text.
 from collections.abc import Sequence
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.frames.frames import Frame, TTSAudioRawFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.audio.vad_processor import VADProcessor
-from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService
 from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.services.llm_service import LLMService
@@ -20,6 +22,7 @@ from pipecat.services.tts_service import TTSService
 
 from ledger_voice.answer import EngineAnswerProcessor
 from ledger_voice.config import VoiceSettings
+from ledger_voice.latency import TurnLatency
 
 TELEPHONY_SAMPLE_RATE = 8000
 
@@ -35,6 +38,20 @@ def assert_speech_path(processors: Sequence[FrameProcessor]) -> None:
     answers = [i for i, p in enumerate(processors) if isinstance(p, EngineAnswerProcessor)]
     if len(tts) != 1 or len(answers) != 1 or answers[0] != tts[0] - 1:
         raise UnsafePipelineError("Exactly one EngineAnswer step must feed the only TTS service")
+
+
+class TTSAudioProbe(FrameProcessor):
+    """Marks the first TTS audio of each reply; passes every frame on unchanged."""
+
+    def __init__(self, latency: TurnLatency) -> None:
+        super().__init__()
+        self._latency = latency
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if isinstance(frame, TTSAudioRawFrame):
+            self._latency.tts_audio()
+        await self.push_frame(frame, direction)
 
 
 def speech_services(settings: VoiceSettings) -> tuple[FrameProcessor, TTSService]:
@@ -66,6 +83,7 @@ def build_pipeline(
     *,
     stt: FrameProcessor,
     tts: TTSService,
+    latency: TurnLatency | None = None,
 ) -> Pipeline:
     processors: list[FrameProcessor] = [
         input_processor,
@@ -73,6 +91,7 @@ def build_pipeline(
         stt,
         answer,
         tts,
+        *([TTSAudioProbe(latency)] if latency is not None else []),
         output_processor,
     ]
     assert_speech_path(processors)

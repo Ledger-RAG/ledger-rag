@@ -10,6 +10,7 @@ import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
     Frame,
     InputAudioRawFrame,
@@ -25,6 +26,7 @@ from pydantic import SecretStr
 from starlette.websockets import WebSocketDisconnect
 from twilio.request_validator import RequestValidator
 
+from ledger_voice import app as app_module
 from ledger_voice import engine as engine_module
 from ledger_voice.app import StreamStart, VoiceRuntime, create_app, run_pipecat_session
 from ledger_voice.config import VoiceSettings
@@ -248,7 +250,9 @@ class FakeSTT(FrameProcessor):
                 self._silence += 1
                 if self._silence >= 10:
                     self._speaking = False
-                    await self.push_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+                    await self.push_frame(
+                        VADUserStoppedSpeakingFrame(stop_secs=VADParams().stop_secs)
+                    )
         await self.push_frame(frame, direction)
 
 
@@ -652,3 +656,73 @@ def test_barge_in_cancels_in_flight_engine_call_and_sends_clear() -> None:
             ws2.close(1000)
             assert finished.wait(timeout=2.0)
     assert leaked == [[], []]
+
+
+def test_answered_turn_logs_per_stage_latency_without_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged: list[tuple[str, dict[str, Any]]] = []
+
+    class SpyLogger:
+        def info(self, event: str, **fields: Any) -> None:
+            logged.append((event, fields))
+
+        warning = error = info
+
+    monkeypatch.setattr(app_module, "logger", SpyLogger())
+    cfg = settings(twilio_account_sid="")
+    answer = "Revenue was 120 million in 2024."
+    engine = EngineClient(
+        cfg,
+        httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"answer": answer, "abstained": False, "profile": "voice", "request_id": "r"},
+            )
+        ),
+    )
+    runner, leaked, finished = _tracked_session()
+    app = create_app(
+        cfg, run_session=runner, engine=engine, make_speech=lambda _s: (FakeSTT(), FakeTTS())
+    )
+    call_sid = "CA" + "9" * 32
+    with TestClient(app) as client:
+        with client.websocket_connect("/twilio/media") as ws:
+            ws.send_text(start_message(mint(SECRET, call_sid, 60), call_sid))
+            _send_twilio_audio(ws, "MZ" + "3" * 32, tone_ms=400, silence_ms=400)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if json.loads(ws.receive_text())["event"] == "media":
+                    break
+            else:
+                raise AssertionError("reply media never arrived")
+            ws.close(1000)
+            assert finished.wait(timeout=2.0)
+
+    turns = [fields for event, fields in logged if event == "voice_turn_latency"]
+    assert len(turns) == 1
+    turn = turns[0]
+    assert turn["call"] == call_sid[-6:]
+    assert turn["turn"] == 1
+    assert turn["outcome"] == "answered"
+    for stage in ("turn_commit_ms", "engine_ms", "tts_first_byte_ms", "transport_ms"):
+        assert isinstance(turn[stage], float) and turn[stage] >= 0, stage
+    assert turn["vad_stop_ms"] == VADParams().stop_secs * 1000
+    assert turn["server_ms"] >= turn["engine_ms"]
+    assert set(turn) == {
+        "call",
+        "turn",
+        "outcome",
+        "vad_stop_ms",
+        "turn_commit_ms",
+        "engine_ms",
+        "tts_first_byte_ms",
+        "transport_ms",
+        "server_ms",
+    }
+    summaries = [fields for event, fields in logged if event == "voice_call_latency"]
+    assert len(summaries) == 1
+    assert summaries[0]["turns"] == 1
+    assert json.loads(summaries[0]["stages"])["transport_ms"]["n"] == 1
+    assert answer not in repr(logged)
+    assert leaked == [[]]

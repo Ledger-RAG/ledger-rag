@@ -124,10 +124,31 @@ for i in 1 2 3 4 5; do
 done
 ```
 
-That is 20 samples. Each run prints a JSON object followed by a `reply audio:` line,
-so take `end_of_audio_to_first_reply_ms` from each object in `/tmp/gate5-sim.log`.
-Report its p50 and p95, and the
-p50 and p95 of `engine_ms` from the `voice_turn` log lines, with the sample counts.
+That is 20 samples. Keep `ledgerctl modal -- app logs ledger-voice > /tmp/gate5-service.log`
+running in another terminal during the loop, then summarize both files:
+
+```bash
+uv run --package ledger-voice ledger-voice-latency /tmp/gate5-service.log /tmp/gate5-sim.log
+```
+
+It prints n, p50 and p95 (nearest rank, in ms) for each stage. The service logs one
+`voice_turn_latency` line per turn with a spoken reply, numbers only, with its
+`outcome` and the same `turn` number as that turn's `voice_turn` line. The summary
+leaves out `busy` and `failed` turns (fixed prompts after an engine rejection or
+timeout) unless you pass `--all-outcomes`; count those separately as failures.
+
+| Stage | From -> to |
+|---|---|
+| `vad_stop_ms` | silence the VAD waits before deciding speech ended (`stop_secs`) |
+| `turn_commit_ms` | VAD decision -> turn committed to the answer step |
+| `engine_ms` | engine round trip |
+| `tts_first_byte_ms` | speech requested -> first TTS audio |
+| `transport_ms` | first TTS audio -> first reply `media` message written to the socket |
+| `server_ms` | estimated end of speech (VAD decision minus `stop_secs`) -> first reply media written; excludes network to and from the caller |
+| `end_of_audio_to_first_reply_ms` | simulator: end of caller audio -> first reply audio received, network included |
+
+Interrupted turns and turns without audio log nothing. Each call also logs one
+`voice_call_latency` summary when it ends, over the same answer turns.
 
 Real phone call (Twilio transport and real barge-in): point the trial number's
 **A call comes in** webhook at `https://<workspace>-dev--ledger-voice-serve.modal.run/twilio/voice`
@@ -135,11 +156,8 @@ Real phone call (Twilio transport and real barge-in): point the trial number's
 answer. Pass for barge-in: playback stops at once, the logs show the turn ended and the
 call continues. Hang up, then remove the webhook.
 
-**Known gap.** Gate 5 asks for a per-stage split (turn commit, engine, TTS first byte,
-transport). Today the service logs only `engine_ms` per turn and the simulator measures
-end of caller audio to first reply byte. The remaining split (turn commit and TTS
-first byte) needs instrumentation before gate 5 can be signed off; the runs above
-still give the end-to-end number and the engine share.
+Per-stage numbers count only from live runs; the CI tests use fake speech services
+and say nothing about real latency.
 
 ## 5. Tear down (stops the spend)
 
@@ -160,7 +178,10 @@ Fill in after the run and update the gate list in ADR 0006.
 |---|---|---|---|---|
 | 4: 15-minute session | | not run | | |
 | 5: end of speech to first audio (simulated) | | not run | | p50 / p95 |
+| 5: turn commit stage | | not run | | p50 / p95 |
 | 5: engine stage | | not run | | p50 / p95 |
+| 5: TTS first byte stage | | not run | | p50 / p95 |
+| 5: transport stage | | not run | | p50 / p95 |
 | 3: barge-in on a real call | | not run | | |
 | Spend (Modal, ElevenLabs, Twilio) | | | | |
 
