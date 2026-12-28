@@ -275,12 +275,16 @@ def main(job: str, name: str, models: str, gpu: str = "L4") -> None:
         raise SystemExit(f"unknown models {unknown}; choose from {sorted(registry)}")
     sized = function.with_options(gpu=gpu)
     failed = []
-    calls = {model: sized.spawn(name, model) for model in chosen}
-    for model, call in calls.items():
+    calls = {
+        f"{texts}/{model}": sized.spawn(texts, model)
+        for texts in name.split(",")
+        for model in chosen
+    }
+    for arm, call in calls.items():
         try:
             print(json.dumps(call.get()))
-        except Exception as exc:  # one model must not hide the others' results
-            failed.append(model)
-            print(json.dumps({"model": model, "failed": type(exc).__name__, "why": str(exc)[:300]}))
+        except Exception as exc:  # one arm must not hide the others' results
+            failed.append(arm)
+            print(json.dumps({"arm": arm, "failed": type(exc).__name__, "why": str(exc)[:300]}))
     if failed:
         raise SystemExit(f"failed: {failed}")

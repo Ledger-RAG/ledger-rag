@@ -325,6 +325,9 @@ def bench_settings(args: argparse.Namespace, **overrides: Any) -> Settings:
         "qdrant_quantization": args.quantization,
         "qdrant_oversampling": args.oversampling,
         "qdrant_ann_strategy": getattr(args, "ann_strategy", "legacy"),
+        "qdrant_hnsw_ef": getattr(args, "hnsw_ef", 128),
+        "qdrant_rrf_k": getattr(args, "rrf_k", 2),
+        "qdrant_dense_weight": getattr(args, "dense_weight", 1.0),
         "llm_timeout_seconds": 120,
         "query_deadline_seconds": 120,
         "reranker_timeout_seconds": 60,
@@ -640,6 +643,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Must match the collection's effective dense-vector configuration",
     )
     parser.add_argument("--oversampling", type=float, default=2.0)
+    parser.add_argument("--hnsw-ef", type=int, default=128, help="Graph search depth")
+    parser.add_argument("--rrf-k", type=int, default=2, help="Rank fusion constant")
+    parser.add_argument("--dense-weight", type=float, default=1.0, help="Dense say in fusion")
     parser.add_argument(
         "--ann-strategy",
         choices=["legacy", *get_args(AnnStrategy)],
@@ -865,6 +871,9 @@ async def execute(args: argparse.Namespace) -> dict[str, Any]:
         "quantization": args.quantization,
         "oversampling": args.oversampling,
         "ann_strategy": args.ann_strategy,
+        "hnsw_ef": args.hnsw_ef,
+        "rrf_k": args.rrf_k,
+        "dense_weight": args.dense_weight,
     }
     if args.command in {"retrieval", "contexts", "answers"}:
         require_valid_gold(cases)

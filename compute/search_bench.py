@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -134,7 +135,7 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
     from typing import get_args
 
     from ledger_rag.core.config import Quantization
-    from ledger_rag.evaluation.benchmarks import finqa
+    from ledger_rag.evaluation.benchmarks import finqa, pages
     from ledger_rag.evaluation.datasets import edgar_corpus
     from ledger_rag.evaluation.datasets.fetch import fetch_artifact, fetch_verified
     from ledger_rag.evaluation.evidence import text_key
@@ -143,11 +144,17 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
 
     data = Path("/tmp/data")
     fetch_verified("finqa", data / "finqa")
-    recorded_path = LAB / "vectors" / f"{vectors}.npz"
-    recorded = Recorded(recorded_path, "vectors")
+    # "finqa_v1+edgar_v1/gte-modernbert": the texts of both recordings, by one model.
+    names, _, model = vectors.partition("/")
+    recorded_paths = [LAB / "vectors" / name / f"{model}.npz" for name in names.split("+")]
+    recorded = Recorded(recorded_paths, "vectors")
+    dataset = options["dataset"]
+    bench = finqa if dataset == "finqa" else pages
     chosen = (
         ["--quantization", index] if index in get_args(Quantization) else ["--ann-strategy", index]
     )
+    if dataset != "finqa":
+        chosen += ["--dataset", dataset, "--data-root", str(data)]
     common = [
         "--data", str(data / "finqa"),
         "--qdrant-url", QDRANT,
@@ -169,17 +176,17 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
         common += ["--distractors", str(distractors)]
 
     def run(*argv: str) -> dict[str, Any]:
-        parser = finqa.build_parser()
+        parser = bench.build_parser()
         args = parser.parse_args([*argv, *common])
-        finqa.validate_args(parser, args)
-        return asyncio.run(finqa.execute(args))
+        bench.validate_args(parser, args)
+        return asyncio.run(bench.execute(args))
 
     Path("/tmp/qdrant").mkdir()
     server = _start_qdrant()
     replay = subprocess.Popen(
         [
             sys.executable, "-m", "ledger_rag.evaluation.replay",
-            "--vectors", str(recorded_path),
+            "--vectors", *map(str, recorded_paths),
             *(["--scores", *(str(LAB / "scores" / f"{s}.npz") for s in options["scores"])]
               if options["scores"] else []),
         ]
@@ -194,29 +201,34 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
     server.wait(60)
     server = _start_qdrant()
     info = _settle()
-    report = run(
-        "retrieval",
-        "--configs", *options["configs"],
-        "--scopes", *options["scopes"],
-        "--retrieval-concurrency", str(options["concurrency"]),
-    )  # fmt: skip
-    memory = _memory(server.pid)
     corpus, cases = finqa.load(data / "finqa")
     corpus.chunk_profile = options["chunk_profile"]
     if options["large"]:
         finqa.add_distractors(corpus, distractors)
     passages = {
         f"{chunk.document_id}#{chunk.ordinal}": text_key(contextual_text(chunk))
-        for document_id in corpus.documents
+        for document_id in (corpus.documents if dataset == "finqa" else ())
         for chunk in corpus.evidence(document_id).chunks
     }
     questions = {case.id: text_key(case.question) for case in cases}
-    records = report["retrieval"].pop("records")
-    if dense := records.get("dense/global"):
-        found = {questions[row["id"]]: [passages[hit] for hit in row["hits"]] for row in dense}
-        report["neighbour_recall@10"] = round(
-            neighbour_recall(recorded, list(dict.fromkeys(passages.values())), found), 4
-        )
+    indexed_keys = list(dict.fromkeys(passages.values()))
+    searches, memory = {}, {}
+    for variant in options["variants"]:  # Search settings need no new index.
+        report = run(
+            "retrieval",
+            "--configs", *options["configs"],
+            "--scopes", *options["scopes"],
+            "--retrieval-concurrency", str(options["concurrency"]),
+            *shlex.split(variant),
+        )  # fmt: skip
+        memory = memory or _memory(server.pid)
+        records = report["retrieval"]["records"]
+        if dense := records.get("dense/global"):
+            found = {questions[row["id"]]: [passages[hit] for hit in row["hits"]] for row in dense}
+            report["neighbour_recall@10"] = round(
+                neighbour_recall(recorded, indexed_keys, found), 4
+            )
+        searches[variant] = report
     size = {
         name: round(
             sum(f.stat().st_size for f in Path("/tmp/qdrant/storage").rglob("*") if name in str(f))
@@ -225,42 +237,44 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
         )
         for name in ("vector_storage-dense", "quantized", "vector_index-dense")
     }
-    report |= {
+    summary = {
+        "vectors": vectors,
         "index": index,
-        "vectors": recorded.meta,
-        "ingest": ingest,
-        "ingest_and_index_seconds": indexed,
+        "dataset": dataset,
         "memory_mb": memory,
         "files_mb": size,
+        "seconds": indexed,
         "collection": {k: info[k] for k in ("points_count", "indexed_vectors_count")},
         "machine": {"cpus": CPUS, "memory_mb": MEMORY_MB, "qdrant": QDRANT_VERSION},
-        "records": records,
     }
     replay.terminate()
     server.terminate()
     shutil.rmtree("/tmp/qdrant", ignore_errors=True)
     target = LAB / "search" / vectors / f"{index}{options['suffix']}.json"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(report))
+    full = {**summary, "model": recorded.meta, "ingest": ingest, "searches": searches}
+    target.write_text(json.dumps(full))
     lab.commit()
-    return {
-        "vectors": vectors,
-        "index": index,
-        "neighbour_recall@10": report.get("neighbour_recall@10"),
-        "memory_mb": memory,
-        "files_mb": size,
-        "seconds": indexed,
-        "arms": {
-            name: {
-                **{
-                    metric: result["metrics"][metric]["mean"]
-                    for metric in ("evidence_recall@5", "evidence_recall@10", "page_recall@5")
+    shown = ("evidence_recall@5", "evidence_recall@10", "page_recall@3", "page_recall@5")
+    return summary | {
+        "searches": {
+            variant: {
+                "neighbour_recall@10": report.get("neighbour_recall@10"),
+                "arms": {
+                    name: {
+                        **{
+                            metric: result["metrics"][metric]["mean"]
+                            for metric in (*shown, "page_mrr@3", "page_mrr@10")
+                            if metric in result["metrics"]
+                        },
+                        "p50_ms": result["latency"]["p50_ms"],
+                        "p95_ms": result["latency"]["p95_ms"],
+                    }
+                    for name, result in report["retrieval"]["arms"].items()
                 },
-                "p50_ms": result["latency"]["p50_ms"],
-                "p95_ms": result["latency"]["p95_ms"],
             }
-            for name, result in report["retrieval"]["arms"].items()
-        },
+            for variant, report in searches.items()
+        }
     }
 
 
@@ -275,8 +289,12 @@ def main(
     concurrency: int = 1,
     large: bool = False,
     suffix: str = "",
+    dataset: str = "finqa",
+    variants: str = "",
 ) -> None:
     options = {
+        "dataset": dataset,
+        "variants": [variant.strip() for variant in variants.split("|")],
         "configs": configs.split(","),
         "scopes": scopes.split(","),
         "scores": [name for name in scores.split(",") if name],

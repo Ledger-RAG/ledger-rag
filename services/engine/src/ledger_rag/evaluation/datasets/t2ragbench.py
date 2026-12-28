@@ -28,6 +28,7 @@ def document(row: Mapping[str, Any], tenant: str) -> Document:
         text=str(row["context"]),
         source=f"https://huggingface.co/datasets/G4KMU/t2-ragbench#{row['context_id']}",
         published_at=date(year, 12, 31),  # The dataset gives the report year only.
+        metadata={"company": str(row["company_name"]), "fiscal_year": str(year)},
     )
 
 

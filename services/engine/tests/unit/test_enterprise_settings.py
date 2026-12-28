@@ -140,7 +140,7 @@ async def test_ann_search_uses_tenant_scoped_prefetch_and_parameterized_rrf() ->
     principal = Principal(subject="u", tenant_id="tenant", roles=["reader"], groups=[])
     await retriever.search(QueryRequest(question="revenue"), principal)
     call = client.query_points.call_args.kwargs
-    assert isinstance(call["query"], models.RrfQuery) and call["query"].rrf.k == 60
+    assert isinstance(call["query"], models.RrfQuery) and call["query"].rrf.k == 2
     dense_prefetch = call["prefetch"][0]
     assert dense_prefetch.params.hnsw_ef == profile.hnsw_ef
     await retriever.close()
@@ -153,5 +153,16 @@ async def test_legacy_search_is_unchanged() -> None:
     principal = Principal(subject="u", tenant_id="tenant", roles=["reader"], groups=[])
     await retriever.search(QueryRequest(question="revenue"), principal)
     query = client.query_points.call_args.kwargs["query"]
-    assert query == models.FusionQuery(fusion=models.Fusion.RRF)
+    # k=2 without weights is what Qdrant does for a plain "rrf" query.
+    assert query == models.RrfQuery(rrf=models.Rrf(k=2))
+    await retriever.close()
+
+
+async def test_fusion_settings_reach_the_query() -> None:
+    retriever, client, _ = await store(qdrant_rrf_k=10, qdrant_dense_weight=3)
+    principal = Principal(subject="u", tenant_id="tenant", roles=["reader"], groups=[])
+    await retriever.search(QueryRequest(question="revenue"), principal)
+    call = client.query_points.call_args.kwargs
+    assert [branch.using for branch in call["prefetch"]] == ["dense", "sparse"]
+    assert call["query"] == models.RrfQuery(rrf=models.Rrf(k=10, weights=[3.0, 1.0]))
     await retriever.close()

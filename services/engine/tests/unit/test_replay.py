@@ -92,3 +92,14 @@ def test_neighbour_recall_counts_ties_as_found(tmp_path: Path) -> None:
     assert neighbour_recall(recorded, passages, {"q": ["far"]}, k=1) == 0.0
     assert neighbour_recall(recorded, passages, {"q": ["near", "far"]}, k=2) == 0.5
     assert neighbour_recall(recorded, passages, {"q": []}, k=2) == 0.0
+
+
+def test_recordings_of_one_model_are_served_as_one_but_never_of_two(tmp_path: Path) -> None:
+    first = _save(tmp_path / "a.npz", "org/m", [text_key("alpha")], vectors=np.eye(2)[:1])
+    second = _save(tmp_path / "b.npz", "org/m", [text_key("beta")], vectors=np.eye(2)[1:])
+    client = TestClient(create_replay([first, second]))
+    reply = client.post("/v1/embeddings", json={"model": "org/m", "input": ["beta", "alpha"]})
+    assert [row["embedding"] for row in reply.json()["data"]] == [[0, 1], [1, 0]]
+    other = _save(tmp_path / "c.npz", "org/other", [text_key("beta")], vectors=np.eye(2)[1:])
+    with pytest.raises(ValueError, match="not of the same model"):
+        Recorded([first, other], "vectors")

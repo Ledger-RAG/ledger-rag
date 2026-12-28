@@ -455,7 +455,7 @@ async def test_hybrid_filters_before_retrieval_and_defense_in_depth() -> None:
     hits = await retriever.search(query, principal)
     assert [hit.chunk.id for hit in hits] == ["tenant/doc/0", "private"]
     kwargs = client.query_points.call_args.kwargs
-    assert kwargs["query"].fusion == models.Fusion.RRF
+    assert kwargs["query"] == models.RrfQuery(rrf=models.Rrf(k=2))
     query_filter = kwargs["query_filter"]
     assert query_filter.must[0].match.value == "tenant"
     assert query_filter.must[1].should[0].is_empty.key == "allowed_groups"

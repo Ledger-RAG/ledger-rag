@@ -6,7 +6,8 @@ exactly the same model outputs.
 
     python -m ledger_rag.evaluation.replay --vectors gte.npz qwen.npz --scores bge.npz
 
-* ``POST /v1/embeddings`` picks the file by the request's ``model`` (the Hugging Face id).
+* ``POST /v1/embeddings`` picks the files by the request's ``model`` (the Hugging Face id);
+  several files of one model are served as one.
 * ``POST /<file name>/rerank`` replays ``<file name>.npz`` (TEI's rerank contract).
 
 A text that was not recorded is an error, never a made-up vector.
@@ -25,15 +26,29 @@ from pydantic import BaseModel
 
 from ledger_rag.evaluation.evidence import text_key
 
+# What must be equal for two recordings to be one model's output.
+SAME_MODEL = ("model", "revision", "runtime", "query_prompt", "document_prompt", "max_tokens")
+
 
 class Recorded:
-    """One ``.npz`` file: rows looked up by key."""
+    """Rows of one or more ``.npz`` files of the same model, looked up by key."""
 
-    def __init__(self, path: Path, rows: str) -> None:
-        with np.load(path) as stored:
-            self.meta: dict[str, Any] = json.loads(str(stored["meta"]))
-            self.rows = stored[rows]
-            self._index = {str(key): i for i, key in enumerate(stored["keys"])}
+    def __init__(self, paths: Path | Sequence[Path], rows: str) -> None:
+        parts: list[Any] = []
+        metas: list[dict[str, Any]] = []
+        self._index: dict[str, int] = {}
+        for path in [paths] if isinstance(paths, Path) else paths:
+            with np.load(path) as stored:
+                metas.append(json.loads(str(stored["meta"])))
+                start = sum(len(part) for part in parts)
+                parts.append(stored[rows])
+                for i, key in enumerate(stored["keys"], start):
+                    self._index.setdefault(str(key), i)
+        self.meta: dict[str, Any] = metas[0]
+        for other in metas[1:]:
+            if any(other.get(name) != self.meta.get(name) for name in SAME_MODEL):
+                raise ValueError("These recordings are not of the same model and settings")
+        self.rows = parts[0] if len(parts) == 1 else np.concatenate(parts)
 
     def take(self, keys: Sequence[str]) -> Any:
         try:
@@ -72,7 +87,11 @@ class RerankRequest(BaseModel):
 
 
 def create_replay(vectors: Sequence[Path], scores: Sequence[Path] = ()) -> FastAPI:
-    encoders = {(found := Recorded(path, "vectors")).meta["model"]: found for path in vectors}
+    files: dict[str, list[Path]] = {}
+    for path in vectors:
+        with np.load(path) as stored:
+            files.setdefault(json.loads(str(stored["meta"]))["model"], []).append(path)
+    encoders = {model: Recorded(paths, "vectors") for model, paths in files.items()}
     rerankers = {path.stem: Recorded(path, "scores") for path in scores}
     app = FastAPI(docs_url=None, openapi_url=None)
 

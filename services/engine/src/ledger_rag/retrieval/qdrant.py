@@ -1364,11 +1364,12 @@ class QdrantRetriever:
                 )
             else:
                 params = models.SearchParams(
+                    hnsw_ef=self._settings.qdrant_hnsw_ef,
                     quantization=models.QuantizationSearchParams(
                         ignore=self._settings.qdrant_quantization == "none",
                         rescore=True,
                         oversampling=self._settings.qdrant_oversampling,
-                    )
+                    ),
                 )
                 prefetch.append(
                     models.Prefetch(
@@ -1392,10 +1393,11 @@ class QdrantRetriever:
                 prefetch.append(
                     models.Prefetch(query=sparse, using="sparse", filter=query_filter, limit=limit)
                 )
-        fusion_query: models.FusionQuery | models.RrfQuery = (
-            ann.fusion_query(self._settings.qdrant_fusion_method)
-            if self._ann_profile is not None
-            else models.FusionQuery(fusion=models.Fusion.RRF)
+        weight = self._settings.qdrant_dense_weight
+        fusion_query = ann.fusion_query(
+            self._settings.qdrant_fusion_method,
+            weights=[weight, 1.0] if fusion == "hybrid" and weight != 1.0 else None,
+            k=self._settings.qdrant_rrf_k,
         )
         hits: list[Hit] = []
         rejected: Counter[str] = Counter()

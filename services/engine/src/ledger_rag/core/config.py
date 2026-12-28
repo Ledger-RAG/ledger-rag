@@ -117,6 +117,9 @@ class Settings(BaseSettings):
     embedding_batch_size: int = Field(default=32, ge=1, le=2048)
     qdrant_quantization: Quantization = "none"
     qdrant_oversampling: float = Field(default=2.0, ge=1.0, le=16.0)
+    # How many graph candidates a dense search visits: more finds more of the true nearest
+    # passages and takes longer. Strategies other than "legacy" bring their own.
+    qdrant_hnsw_ef: int = Field(default=128, ge=16, le=4096)
     reranker_url: str = ""
     # Optional voice-profile endpoint for VllmRerankingRetriever; receives the same key.
     reranker_voice_url: str = ""
@@ -286,6 +289,10 @@ class Settings(BaseSettings):
     qdrant_tenant_partitioned: bool = True
     qdrant_disable_global_graph: bool = False
     qdrant_fusion_method: Literal["rrf", "dbsf"] = "rrf"
+    # Reciprocal rank fusion: a small k favors the top of each ranking. The weight multiplies
+    # the say of meaning (dense) against keywords (sparse); raise it for a strong embedding model.
+    qdrant_rrf_k: int = Field(default=2, ge=1, le=1000)
+    qdrant_dense_weight: float = Field(default=1.0, gt=0.0, le=100.0)
 
     # Orchestration: CRAG + Self-RAG (orchestration/crag.py). Chat only; voice never uses it.
     crag_enabled: bool = False
@@ -329,6 +336,8 @@ class Settings(BaseSettings):
             raise ValueError(
                 "LEDGER_TABLE_BOOST_CANDIDATES must not exceed LEDGER_RERANK_CANDIDATES"
             )
+        if self.qdrant_fusion_method == "dbsf" and self.qdrant_dense_weight != 1:
+            raise ValueError("LEDGER_QDRANT_DENSE_WEIGHT needs LEDGER_QDRANT_FUSION_METHOD=rrf")
         if self.qdrant_ann_strategy == "legacy":
             if self.qdrant_disable_global_graph:
                 raise ValueError("LEDGER_QDRANT_DISABLE_GLOBAL_GRAPH needs an ANN strategy")
