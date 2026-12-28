@@ -79,26 +79,45 @@ def _start_qdrant() -> subprocess.Popen[bytes]:
     return server
 
 
-def _settle(seconds: float = 900) -> dict[str, Any]:
+def _resume_optimizer() -> None:
+    """After a restart pending optimizations wait ("grey") for a write; an empty update is one."""
+    request = urllib.request.Request(
+        f"{QDRANT}/collections/{COLLECTION}",
+        data=json.dumps({"optimizers_config": {}}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="PATCH",
+    )
+    with urllib.request.urlopen(request, timeout=30):
+        return
+
+
+def _settle(seconds: float = 600) -> dict[str, Any]:
     """Wait until the index is built: searching earlier measures the build, not the index."""
     deadline, quiet = time.monotonic() + seconds, 0
     while quiet < 5:
         info = _collection()
         quiet = quiet + 1 if info["status"] == "green" else 0
+        if info["status"] == "grey":
+            _resume_optimizer()
         if time.monotonic() > deadline:
-            raise TimeoutError("Qdrant did not finish indexing")
+            raise TimeoutError(f"Qdrant is still {info['status']} after {seconds:.0f} s")
         time.sleep(1)
     return info
 
 
 def _memory(pid: int) -> dict[str, float]:
-    status = dict(
-        line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines()
-    )
-    return {
-        name: round(int(status[name].split()[0]) / 1024, 1)
-        for name in ("VmRSS", "RssAnon", "RssFile")
+    """MiB: the whole process, and what Qdrant itself allocated (its files are not in that)."""
+    with urllib.request.urlopen(f"{QDRANT}/metrics", timeout=30) as reply:
+        lines = reply.read().decode().splitlines()
+    found = {
+        name.removesuffix("_bytes"): round(float(value) / 2**20, 1)
+        for name, _, value in (line.partition(" ") for line in lines)
+        if name.startswith("memory_") and name.endswith("_bytes")
     }
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("VmRSS:"):
+            found["process_resident"] = round(int(line.split()[1]) / 1024, 1)
+    return found
 
 
 @app.function(
