@@ -1,6 +1,7 @@
 """Voice service settings from ``LEDGER_VOICE_*`` environment variables (via ledgerctl)."""
 
 import json
+import re
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -42,11 +43,31 @@ class VoiceSettings(BaseSettings):
     allowed_numbers: Annotated[list[str], NoDecode] = Field(default_factory=list, max_length=50)
     stream_secret: SecretStr | None = None
     stream_token_seconds: int = Field(default=60, ge=10, le=600)
+    # E.164 number for callers who ask for a person, and for calls this service cannot
+    # continue. Empty: the caller is told that there is nobody to transfer to.
+    transfer_number: str = ""
+
+    # What the caller hears first; empty for none.
+    greeting: str = Field(
+        default="Hello, this is the Ledger document line. Ask me about your documents.",
+        max_length=300,
+    )
+
+    # Turn taking. A short, clear question ends at the VAD stop; when the turn model thinks
+    # the caller is mid-sentence, this much silence ends the turn anyway.
+    vad_stop_seconds: float = Field(default=0.2, ge=0.1, le=2)
+    vad_min_volume: float = Field(default=0.6, ge=0, le=1)
+    turn_stop_seconds: float = Field(default=1.2, ge=0.5, le=5)
+    # Say "one moment" when the engine takes longer than this; 0 disables.
+    engine_filler_seconds: float = Field(default=1.5, ge=0, le=10)
+    # Failed or busy engine replies in a row before the call ends.
+    max_engine_failures: int = Field(default=3, ge=1, le=20)
 
     # Bounds.
     max_calls: int = Field(default=16, ge=1, le=1000)
     max_call_seconds: int = Field(default=900, ge=30, le=7200)
-    # Hang up after this long without caller speech, transcripts or bot speech.
+    # Hang up after this long without caller speech; the caller is asked once, halfway,
+    # whether they are still there.
     idle_timeout_seconds: int = Field(default=120, ge=10, le=7200)
     max_transcript_chars: int = Field(default=600, ge=20, le=4000)
     max_spoken_chars: int = Field(default=400, ge=40, le=4000)
@@ -64,8 +85,6 @@ class VoiceSettings(BaseSettings):
     @field_validator("allowed_numbers")
     @classmethod
     def validate_numbers(cls, value: list[str]) -> list[str]:
-        import re
-
         for number in value:
             if not re.fullmatch(E164, number):
                 raise ValueError("allowed numbers must be E.164, e.g. +15551234567")
@@ -86,6 +105,12 @@ class VoiceSettings(BaseSettings):
                 raise ValueError("Voice URLs must be absolute HTTP(S) URLs")
             if parts.username or parts.password or parts.query or parts.fragment:
                 raise ValueError("Voice URLs must not carry credentials, queries or fragments")
+        if self.transfer_number:
+            if not re.fullmatch(E164, self.transfer_number):
+                raise ValueError("LEDGER_VOICE_TRANSFER_NUMBER must be E.164")
+            if not (self.twilio_account_sid and self.twilio_auth_token):
+                # Without them a finished call could not be told apart from a transfer.
+                raise ValueError("Transfers need the Twilio account SID and auth token")
         if self.environment == "production":
             if not self.engine_url.startswith("https://"):
                 raise ValueError("Production engine URL must use HTTPS")

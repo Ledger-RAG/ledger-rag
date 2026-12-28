@@ -8,6 +8,11 @@ The service marks each turn with a spoken reply at five points on one monotonic 
 4. TTS produces its first audio for the reply;
 5. the transport writes the first reply ``media`` message to the WebSocket.
 
+4 and 5 are the reply's own audio, never a filler's. TTS gives each spoken text its own
+context id, which identifies the audio at TTS. The transport drops that id, so a mark is
+queued just ahead of the reply's first audio; the next ``media`` written after the mark
+reaches the socket is the reply's. The mark itself is never sent to the caller.
+
 From these it logs one ``voice_turn_latency`` event per turn with a spoken reply,
 including the fixed busy and failure prompts (see ``outcome``), with numbers only
 (no transcript or answer text):
@@ -20,8 +25,16 @@ including the fixed busy and failure prompts (see ``outcome``), with numbers onl
 * ``server_ms``: caller's estimated end of speech (VAD decision minus ``stop_secs``)
   -> first reply media written. Network time to and from the caller is not in it;
   the simulator's ``end_of_audio_to_first_reply_ms`` includes it.
+* ``filler``: whether "One moment." was spoken while the engine worked;
+* ``first_sound_ms``: with a filler, caller's estimated end of speech -> the filler's
+  first media; otherwise empty. The stages above are unaffected by it.
 
-A turn that is interrupted, or that produces no audio, logs nothing. The service also
+The simulator cannot tell a filler from a reply: its figure is the time to the first
+sound of either.
+
+A turn that is interrupted, or that produces no audio, logs nothing. If TTS audio
+arrives but the reply's cannot be identified, the stages that need it are empty rather
+than guessed. The service also
 logs one ``voice_call_latency`` event per call with the sample count, p50 and p95 per
 stage. ``ledger-voice-latency`` summarizes saved service logs and simulator output
 across calls; by default it leaves out ``busy`` and ``failed`` turns, whose engine
@@ -45,13 +58,14 @@ STAGES = (
     "tts_first_byte_ms",
     "transport_ms",
     "server_ms",
+    "first_sound_ms",
 )
 SIMULATOR_STAGE = "end_of_audio_to_first_reply_ms"
 # Turns whose engine time measures an answer; busy and failed turns speak a fixed prompt
 # after a rejection or a client timeout.
-ANSWER_OUTCOMES = frozenset({"answered", "abstained", "too_long"})
+ANSWER_OUTCOMES = frozenset({"answered", "abstained", "truncated", "too_long"})
 
-Fields = dict[str, float | int | str | None]
+Fields = dict[str, float | int | str | None]  # bool is an int
 
 
 def _ms(start: float | None, end: float | None) -> float | None:
@@ -69,6 +83,13 @@ class _Turn:
     outcome: str | None = None
     requested: float | None = None
     first_tts_audio: float | None = None
+    reply_text: str | None = None
+    filler_text: str | None = None
+    first_sound: float | None = None  # the filler's first media
+    heard_tts: bool = False  # some TTS audio arrived after the reply was requested
+    contexts: dict[str, str] = field(default_factory=dict)  # TTS context -> kind
+    marked: set[str] = field(default_factory=set)  # kinds whose audio has been marked
+    armed: set[str] = field(default_factory=set)  # marks the socket has reached
 
 
 @dataclass
@@ -83,46 +104,82 @@ class TurnLatency:
     clock: Callable[[], float] = time.monotonic
     records: list[Fields] = field(default_factory=list)
     _turn: _Turn = field(default_factory=_Turn)
+    _speech: tuple[float, float] | None = None  # latest VAD stop not yet committed
+    _turns: int = 0
 
     def reset(self) -> None:
-        """A new caller turn or an interruption: drop the unfinished turn."""
+        """An interruption or a discarded turn: drop the unfinished turn."""
         self._turn = _Turn()
 
     def speech_ended(self, stop_secs: float) -> None:
-        # The latest VAD stop before the turn commits is the end of the turn's speech.
-        if self._turn.committed is None:
-            self._turn.speech_end = self.clock()
-            self._turn.stop_secs = max(0.0, stop_secs)
+        # The latest VAD stop before the turn commits is the end of the turn's speech. It
+        # leaves a turn in flight alone, so noise while the engine works loses nothing.
+        self._speech = (self.clock(), max(0.0, stop_secs))
 
     def turn_committed(self) -> None:
-        if self._turn.committed is None:
-            self._turn.committed = self.clock()
+        """A question goes to the engine: it replaces any turn still in flight."""
+        self.flush()
+        self._turns += 1
+        speech_end, stop_secs = self._speech or (None, 0.0)
+        self._speech = None
+        self._turn = _Turn(speech_end=speech_end, stop_secs=stop_secs, committed=self.clock())
 
     def engine_replied(self, engine_ms: float, outcome: str) -> None:
         if self._turn.committed is not None and self._turn.engine_ms is None:
             self._turn.engine_ms = round(engine_ms, 1)
             self._turn.outcome = outcome
 
-    def speech_requested(self) -> None:
+    def filler_requested(self, text: str) -> None:
+        if self._turn.committed is not None and self._turn.engine_ms is None:
+            self._turn.filler_text = text
+
+    def speech_requested(self, text: str) -> None:
         if self._turn.engine_ms is not None and self._turn.requested is None:
-            self._turn.requested = self.clock()
+            self._turn.requested, self._turn.reply_text = self.clock(), text
+
+    def speech_announced(self, text: str, context_id: str | None) -> None:
+        """TTS is about to speak ``text`` as ``context_id``."""
+        kinds = {self._turn.filler_text: "filler", self._turn.reply_text: "reply"}
+        if context_id and text in kinds:
+            self._turn.contexts[context_id] = kinds[text]
+
+    def tts_audio(self, context_id: str | None) -> str | None:
+        """Returns the mark to queue ahead of this audio, if it is the first of the
+        reply or the filler."""
+        turn = self._turn
+        turn.heard_tts = turn.heard_tts or turn.requested is not None
+        kind = turn.contexts.get(context_id or "")
+        if kind is None or kind in turn.marked:
+            return None
+        turn.marked.add(kind)
+        if kind == "reply":
+            turn.first_tts_audio = self.clock()
+        return f"{self._turns}:{kind}"
+
+    def audio_marked(self, mark: str) -> None:
+        number, _, kind = mark.partition(":")
+        if number == str(self._turns) and kind in self._turn.marked:
+            self._turn.armed.add(kind)
 
     @property
     def awaiting_audio_send(self) -> bool:
-        return self._turn.first_tts_audio is not None
-
-    def tts_audio(self) -> None:
-        # Attribution relies on every turn start interrupting (and so flushing) the
-        # previous reply's queued audio, as Pipecat does while interruptions are on.
-        # Without that, old queued media could be taken as this reply's first send.
-        if self._turn.requested is not None and self._turn.first_tts_audio is None:
-            self._turn.first_tts_audio = self.clock()
+        return bool(self._turn.armed)
 
     def audio_sent(self) -> None:
         turn = self._turn
-        if turn.first_tts_audio is None:
-            return
-        sent = self.clock()
+        if "filler" in turn.armed:
+            turn.armed.discard("filler")
+            turn.first_sound = self.clock()
+        elif "reply" in turn.armed:
+            self._record(self.clock())
+
+    def flush(self) -> None:
+        """Record a turn whose reply audio could not be told apart, without those stages."""
+        if self._turn.heard_tts and self._turn.first_tts_audio is None:
+            self._record(None)
+
+    def _record(self, sent: float | None) -> None:
+        turn = self._turn
         speech_end = None if turn.speech_end is None else turn.speech_end - turn.stop_secs
         record: Fields = {
             "outcome": turn.outcome,
@@ -132,6 +189,8 @@ class TurnLatency:
             "tts_first_byte_ms": _ms(turn.requested, turn.first_tts_audio),
             "transport_ms": _ms(turn.first_tts_audio, sent),
             "server_ms": _ms(speech_end, sent),
+            "filler": turn.filler_text is not None,
+            "first_sound_ms": _ms(speech_end, turn.first_sound),
         }
         self.records.append(record)
         self.reset()
@@ -224,7 +283,7 @@ def main(argv: list[str] | None = None) -> None:
         "--all-outcomes",
         action="store_true",
         help="also count busy and failed turns (fixed prompts after an engine rejection "
-        "or timeout); by default only answered, abstained and too_long turns count",
+        "or timeout); by default only answered, abstained, truncated and too_long turns count",
     )
     args = parser.parse_args(argv)
     outcomes = None if args.all_outcomes else ANSWER_OUTCOMES

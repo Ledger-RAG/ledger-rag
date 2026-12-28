@@ -48,6 +48,9 @@ def settings(**overrides: Any) -> VoiceSettings:
         "stream_secret": SecretStr(SECRET),
         "public_url": PUBLIC,
         "allowed_numbers": [LINE],
+        "elevenlabs_api_key": SecretStr("el-test-key"),
+        "tts_voice_id": "voice",
+        "greeting": "",
     }
     values.update(overrides)
     return VoiceSettings(**values)
@@ -477,7 +480,9 @@ def test_engine_auth_errors_log_and_close_1008_without_speaking(
     engine = EngineClient(
         cfg,
         httpx.MockTransport(
-            lambda _req: httpx.Response(status_code, text="secret auth failure payload")
+            lambda req: httpx.Response(
+                200 if req.method == "GET" else status_code, text="secret auth failure payload"
+            )
         ),
     )
     runner, leaked, finished = _tracked_session()
@@ -502,21 +507,23 @@ def test_engine_auth_errors_log_and_close_1008_without_speaking(
     ("failure", "expected_prompt"),
     [
         (httpx.Response(429, text="secret quota detail"), BUSY_PROMPT),
-        (httpx.Response(503, text="secret audit-log outage detail"), FAILURE_PROMPT),
+        (httpx.Response(500, text="secret audit-log outage detail"), FAILURE_PROMPT),
         (httpx.ReadTimeout("secret timeout detail"), FAILURE_PROMPT),
         (httpx.ConnectError("secret connect detail"), FAILURE_PROMPT),
     ],
 )
-def test_engine_unavailable_speaks_fixed_phrase_then_closes_1013(
+def test_repeated_engine_failures_speak_fixed_phrase_then_close_1013(
     failure: httpx.Response | Exception, expected_prompt: str
 ) -> None:
-    def handler(_request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200)
         if isinstance(failure, Exception):
             raise failure
         return failure
 
     tts = FakeTTS(chunks=2)
-    cfg = settings(twilio_account_sid="")
+    cfg = settings(twilio_account_sid="", max_engine_failures=1)
     engine = EngineClient(cfg, httpx.MockTransport(handler))
     runner, leaked, finished = _tracked_session()
     app = create_app(
@@ -616,6 +623,8 @@ def test_barge_in_cancels_in_flight_engine_call_and_sends_clear() -> None:
 
     class BlockingTransport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(200)
             engine_started.set()
             try:
                 await asyncio.sleep(10.0)
@@ -638,12 +647,8 @@ def test_barge_in_cancels_in_flight_engine_call_and_sends_clear() -> None:
             ws.send_text(start_message(mint(SECRET, call1, 60), call1))
             _send_twilio_audio(ws, stream_sid, tone_ms=400, silence_ms=400)
             assert engine_started.wait(timeout=3.0)
-            # Drain Turn 1's initial turn-start clear before sending barge-in speech.
-            initial_clear = json.loads(ws.receive_text())
-            assert initial_clear == {"event": "clear", "streamSid": stream_sid}
-            _send_twilio_audio(ws, stream_sid, tone_ms=100, silence_ms=0)
-            barge_in_clear = json.loads(ws.receive_text())
-            assert barge_in_clear == {"event": "clear", "streamSid": stream_sid}
+            # A second question replaces the call in flight once its turn ends.
+            _send_twilio_audio(ws, stream_sid, tone_ms=100, silence_ms=400)
             assert engine_cancelled.wait(timeout=2.0)
             ws.close(1000)
             assert finished.wait(timeout=2.0)
@@ -719,7 +724,10 @@ def test_answered_turn_logs_per_stage_latency_without_text(
         "tts_first_byte_ms",
         "transport_ms",
         "server_ms",
+        "filler",
+        "first_sound_ms",
     }
+    assert turn["filler"] is False and turn["first_sound_ms"] is None
     summaries = [fields for event, fields in logged if event == "voice_call_latency"]
     assert len(summaries) == 1
     assert summaries[0]["turns"] == 1

@@ -25,15 +25,22 @@ class Clock:
         self.now += ms / 1000
 
 
+def _speak(latency: TurnLatency, context: str = "c", text: str = "reply") -> None:
+    """What the probe and the socket wrapper report for one spoken text."""
+    latency.speech_announced(text, context)
+    if mark := latency.tts_audio(context):
+        latency.audio_marked(mark)
+
+
 def _answered_turn(latency: TurnLatency, clock: Clock) -> None:
     latency.speech_ended(stop_secs=0.2)
     clock.advance(30)
     latency.turn_committed()
     clock.advance(800)
     latency.engine_replied(engine_ms=795.04, outcome="answered")
-    latency.speech_requested()
+    latency.speech_requested("reply")
     clock.advance(150)
-    latency.tts_audio()
+    _speak(latency)
     clock.advance(20)
     latency.audio_sent()
 
@@ -45,7 +52,7 @@ def test_answered_turn_emits_every_stage_once() -> None:
 
     _answered_turn(latency, clock)
     # Later audio of the same reply must not emit a second record.
-    latency.tts_audio()
+    _speak(latency)
     clock.advance(20)
     latency.audio_sent()
 
@@ -58,6 +65,8 @@ def test_answered_turn_emits_every_stage_once() -> None:
             "tts_first_byte_ms": 150.0,
             "transport_ms": 20.0,
             "server_ms": 1200.0,
+            "filler": False,
+            "first_sound_ms": None,
         }
     ]
     assert not latency.awaiting_audio_send
@@ -72,9 +81,9 @@ def test_interrupted_or_silent_turns_log_nothing() -> None:
     latency.speech_ended(stop_secs=0.2)
     latency.turn_committed()
     latency.engine_replied(engine_ms=500, outcome="answered")
-    latency.speech_requested()
+    latency.speech_requested("reply")
     latency.reset()
-    latency.tts_audio()
+    _speak(latency)
     latency.audio_sent()
     # Media written before any reply audio (or for an empty reply) is not a sample.
     latency.speech_ended(stop_secs=0.2)
@@ -104,8 +113,8 @@ def test_missing_vad_mark_leaves_its_stages_empty() -> None:
 
     latency.turn_committed()
     latency.engine_replied(engine_ms=10, outcome="answered")
-    latency.speech_requested()
-    latency.tts_audio()
+    latency.speech_requested("reply")
+    _speak(latency)
     latency.audio_sent()
 
     record = emitted[0]
@@ -134,8 +143,8 @@ def test_call_summary_leaves_out_failed_turns() -> None:
     latency.speech_ended(stop_secs=0.2)
     latency.turn_committed()
     latency.engine_replied(engine_ms=8000, outcome="failed")
-    latency.speech_requested()
-    latency.tts_audio()
+    latency.speech_requested("reply")
+    _speak(latency)
     latency.audio_sent()
 
     assert len(latency.records) == 2
@@ -233,3 +242,71 @@ def test_failed_and_busy_turns_count_only_when_asked(
     main(["--all-outcomes", str(logs)])
     summary = json.loads(capsys.readouterr().out)
     assert summary["engine_ms"] == {"n": 4, "p50": 700.0, "p95": 8000.0}
+
+
+def test_noise_while_the_engine_works_keeps_the_turn_being_timed() -> None:
+    now = [0.0]
+    records: list[dict[str, object]] = []
+    latency = TurnLatency(emit=records.append, clock=lambda: now[0])
+    latency.speech_ended(0.2)
+    latency.turn_committed()
+    now[0] = 1.0
+    latency.speech_ended(0.2)  # a cough
+    latency.engine_replied(900.0, "answered")
+    latency.speech_requested("reply")
+    _speak(latency)
+    latency.audio_sent()
+    assert records[0]["server_ms"] == 1200.0
+
+
+def test_filler_audio_is_timed_apart_from_the_reply() -> None:
+    clock = Clock()
+    latency = TurnLatency(emit=lambda _r: None, clock=clock)
+    latency.speech_ended(stop_secs=0.2)
+    latency.turn_committed()
+    clock.advance(500)
+    latency.filler_requested("One moment.")
+    _speak(latency, "f", "One moment.")
+    latency.audio_sent()
+    clock.advance(300)
+    latency.engine_replied(800, "answered")
+    latency.speech_requested("reply")
+    latency.audio_sent()  # more filler media: not the reply
+    clock.advance(100)
+    _speak(latency)
+    latency.audio_sent()
+
+    (record,) = latency.records
+    assert record["filler"] is True
+    assert record["first_sound_ms"] == 700.0
+    assert record["tts_first_byte_ms"] == 100.0
+    assert record["server_ms"] == 1100.0
+
+
+def test_unidentified_reply_audio_leaves_its_stages_empty() -> None:
+    latency = TurnLatency(emit=lambda _r: None, clock=Clock())
+    latency.speech_ended(stop_secs=0.2)
+    latency.turn_committed()
+    latency.engine_replied(10, "answered")
+    latency.speech_requested("reply")
+    assert latency.tts_audio(None) is None  # audio that names no context
+    latency.audio_sent()
+    assert latency.records == []
+    latency.flush()
+
+    (record,) = latency.records
+    assert record["engine_ms"] == 10
+    assert [record[k] for k in ("tts_first_byte_ms", "transport_ms", "server_ms")] == [None] * 3
+
+
+def test_a_mark_from_a_dropped_turn_is_ignored() -> None:
+    latency = TurnLatency(emit=lambda _r: None, clock=Clock())
+    latency.turn_committed()
+    latency.engine_replied(10, "answered")
+    latency.speech_requested("reply")
+    latency.speech_announced("reply", "old")
+    stale = latency.tts_audio("old")
+    latency.turn_committed()
+    assert stale is not None
+    latency.audio_marked(stale)
+    assert not latency.awaiting_audio_send

@@ -36,6 +36,8 @@ class TokenVerifier:
         current = time.time() if now is None else now
         if not isinstance(token, str) or len(token) > MAX_TOKEN_CHARS or not call_sid:
             return False
+        if not token.isascii():
+            return False  # compare_digest raises on non-ASCII text
         expires_text, _, signature = token.partition(".")
         if not expires_text.isdigit() or not signature:
             return False
