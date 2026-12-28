@@ -44,7 +44,8 @@ def test_job_arguments_are_accepted_by_the_benchmark(
 ) -> None:
     spec = load("qwen3.5-4b").manifest()
     _, options = service_bench.plan("qwen3.5-4b", "t2-ragbench-finqa", "retrieved", 5, "", False)
-    for name, value in service_bench.engine_env(spec, options, "loopback-key").items():
+    recorded = {"model": "org/embed", "revision": "0" * 40, "runtime": "st", "dimensions": 2048}
+    for name, value in service_bench.engine_env(spec, options, recorded).items():
         monkeypatch.setenv(name, value)
     output = tmp_path / "run.json"
     argv = service_bench.benchmark_argv(spec, "t2-ragbench-finqa", "retrieved", options, output)
@@ -52,9 +53,9 @@ def test_job_arguments_are_accepted_by_the_benchmark(
     settings = service.build_settings(args)
     assert isinstance(settings, Settings)
     assert args.qdrant_url == service.IN_PROCESS and not args.resume
-    assert settings.retrieval_backend == "qdrant" and settings.embedding_dimensions == 768
+    assert settings.retrieval_backend == "qdrant" and settings.embedding_dimensions == 2048
     assert settings.llm_extra_body == spec["modes"]["off"]["extra_body"]
-    assert settings.llm_tool_mode == "prompted" and settings.reranker_url
+    assert settings.llm_tool_mode == "prompted" and settings.embedding_model == "org/embed"
     Path(f"{output}.progress.jsonl").write_text("{}\n")
     resumed = service_bench.benchmark_argv(spec, "t2-ragbench-finqa", "retrieved", options, output)
     assert "--resume" in resumed

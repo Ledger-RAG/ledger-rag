@@ -1,10 +1,11 @@
 """The product benchmark (``evaluation.benchmarks.service``) for any registered model on GPUs.
 
-One container per model serves everything on 127.0.0.1: the pinned LLM, the embedder and the
-reranker (all vLLM, the reranker behind the ``compute/reranker.py`` proxy), with Qdrant in
-process. Nothing is deployed or exposed. The benchmark runs in a second environment built from
-the hash-pinned engine lockfile, so vLLM's dependencies never change the product's. Reports and
-resumable progress go to ``ledger-data:/service/<run_id>-*``; ``timeout`` bounds the cost.
+One container per model serves the pinned LLM with vLLM on 127.0.0.1. Embeddings come from the
+recordings of ``compute/retrieval_lab.py`` on the ``ledger-lab`` volume, replayed as an ordinary
+embedding server, so the GPU is paid for the LLM only; Qdrant runs in process. Nothing is
+deployed or exposed. The benchmark runs in a second environment built from the hash-pinned
+engine lockfile, so vLLM's dependencies never change the product's. Reports and resumable
+progress go to ``ledger-data:/service/<run_id>-*``; ``timeout`` bounds the cost.
 
 Print the plan and the cost ceiling without starting anything::
 
@@ -21,11 +22,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import secrets
 import subprocess
 import sys
-import threading
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
@@ -38,13 +38,16 @@ from compute.reasoning import _wait_ready as wait_ready
 HERE = Path(__file__).resolve().parent
 DATA = Path("/data")
 ENGINE_PYTHON = "/opt/engine/bin/python"
-EMBEDDING_MODEL = "Alibaba-NLP/gte-modernbert-base"
-EMBEDDING_REVISION = "e7f32e3c00f91d699e8c43b53106206bcc72bb22"
-EMBEDDING_DIMENSIONS = 768
-RERANKER_KEY = "0.6b"
-EMBED_PORT, RERANK_PORT, PROXY_PORT = 8003, 8001, 8002
-# Shares of one GPU; vLLM sizes each server against what the earlier ones left free.
-MEMORY_SHARE = {"llm": "0.65", "embedding": "0.10", "reranker": "0.15"}
+LAB = Path("/lab")
+EMBED_PORT = 9100
+EMBEDDER = "nemotron-embed-1b"
+# The recordings that hold everything each dataset embeds: its pages, its questions and the
+# searches the planner derives from them (``python -m ledger_rag.evaluation.benchmarks.pages``).
+RECORDED = {
+    "t2-ragbench-finqa": ("t2_finqa_v1", "planned_v1", "planned_v2"),
+    "t2-ragbench-tatdqa": ("t2_tatdqa_v1", "planned_v1", "planned_v2"),
+    "financebench": ("financebench_v1", "planned_v1", "planned_v2"),
+}
 STARTUP_SECONDS = 20 * 60
 TIMEOUT_SECONDS = 60 * 60
 CPU_CORES, MEMORY_GIB = 4, 32
@@ -69,35 +72,15 @@ def ceiling_usd(gpu: str) -> float:
     return round(TIMEOUT_SECONDS * rate, 2)
 
 
-def with_memory_share(argv: list[str], share: str) -> list[str]:
-    out = list(argv)
-    out[out.index("--gpu-memory-utilization") + 1] = share
-    return out
+def recordings(datasets: list[str]) -> list[Path]:
+    names = dict.fromkeys(name for dataset in datasets for name in RECORDED[dataset])
+    return [LAB / "vectors" / name / f"{EMBEDDER}.npz" for name in names]
 
 
-def embedding_argv() -> list[str]:
-    return [
-        "vllm",
-        "serve",
-        EMBEDDING_MODEL,
-        "--revision",
-        EMBEDDING_REVISION,
-        "--tokenizer-revision",
-        EMBEDDING_REVISION,
-        "--runner",
-        "pooling",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(EMBED_PORT),
-        "--gpu-memory-utilization",
-        MEMORY_SHARE["embedding"],
-        "--disable-uvicorn-access-log",
-    ]
-
-
-def engine_env(spec: dict[str, Any], options: dict[str, Any], key: str) -> dict[str, str]:
-    """Product settings for the loopback servers and the model's registry generation mode."""
+def engine_env(
+    spec: dict[str, Any], options: dict[str, Any], recorded: dict[str, Any]
+) -> dict[str, str]:
+    """Product settings for the recorded embedder and the model's registry generation mode."""
     mode = spec["modes"][options.get("mode") or spec["default_mode"]]
     env = {
         "LEDGER_LLM_TEMPERATURE": str(mode["temperature"]),
@@ -107,8 +90,11 @@ def engine_env(spec: dict[str, Any], options: dict[str, Any], key: str) -> dict[
         "LEDGER_LLM_TOOL_MODE": (
             "native" if "--enable-auto-tool-choice" in spec["vllm_args"] else "prompted"
         ),
-        "LEDGER_RERANKER_API_KEY": key,
-        "LEDGER_EMBEDDING_SPACE_ID": f"vllm-{VLLM_VERSION}:{EMBEDDING_MODEL}@{EMBEDDING_REVISION}",
+        "LEDGER_EMBEDDING_MODEL": recorded["model"],
+        "LEDGER_EMBEDDING_DIMENSIONS": str(recorded["dimensions"]),
+        "LEDGER_EMBEDDING_SPACE_ID": (
+            f"{recorded['runtime']}:{recorded['model']}@{recorded['revision']}"
+        ),
         "LEDGER_BENCHMARK_GIT_COMMIT": str(options.get("git_commit") or ""),
     }
     if mode.get("reasoning_effort"):
@@ -132,12 +118,6 @@ def benchmark_argv(
         spec["served_name"],
         "--embedding-url",
         f"http://127.0.0.1:{EMBED_PORT}/v1",
-        "--embedding-model",
-        EMBEDDING_MODEL,
-        "--embedding-dimensions",
-        str(EMBEDDING_DIMENSIONS),
-        "--reranker-url",
-        f"http://127.0.0.1:{PROXY_PORT}",
         "--concurrency",
         str(options["concurrency"]),
         "--seed",
@@ -145,6 +125,8 @@ def benchmark_argv(
         "--output",
         str(output),
     ]
+    if options.get("solver_samples") is not None:
+        argv += ["--solver-samples", str(options["solver_samples"])]
     if options.get("limit"):
         argv += ["--limit", str(options["limit"])]
     if options.get("split"):
@@ -175,52 +157,43 @@ image = (
             "NO_PROXY": "127.0.0.1,localhost",
         }
     )
-    .add_local_file(HERE / "qwen3_reranker.jinja", "/opt/ledger/qwen3_reranker.jinja")
     .add_local_python_source("ledger_rag", "compute")
 )
 app = modal.App("ledger-service-benchmark", image=image)
 hf_volume = modal.Volume.from_name("ledger-llm-hf-cache", create_if_missing=True)
 vllm_volume = modal.Volume.from_name("ledger-llm-vllm-cache", create_if_missing=True)
 data_volume = modal.Volume.from_name("ledger-data", create_if_missing=True)
-
-
-def _serve_proxy(key: str) -> None:
-    import uvicorn
-
-    from compute.reranker import create_proxy
-
-    config = uvicorn.Config(
-        create_proxy(RERANKER_KEY, key), host="127.0.0.1", port=PROXY_PORT, access_log=False
-    )
-    threading.Thread(target=uvicorn.Server(config).run, daemon=True).start()
+lab_volume = modal.Volume.from_name("ledger-lab", create_if_missing=True)
 
 
 @app.function(
     gpu="L40S",
-    volumes={HF_CACHE: hf_volume, VLLM_CACHE: vllm_volume, str(DATA): data_volume},
+    volumes={
+        HF_CACHE: hf_volume,
+        VLLM_CACHE: vllm_volume,
+        str(DATA): data_volume,
+        str(LAB): lab_volume,
+    },
     timeout=TIMEOUT_SECONDS,
     cpu=CPU_CORES,
     memory=MEMORY_GIB * 1024,
     retries=0,
 )
 def run(spec: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
-    from compute.reranker import vllm_command
-
     started = time.time()
-    servers = [
-        (with_memory_share(vllm_argv(spec), MEMORY_SHARE["llm"]), PORT),
-        (embedding_argv(), EMBED_PORT),
-        (with_memory_share(vllm_command(RERANKER_KEY), MEMORY_SHARE["reranker"]), RERANK_PORT),
-    ]
-    key = secrets.token_urlsafe(32)  # Loopback only; the reranker settings require one.
+    replay = [ENGINE_PYTHON, "-m", "ledger_rag.evaluation.replay", "--port", str(EMBED_PORT)]
+    replay += ["--vectors", *map(str, recordings(options["datasets"]))]
+    base = {**os.environ, "PYTHONPATH": "/root"}
     processes: list[subprocess.Popen[bytes]] = []
     results: list[dict[str, Any]] = []
     try:
-        for argv, port in servers:  # One at a time: vLLM measures free memory at startup.
-            processes.append(subprocess.Popen(argv))
-            wait_ready(processes[-1], started + STARTUP_SECONDS, port)
-        _serve_proxy(key)
-        env = {**os.environ, **engine_env(spec, options, key), "PYTHONPATH": "/root"}
+        processes.append(subprocess.Popen(replay, env=base))
+        processes.append(subprocess.Popen(vllm_argv(spec)))
+        wait_ready(processes[0], started + STARTUP_SECONDS, EMBED_PORT)
+        wait_ready(processes[1], started + STARTUP_SECONDS, PORT)
+        with urllib.request.urlopen(f"http://127.0.0.1:{EMBED_PORT}/health", timeout=30) as reply:
+            recorded = json.load(reply)["embedders"][0]
+        env = base | engine_env(spec, options, recorded)
         for dataset in options["datasets"]:
             for setting in options["settings"]:
                 name = f"{options['run_id']}-{spec['id']}-{dataset}-{setting}.json"
@@ -251,13 +224,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--datasets", default="t2-ragbench-finqa")
     parser.add_argument("--settings", default="oracle,retrieved")
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--solver-samples", type=int, default=None)
     parser.add_argument("--split", default="")
     parser.add_argument("--unseal-test", action="store_true")
     return parser
 
 
 def plan(
-    models: str, datasets: str, settings: str, limit: int, split: str, unseal_test: bool
+    models: str,
+    datasets: str,
+    settings: str,
+    limit: int,
+    split: str,
+    unseal_test: bool,
+    solver_samples: int | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Validated model specs and options; raises before anything could be started."""
     from ledger_rag.evaluation.benchmarks import service
@@ -270,8 +250,8 @@ def plan(
     if hosted := [spec.id for spec in specs if spec.kind != "vllm"]:
         raise ValueError(f"hosted models run locally, not on Modal: {', '.join(hosted)}")
     chosen, kinds = names(datasets), names(settings)
-    if not specs or not chosen or set(chosen) - set(service.DATASETS):
-        raise ValueError(f"choose models and datasets from: {', '.join(service.DATASETS)}")
+    if not specs or not chosen or set(chosen) - set(RECORDED):
+        raise ValueError(f"choose models and datasets from: {', '.join(RECORDED)}")
     if not kinds or set(kinds) - {"oracle", "retrieved"}:
         raise ValueError("settings are oracle and retrieved")
     if split == "test" and not unseal_test:
@@ -289,7 +269,8 @@ def plan(
         "limit": limit or None,
         "split": split or None,
         "unseal_test": unseal_test,
-        "concurrency": 8,
+        "solver_samples": solver_samples,
+        "concurrency": 32,
         "seed": 13,
     }
     return specs, options
@@ -299,7 +280,7 @@ def describe(specs: list[Any], options: dict[str, Any]) -> str:
     lines = [
         f"datasets={','.join(options['datasets'])} settings={','.join(options['settings'])} "
         f"limit={options['limit'] or 'all'} split={options['split'] or 'default'}",
-        f"servers per container: LLM, {EMBEDDING_MODEL}, Qwen3-Reranker-{RERANKER_KEY}",
+        f"served per container: the LLM; recorded {EMBEDDER} vectors",
     ]
     lines += [
         f"{spec.id}: 1 x {spec.gpu}, timeout {TIMEOUT_SECONDS // 60} min, "
@@ -319,12 +300,14 @@ def main(
     limit: int = 0,
     split: str = "",
     unseal_test: bool = False,
+    solver_samples: int = -1,
     run_id: str = "",
     output: str = "",
 ) -> None:
     from ledger_rag.evaluation.benchmarks.reasoning import git_commit
 
-    specs, options = plan(models, datasets, settings, limit, split, unseal_test)
+    samples = solver_samples if solver_samples >= 0 else None  # None: the product's default.
+    specs, options = plan(models, datasets, settings, limit, split, unseal_test, samples)
     print(describe(specs, options))
     options |= {"run_id": run_id or uuid.uuid4().hex, "git_commit": git_commit()}
     print(f"run id {options['run_id']} (pass --run-id to resume)")
@@ -350,7 +333,13 @@ def dry_run(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         specs, options = plan(
-            args.models, args.datasets, args.settings, args.limit, args.split, args.unseal_test
+            args.models,
+            args.datasets,
+            args.settings,
+            args.limit,
+            args.split,
+            args.unseal_test,
+            args.solver_samples,
         )
     except ValueError as exc:
         print(exc, file=sys.stderr)

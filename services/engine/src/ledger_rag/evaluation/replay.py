@@ -117,8 +117,8 @@ def create_replay(vectors: Sequence[Path], scores: Sequence[Path] = ()) -> FastA
     app = FastAPI(docs_url=None, openapi_url=None)
 
     @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "embedders": [encoder.meta for encoder in encoders.values()]}
 
     @app.post("/v1/embeddings")
     def embeddings(request: EmbeddingRequest) -> dict[str, Any]:

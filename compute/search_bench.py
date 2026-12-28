@@ -23,6 +23,7 @@ import sys
 import time
 import urllib.request
 import uuid
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -99,7 +100,7 @@ def _resume_optimizer() -> None:
             pass
 
 
-def _settle(seconds: float = 1500) -> dict[str, Any]:
+def _settle(seconds: float = 5400) -> dict[str, Any]:
     """Wait until the index is built: searching earlier measures the build, not the index."""
     deadline, quiet, resumed = time.monotonic() + seconds, 0, float("-inf")
     while quiet < 5:
@@ -130,6 +131,89 @@ def _memory(pid: int) -> dict[str, float]:
     return found
 
 
+_shared: dict[str, Any] = {}  # Read by forked workers, so the vectors exist in memory once.
+
+
+def _add_part(shard: int) -> list[tuple[str, str, str]]:
+    """Index every ``shards``-th filing; returns ``(document, passage, text key)`` rows."""
+    from ledger_rag.evaluation.benchmarks import finqa
+    from ledger_rag.evaluation.datasets import edgar_corpus
+    from ledger_rag.evaluation.evidence import text_key
+    from ledger_rag.evaluation.replay import shorten
+    from ledger_rag.ingestion.chunking import chunk_document, contextual_text
+    from ledger_rag.retrieval.qdrant import QdrantRetriever
+
+    args, recorded = _shared["args"], _shared["recorded"]
+    rows: list[tuple[str, str, str]] = []
+
+    async def index() -> None:
+        store = QdrantRetriever(finqa.bench_settings(args))
+        store._staging_collection = True  # Created by the parent process for this run only.
+        batch: list[Any] = []
+
+        async def flush() -> None:
+            keys = [text_key(contextual_text(chunk)) for chunk in batch]
+            vectors = shorten(recorded.take(keys), args.embedding_dimensions).tolist()
+            found = {chunk.id: row for chunk, row in zip(batch, vectors, strict=True)}
+            await store.append_staging(batch, dense=found)
+            for chunk, key in zip(batch, keys, strict=True):
+                rows.append((chunk.document_id, f"{chunk.document_id}#{chunk.ordinal}", key))
+            batch.clear()
+
+        try:
+            for path in _shared["paths"]:
+                for document in edgar_corpus.documents(path, finqa.TENANT, shard, args.shards):
+                    for chunk in chunk_document(document, profile=args.chunk_profile):
+                        batch.append(chunk)
+                        if len(batch) == 256:
+                            await flush()
+            if batch:
+                await flush()
+        finally:
+            await store.close()
+
+    asyncio.run(index())
+    return rows
+
+
+def _add_filings(
+    args: Any, recorded: Any, options: dict[str, Any], distractors: Path
+) -> dict[str, str]:
+    """Add whole years of 10-K filings from several processes, as a large first load would be.
+
+    Leaves a stub per document in ``distractors``: the questions only need to know that these
+    documents exist, and parsing gigabytes again for every search setting measures nothing.
+    """
+    import multiprocessing
+
+    from ledger_rag.core.models import Document
+    from ledger_rag.evaluation.benchmarks import finqa
+    from ledger_rag.evaluation.datasets import edgar_corpus
+    from ledger_rag.evaluation.datasets.fetch import fetch_artifact
+
+    chosen = [edgar_corpus.FILINGS[part] for part in options["filings"]]
+    for filings in chosen:
+        fetch_artifact(filings, distractors.parent)
+    args.shards = options["cpus"]
+    paths = [distractors.parent / filings.filename for filings in chosen]
+    _shared.update(args=args, recorded=recorded, paths=paths)
+    with multiprocessing.get_context("fork").Pool(args.shards) as pool:
+        rows = [row for part in pool.map(_add_part, range(args.shards)) for row in part]
+    with distractors.open("w") as out:
+        for document in dict.fromkeys(row[0] for row in rows):
+            stub = Document(
+                id=document,
+                tenant_id=finqa.TENANT,
+                title="10-K",
+                text="-",
+                source="https://huggingface.co/datasets/eloukas/edgar-corpus",
+                published_at=date(2020, 12, 31),
+                allowed_groups=[edgar_corpus.GROUP],
+            )
+            out.write(stub.model_dump_json() + "\n")
+    return {passage: key for _, passage, key in rows}
+
+
 @app.function(
     cpu=(CPUS, CPUS),
     memory=MEMORY_MB,
@@ -143,8 +227,7 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
 
     from ledger_rag.core.config import Quantization
     from ledger_rag.evaluation.benchmarks import finqa, pages
-    from ledger_rag.evaluation.datasets import edgar_corpus
-    from ledger_rag.evaluation.datasets.fetch import fetch_artifact, fetch_verified
+    from ledger_rag.evaluation.datasets.fetch import fetch_verified
     from ledger_rag.evaluation.evidence import text_key
     from ledger_rag.evaluation.replay import Recorded, neighbour_recall
     from ledger_rag.ingestion.chunking import contextual_text
@@ -176,22 +259,16 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
     ]  # fmt: skip
     distractors = data / "edgar" / "distractors.jsonl"
     if options["filings"]:
-        distractors.parent.mkdir(parents=True)
-        with distractors.open("w") as out:
-            for part in options["filings"]:
-                filings = edgar_corpus.FILINGS[part]
-                fetch_artifact(filings, distractors.parent)
-                path = distractors.parent / filings.filename
-                for document in edgar_corpus.documents(path, finqa.TENANT):
-                    out.write(document.model_dump_json() + "\n")
-                path.unlink()
         common += ["--distractors", str(distractors)]
 
-    def run(*argv: str) -> dict[str, Any]:
+    def arguments(*argv: str) -> Any:
         parser = bench.build_parser()
         args = parser.parse_args([*argv, *common])
         bench.validate_args(parser, args)
-        return asyncio.run(bench.execute(args))
+        return args
+
+    def run(*argv: str) -> dict[str, Any]:
+        return asyncio.run(bench.execute(arguments(*argv)))
 
     Path("/tmp/qdrant").mkdir()
     server = _start_qdrant()
@@ -205,7 +282,15 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
     )  # fmt: skip
     _wait(f"{REPLAY}/health")
     started = time.perf_counter()
+    if options["filings"]:
+        distractors.parent.mkdir(parents=True)
+        distractors.touch()
     ingest = run("ingest")["ingest"]
+    filings: dict[str, str] = {}
+    if options["filings"]:
+        filings = _add_filings(arguments("ingest"), recorded, options, distractors)
+        ingest |= {"chunks": ingest["chunks"] + len(filings)}
+        ingest |= {"seconds": round(time.perf_counter() - started, 1)}
     _settle()
     indexed = round(time.perf_counter() - started, 1)
     # A restart drops build-time memory, as after any deployment.
@@ -215,13 +300,11 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
     info = _settle()
     corpus, cases = finqa.load(data / "finqa")
     corpus.chunk_profile = options["chunk_profile"]
-    if options["filings"]:
-        finqa.add_distractors(corpus, distractors)
     passages = {
         f"{chunk.document_id}#{chunk.ordinal}": text_key(contextual_text(chunk))
         for document_id in (corpus.documents if dataset == "finqa" else ())
         for chunk in corpus.evidence(document_id).chunks
-    }
+    } | filings
     questions = {case.id: text_key(case.question) for case in cases}
     # Every point counts: a passage that repeats verbatim takes several of the nearest places.
     indexed_keys = list(passages.values())
