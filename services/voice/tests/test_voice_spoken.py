@@ -263,6 +263,24 @@ def test_financial_phrases(source: str, expected: str) -> None:
         ),
         ("Revenue ($150 million), margin 25%.", "Revenue, 150 million dollars, margin 25 percent."),
         # Accounting negatives keep their sign, also inside sentences.
+        (
+            "Net income was $30 million in 2023 and ($120 million) in 2024.",
+            "Net income was 30 million dollars in 2023 and negative 120 million dollars in 2024.",
+        ),
+        (
+            "Growth was 12% in 2023 and (3%) in 2024.",
+            "Growth was 12 percent in 2023 and negative 3 percent in 2024.",
+        ),
+        ("Net income totaled ($120 million).", "Net income totaled negative 120 million dollars."),
+        (
+            "It was $5 million compared with ($120 million).",
+            "It was 5 million dollars compared with negative 120 million dollars.",
+        ),
+        (
+            "Net income: 2023 $30 million, 2024 ($120 million)",
+            "Net income: 2023 30 million dollars, 2024 negative 120 million dollars",
+        ),
+        ("Net income ($120 million)", "Net income negative 120 million dollars"),
         ("Net income was ($120 million).", "Net income was negative 120 million dollars."),
         ("Net income: (3.2%)", "Net income: negative 3.2 percent"),
         ("Net margin (3.2%)", "Net margin negative 3.2 percent"),

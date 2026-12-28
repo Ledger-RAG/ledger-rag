@@ -24,4 +24,4 @@ Terms used across this handbook, with the source that defines each one.
 | RRF | Reciprocal rank fusion of dense, sparse or sub-query result lists | [qdrant.py](../../services/engine/src/ledger_rag/retrieval/qdrant.py) |
 | Tenant | The isolation boundary taken from the token's tenant claim (`LEDGER_OIDC_TENANT_CLAIM`, default `tenant_id`), or a configured default or demo tenant | [auth.py](../../services/engine/src/ledger_rag/security/auth.py) |
 | Tool budget | `LEDGER_MAX_TOOL_ROUNDS` rounds of tool calls per chat request, at most 4 calls each; up to 2 rounds that only correct unusable calculator or argument errors are free | [chat.py](../../services/engine/src/ledger_rag/orchestration/chat.py#L283-L350) |
-| Verification mode | `off`, `flag` or `enforce`; `enforce` abstains on unsupported numbers | [verification.py](../../services/engine/src/ledger_rag/generation/verification.py#L461-L552) |
+| Verification mode | `off`, `flag` or `enforce`; `enforce` abstains on unsupported numbers | [verification.py](../../services/engine/src/ledger_rag/generation/verification.py#L505-L596) |

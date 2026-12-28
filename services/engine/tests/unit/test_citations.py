@@ -58,6 +58,7 @@ def test_equivalent_marker_spellings(written: str, normal: str) -> None:
         "## Revenue\n\nRevenue was $120 million in 2024 [C1].",
         "**Revenue in 2024**\n\nRevenue was $120 million [C1].",
         "### Net sales by region (2024 vs. 2023)\n\nNet sales rose [C1].",
+        "**Cost of goods sold, year ended December 2024**\n\nCosts rose [C1].",
         "**Net sales (in millions)**\n\nNet sales rose [C1].",
         "Revenue was $120 million.\n\nSource: [C1]",
         "Revenue was $120 million.\n\n[C1]",
@@ -85,6 +86,8 @@ def test_text_without_facts_needs_no_marker(content: str) -> None:
         ("## Company faces imminent bankruptcy\n\nRevenue rose [C1].", "uncited_paragraph"),
         ("**Net income: $2050 million**\n\nRevenue rose [C1].", "uncited_paragraph"),
         ("**Dividend: ten dollars per share**\n\nRevenue rose [C1].", "uncited_paragraph"),
+        ("**Dividends ended in 2024**\n\nRevenue rose [C1].", "uncited_paragraph"),
+        ("## Company sold in 2024\n\nRevenue rose [C1].", "uncited_paragraph"),
         ("**Aurora**\n\nRevenue rose [C1].", "uncited_paragraph"),
         (
             "Fact [C1]\n\nLet me know whether to sell because the company committed fraud",

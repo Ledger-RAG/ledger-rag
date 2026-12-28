@@ -68,7 +68,8 @@ _PER_SHARE = re.compile(
 # the caption says. "per the balance sheet" is not such a rate.
 _PER_UNIT = re.compile(
     r"\bper[\s-]+(?!(?:the|above|below|note|books?|balance|consolidated|financial|gaap|"
-    r"statements?|segments?|cent)\b)[a-z]"
+    r"statements?|segments?|regions?|geograph\w+|categor\w+|divisions?|countr\w+|business|"
+    r"years?|quarters?|months?|cent)\b)[a-z]"
     r"|\b(?:average|realized) (?:[a-z]+ ){0,2}prices?\b|\baverage daily rate\b"
     r"|\b(?:ARPU|ARPPU|RevPAR|ADR)\b",
     re.IGNORECASE,

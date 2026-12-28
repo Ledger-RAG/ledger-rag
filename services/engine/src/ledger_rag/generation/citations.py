@@ -47,7 +47,7 @@ _LABEL_WORDS = frozenset(
     items key main method notes note other results short source sources steps table takeaway
     takeaways total totals trend trends
     annual consolidated fiscal fy months month quarter quarterly quarters period periods year
-    years ended ending december march june september q1 q2 q3 q4 h1 h2
+    years december march june september q1 q2 q3 q4 h1 h2
     average basic billions business businesses category categories change changes common company
     companies country diluted division geography geographic gross group market markets millions
     net non-gaap gaap operating organic operations product products quantity region regions
@@ -61,8 +61,12 @@ _LABEL_WORDS = frozenset(
     resources return revenue revenues sales securities share shareholders shares statement
     statements stock stockholders tax taxes volume volumes working yield
     advertising administrative cost costs development general marketing research selling services
-    service subscription subscriptions sold goods
+    service subscription subscriptions goods
     """.split()
+)
+# "ended" and "sold" only as parts of these labels; alone they would state something.
+_LABEL_PHRASE = re.compile(
+    r"\b(?:(?:years?|quarters?|months?|periods?) end(?:ed|ing)|(?:goods|products) sold)\b", re.I
 )
 _LABEL_TOKEN = re.compile(r"[^\W\d_][\w'\u2019-]*|(?:19|20)\d\d|\S")
 _LABEL_PUNCTUATION = frozenset("&/,():.\u2013\u2014-")
@@ -153,6 +157,7 @@ def _is_label(heading: str, names: Collection[str]) -> bool:
     text = re.sub(
         r"\(([^()]*)\)", lambda m: "" if is_scale_note(m.group(0)) else m.group(0), heading
     )
+    text = _LABEL_PHRASE.sub("", text)
     return all(
         token in _LABEL_PUNCTUATION
         or _PERIOD_TOKEN.fullmatch(token)

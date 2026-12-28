@@ -94,9 +94,12 @@ _PARENTHESES = re.compile(
 # brackets are a minus sign.
 _VALUE_POSITION = re.compile(
     r"(?:\b(?:was|were|is|are|of|at|to|from|by|versus|vs\.?|than|lost|reported|recorded|"
-    r"posted|generated)|[:=])\s*$",
+    r"posted|generated|showed|became|totall?ed|and|or|with|about|approximately)|[:=,]"
+    r"|(?:^|[,;:]\s*|\band\s+)(?:FY\s?|fiscal (?:year )?)?(?:19|20)\d\d)\s*$",
     re.IGNORECASE,
 )
+# After these a parenthesis can only be a remark: they are never below zero.
+_NEVER_NEGATIVE = re.compile(r"\b(?:revenues?|sales|assets|debt|costs?|expenses?)\s*$", re.I)
 _SENTENCE_START = re.compile(r"[.!?]\s")
 _VERB = re.compile(
     r"\b(?:was|were|is|are|has|had|have|rose|fell|grew|reached|came|made|contributed|earned|"
@@ -248,10 +251,10 @@ def _is_aside(match: re.Match[str], before: str) -> bool:
     """
     if match["oscale"] or _VALUE_POSITION.search(before) or not before.strip():
         return False
-    if match["scale"]:
-        return True
-    if not (match["cur2"] or match["code"] or match["inner"]):
+    if not (match["cur2"] or match["code"] or match["inner"] or match["scale"]):
         return False
+    if _NEVER_NEGATIVE.search(before):
+        return True
     text = match.string
     start = max((m.end() for m in _SENTENCE_START.finditer(before)), default=0)
     end = _SENTENCE_START.search(text, match.end())

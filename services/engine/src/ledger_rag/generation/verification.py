@@ -80,38 +80,59 @@ _COUNT_WORDS = {
 }
 _COUNT_WORD = re.compile(rf"\b(?:{'|'.join(_COUNT_WORDS)})\b", re.IGNORECASE)
 # Wording around a number of the question that keeps it from reading as a finding. ``before``
-# patterns end at the number, ``after`` patterns start behind it.
+# patterns end at the number, ``after`` patterns start behind it, and none of them reaches
+# over the end of a clause: "if" in one clause does not excuse a claim in the next.
+_JOINED = (
+    r"(?:(?!\b(?:and|but|then|while|whereas|though|although|however)\b)[^,;:\u2013\u2014]|,(?=\d))"
+)
 _IF_BEFORE = re.compile(
-    r"\b(?:if|(?<!by )assuming|assume|an assumed|suppos(?:e|ing)|hypothetical(?:ly)?)\b"
-    r"(?:(?![,;](?!\d)(?!\s+(?:and|or)\b)).)*$",
-    re.IGNORECASE | re.DOTALL,
-)
-_WOULD_BEFORE = re.compile(
-    r"\bwould\b[^,;]*\b(?:at|with|under|given|on)\s+(?:an?\s+)?$", re.IGNORECASE
-)
-_WOULD_AFTER = re.compile(  # "10% growth on 2024 revenue would add ..."
-    r"\s*(?:(?!(?:was|were|is|are|has|had|and|but|which|that)\b)[\w%$.-]+\s+){0,10}would\b",
+    r"\b(?:if(?! you\b| asked\b)|(?<!by )assuming|assume|an assumed|suppos(?:e|ing)|"
+    rf"hypothetical(?:ly)?)\b{_JOINED}*$",
     re.IGNORECASE,
 )
-_PREMISE = r"(?:threshold|cut-?off|hurdle|assumption|scenario|hypothetical)"
+_WOULD = r"(?<!as you )(?<!as one )\bwould\b"
+_WOULD_BEFORE = re.compile(rf"{_WOULD}{_JOINED}*$", re.IGNORECASE)
+_AT_BEFORE = re.compile(r"\b(?:at|with|under|given|on)\s+(?:an?\s+)?$", re.IGNORECASE)
+_WOULD_AFTER = re.compile(  # "10% growth on 2024 revenue would add ..."
+    r"\s*(?:(?!(?:was|were|is|are|has|had|and|but|which|that|as|than|if|so)\b)[\w%$.-]+\s+)"
+    r"{0,10}would\b",
+    re.IGNORECASE,
+)
+_RATE_AFTER = re.compile(  # "With 10% growth, revenue would be ..."
+    r"\s*(?:[a-z]+\s+){0,2}(?:growth|increase|decrease|decline|rise|drop|change|reduction),"
+    r"[^.;:]*\bwould\b",
+    re.IGNORECASE,
+)
+_PREMISE = r"(?:assumption|scenario|hypothetical)"
 _PREMISE_BEFORE = re.compile(rf"\b{_PREMISE} of\s+$", re.IGNORECASE)
 _PREMISE_AFTER = re.compile(
     rf"\s*(?:(?!(?:in|under|for|at|from|to)\b)[a-z]+\s+){{0,2}}{_PREMISE}\b", re.IGNORECASE
 )
 _DENIED_BEFORE = re.compile(
     r"\b(?:not|rather than|instead of)\s+(?:(?:the|a|an|at|by|to)\s+){0,2}$"
-    r"|(?:\bnot|n['\u2019]t) (?:match|equal|support|show|confirm|mention|state)\b[^,;]{0,40}$",
+    r"|(?:\bnot|n['\u2019]t) (?:match|equal|support|show|confirm|mention|state)\b"
+    rf"(?:(?!\b(?:was|were|is|are)\b){_JOINED}){{0,40}}$",
     re.IGNORECASE,
 )
-# "above $350 million": the comparison itself is checked against the sentence's evidence.
+# "above $350 million", "below the $350 million threshold": the comparison itself is checked.
+_LIMIT = r"(?:threshold|cut-?off|hurdle)"
 _COMPARED_BEFORE = re.compile(
     r"(?P<denied>(?:\bnot|n['\u2019]t)\s+)?"
     r"(?:(?P<more>\b(?:above|over|exceed(?:s|ed|ing)?|(?:more|greater|higher|larger) than|"
-    r"at least))|(?P<less>\b(?:below|under|(?:less|lower|smaller) than|at most)))\s+$",
+    r"at least))|(?P<less>\b(?:below|under|(?:less|lower|smaller) than|at most)))\s+"
+    rf"(?P<limit>(?:the|your|this|that|an?)\s+(?:{_LIMIT}\s+of\s+)?)?$",
     re.IGNORECASE,
 )
-_COMPARED_AFTER = re.compile(r"\s*(?:[\[\].,;:!?)]|by\b|$)", re.IGNORECASE)
-_WOULD = re.compile(r"\b(?:if|(?<!by )assuming|would|hypothetical(?:ly)?)\b", re.IGNORECASE)
+_COMPARED_AFTER = re.compile(rf"\s*(?:[\[\].,;:!?)]|by\b|{_LIMIT}\b|$)", re.IGNORECASE)
+_LIMIT_AFTER = re.compile(rf"\s*(?:[a-z]+\s+)?{_LIMIT}\b", re.IGNORECASE)
+_SAME_CLAUSE = re.compile(
+    rf"{_JOINED}*(?:,\s*(?:which (?:is|was)\s+|well\s+|far\s+)?)?", re.IGNORECASE
+)
+_BY_BEFORE = re.compile(r"\bby\s+$", re.IGNORECASE)
+_COMPARISON_AFTER = re.compile(
+    r"\s*(?:above|below|over|under|(?:more|greater|higher|larger|less|lower|smaller) than)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -244,43 +265,52 @@ def _answer_numbers(content: str, question: str, names: Collection[str]) -> list
 
 
 def _comparison_holds(
-    before: str, after: str, mention: NumberMention, supported: Sequence[NumberMention]
+    segment: Segment, mention: NumberMention, supported: Sequence[NumberMention]
 ) -> bool:
-    match = _COMPARED_BEFORE.search(before)
-    if match is None or not _COMPARED_AFTER.match(after):
+    """Whether the sentence compares ``mention`` correctly with the figure just before it."""
+    start = mention.start - segment.start
+    after = segment.text[mention.end - segment.start :]
+    match = _COMPARED_BEFORE.search(segment.text[:start])
+    if match is None or not (_COMPARED_AFTER.match(after) or _LIMIT_AFTER.match(after)):
         return False
+    limit = match["limit"] or ""
+    if limit and not (re.search(_LIMIT, limit, re.IGNORECASE) or _LIMIT_AFTER.match(after)):
+        return False  # "lower than the $500 million reported in 2023" states a fact.
+    earlier = [figure for figure in supported if figure.end <= mention.start]
+    if not earlier or earlier[-1].unit != mention.unit:
+        return False
+    figure = earlier[-1]
+    if not _SAME_CLAUSE.fullmatch(segment.text[figure.end - segment.start : match.start()]):
+        return False  # another subject's figure
     above = (match["more"] is not None) != (match["denied"] is not None)
-    return any(
-        (figure.absolute >= mention.absolute) if above else (figure.absolute <= mention.absolute)
-        for figure in supported
-        if figure.unit == mention.unit
-    )
+    if above:
+        return figure.absolute >= mention.absolute
+    return figure.absolute <= mention.absolute
 
 
-def _is_premise(
-    mention: NumberMention,
-    segment: Segment,
-    supported: Sequence[NumberMention],
-    asked: Sequence[NumberMention],
-    policy: NumericPolicy,
-) -> bool:
-    """Whether a number of the question is used as a premise and not stated as a fact."""
-    if not any(
-        mention.unit == other.unit and matches(mention, _Reference(mention=other), policy)
-        for other in asked
-    ):
-        return False
+def _is_premise(mention: NumberMention, segment: Segment) -> bool:
+    """Whether a number of the question is assumed or denied and not stated as a fact."""
     before = segment.text[: mention.start - segment.start]
     after = segment.text[mention.end - segment.start :]
     return bool(
         _IF_BEFORE.search(before)
-        or _WOULD_BEFORE.search(before)
+        or (_AT_BEFORE.search(before) and _WOULD_BEFORE.search(before))
         or _WOULD_AFTER.match(after)
+        or (_AT_BEFORE.search(before) and _RATE_AFTER.match(after))
         or _PREMISE_BEFORE.search(before)
         or _PREMISE_AFTER.match(after)
         or _DENIED_BEFORE.search(before)
-        or _comparison_holds(before, after, mention, supported)
     )
+
+
+def _is_conditional(mention: NumberMention, segment: Segment, compared: bool) -> bool:
+    """Whether a result computed from a number of the question is worded as conditional."""
+    before = segment.text[: mention.start - segment.start]
+    after = segment.text[mention.end - segment.start :]
+    if _WOULD_BEFORE.search(before) or _IF_BEFORE.search(before):
+        return True
+    # "exceeds $350 million by 11.7%", "11.7% above the $350 million threshold"
+    return compared and bool(_BY_BEFORE.search(before) or _COMPARISON_AFTER.match(after))
 
 
 def check_numbers(
@@ -347,11 +377,25 @@ def check_numbers(
             check.checked += 1
             found = any(matches(mention, reference, policy) for reference in references)
             (supported if found else missing).append(mention)
-        unexplained = [m for m in missing if not _is_premise(m, segment, supported, asked, policy)]
-        if len(unexplained) < len(missing) or _WOULD.search(segment.text):
-            unexplained = [
-                m for m in unexplained if not any(matches(m, ref, policy) for ref in premised)
-            ]
+        questioned = [
+            mention
+            for mention in missing
+            if any(
+                mention.unit == other.unit and matches(mention, _Reference(mention=other), policy)
+                for other in asked
+            )
+        ]
+        compared = [m for m in questioned if _comparison_holds(segment, m, supported)]
+        unexplained = [
+            mention
+            for mention in missing
+            if mention not in compared
+            and not (mention in questioned and _is_premise(mention, segment))
+            and not (
+                any(matches(mention, reference, policy) for reference in premised)
+                and _is_conditional(mention, segment, bool(compared))
+            )
+        ]
         for mention in unexplained:
             if len(check.unsupported) < MAX_REPORTED_NUMBERS:
                 check.unsupported.append(mention.text[:64])

@@ -309,13 +309,13 @@ carries `{}` after success, including successful abstention.
 
 `[C1]` is the marker form. `[C1, C2]`, `[c1]`, ranges, linked and full-width
 brackets are rewritten to it; `(C1)`, `[1]` and a bare `Sources: C1` line count
-under narrower rules ([normalize_markers](../services/engine/src/ledger_rag/generation/citations.py#L101-L120)).
+under narrower rules ([normalize_markers](../services/engine/src/ledger_rag/generation/citations.py#L105-L124)).
 A marker covers its blank-line block. A colon lead-in shares markers with the block
 it introduces, and a sources-only line cites the block above. Plain
 headings ("Revenue by segment", a company named in the evidence title), scale notes
 and a few fixed courtesy phrases need no marker; a heading or closing line that says
 anything else is an uncited claim
-([blocks](../services/engine/src/ledger_rag/generation/citations.py#L174-L202)).
+([blocks](../services/engine/src/ledger_rag/generation/citations.py#L179-L207)).
 
 The server validates every `answer` before sending it:
 
@@ -415,7 +415,7 @@ A table number inherits the scale its caption, column or row declares ("in
 millions"); percent, ratio, per-share, per-unit ("per square foot") and count rows are not scaled by the money
 caption. A table amount with no declaration has an **unknown** scale, and an
 operation cannot mix it with an amount whose scale is stated
-([annotate](../services/engine/src/ledger_rag/generation/scale.py#L564-L568)).
+([annotate](../services/engine/src/ledger_rag/generation/scale.py#L565-L569)).
 The model's evidence carries a `table_scale` note, and each tool result carries
 `state_as`, the wording to use in the answer
 ([state_as](../services/engine/src/ledger_rag/generation/program.py#L1186-L1201)).
@@ -450,7 +450,7 @@ citation markers, list markers, dates, ordinals, `Item 7`/`Note 12`/`10-K` style
 identifiers and `FY2009`/`Q3` tokens are ignored. Full dates (`March 3, 2010`,
 `31 December 2023`) are masked with their year in the evidence too, so a date's
 year never supports an amount. A bare year-like value in an evidence table cell
-stays a value ([check_numbers](../services/engine/src/ledger_rag/generation/verification.py#L286-L372)).
+stays a value ([check_numbers](../services/engine/src/ledger_rag/generation/verification.py#L316-L416)).
 Matching:
 
 - compares scaled values (`$1.2 billion` matches `1,200 million`), with table
@@ -458,11 +458,12 @@ Matching:
   the answer: `$391,035` is not `$391,035 million`, and adding a scale the evidence
   does not state is unsupported. Only a bare number without a currency may drop a
   scale word written in prose (`120` matches `USD 120 million`);
-- accepts a number from the question only as an assumption ("if revenue grew 10%"),
-  a threshold, a denied premise ("not $500 million") or the other side of a
-  comparison that holds for a supported figure of the sentence ("$391 million is
-  above $350 million"). "As you stated, revenue was $500 million" is unsupported. A
-  calculation that uses such a number supports only sentences worded that way;
+- accepts a number from the question only as an assumption in its own clause ("if
+  revenue grew 10%"), as a denied premise ("not $500 million") or in a comparison
+  that holds for the figure just before it ("$391 million is above $350 million",
+  "below the $600 million threshold"). "As you stated, revenue was $500 million" is
+  unsupported. A result calculated from such a number needs the same wording ("it
+  would be $430 million");
 - allows rounding to the answer's displayed precision (`15.3%` matches
   `15.27 percent`), capped at `LEDGER_VERIFICATION_MAX_ROUNDING_RATIO` (5%);
   `LEDGER_VERIFICATION_RELATIVE_TOLERANCE` (default 0) adds a relative tolerance;

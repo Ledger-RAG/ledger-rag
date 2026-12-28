@@ -776,6 +776,16 @@ FALSE_PREMISE = (
         "Revenue was $391 million, below $500 million in 2023 [C1].",
         "Revenue was $500 million, if rounded [C1].",
         "Revenue was $500 million in the downside scenario [C1].",
+        "Revenue exceeded the $500 million threshold [C1].",
+        "Revenue of $391 million exceeded the $500 million threshold [C1].",
+        "If you are asking about 2024: revenue was $500 million [C1].",
+        "If asked, revenue was $500 million [C1].",
+        "Revenue was $500 million as you would expect [C1].",
+        "The filing does not mention guidance but revenue was $500 million [C1].",
+        "If costs matter, revenue was $500 million [C1].",
+        # Another subject borrows the supported figure.
+        "Revenue was $391 million and net income was above $350 million [C1].",
+        "Revenue was $391 million, and net income is above $350 million [C1].",
         # A comparison the evidence contradicts.
         "Revenue of $391 million is above $500 million [C1].",
         "Revenue of $391 million is not above $350 million [C1].",
@@ -794,6 +804,8 @@ def test_a_figure_of_the_question_is_never_released_as_a_finding(content: str) -
         "Yes, revenue of $391 million is above $350 million [C1].",
         "No, revenue of $391 million does not exceed $600 million [C1].",
         "Revenue of $391 million is below the $600 million threshold [C1].",
+        "Revenue was $391 million in fiscal 2024, which is above $350 million [C1].",
+        "Revenue was $391 million, below the threshold of $600 million [C1].",
     ],
 )
 def test_a_figure_of_the_question_can_be_denied_or_compared(content: str) -> None:
@@ -865,3 +877,33 @@ def test_a_per_unit_row_keeps_its_own_scale() -> None:
     cites = [citation(table)]
     assert check_numbers("It was $450 thousand [C1].", cites, [], POLICY).unsupported == []
     assert check_numbers("It was $450 [C1].", cites, [], POLICY).unsupported
+
+
+def test_a_conditional_clause_does_not_excuse_the_next_one() -> None:
+    cites = [citation("Revenue was $391 million in fiscal 2024.")]
+    question = "What if revenue grows 10%? How far is it above $350 million?"
+    revenue = {"citation_id": "C1", "quote": "$391 million"}
+    growth = {"op": "multiply", "args": [revenue, {"question_quote": "10%"}]}
+    total = {"op": "add", "args": [revenue, {"ref": "#0"}]}
+    gap = {"op": "percent_change", "args": [{"question_quote": "$350 million"}, revenue]}
+    runs = [run_program({"steps": steps}, cites, question) for steps in ([growth, total], [gap])]
+
+    def rejected(content: str) -> list[str]:
+        return check_numbers(content, cites, runs, POLICY, question).unsupported
+
+    for finding in (
+        "Revenue was $430.1 million in 2024, if you need the figure [C1].",
+        "Revenue grew by $39.1 million and margins would widen [C1].",
+        "Margins would widen and revenue grew by $39.1 million [C1].",
+        "Revenue grew 10% as you would expect [C1].",
+        "Revenue rose by 11.7% [C1].",
+    ):
+        assert rejected(finding), finding
+    for conditional in (
+        "With 10% growth, revenue would be $430.1 million [C1].",
+        "If revenue grew 10%, it would be $430.1 million [C1].",
+        "Growth of 10% would add $39.1 million [C1].",
+        "Revenue would be $430.1 million at 10% growth [C1].",
+        "Revenue of $391 million exceeds $350 million by 11.7% [C1].",
+    ):
+        assert rejected(conditional) == [], conditional
