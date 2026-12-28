@@ -1156,6 +1156,18 @@
         "kind": "generation"
       },
       {
+        "stage": "generation",
+        "status": "started",
+        "label": "Generating answer",
+        "kind": "generation"
+      },
+      {
+        "stage": "generation",
+        "status": "completed",
+        "label": "Generating answer",
+        "kind": "generation"
+      },
+      {
         "stage": "validation",
         "status": "started",
         "label": "Validating citations",

@@ -1,7 +1,6 @@
 import pytest
 
 from ledger_rag.security.pii import (
-    PiiBlockedError,
     PiiKind,
     PiiMode,
     PiiPolicy,
@@ -128,17 +127,12 @@ def test_off_mode_is_passthrough() -> None:
     assert result.counts == {}
 
 
-def test_block_mode_withholds_text_and_error_has_no_values() -> None:
+def test_block_mode_withholds_text() -> None:
     blocker = PiiRedactor(PiiPolicy(mode=PiiMode.BLOCK))
     result = blocker.process("my ssn is 078-05-1120")
     assert result.blocked
     assert result.text == ""
     assert not result.changed
-    with pytest.raises(PiiBlockedError) as info:
-        blocker.enforce("my ssn is 078-05-1120")
-    assert "078" not in str(info.value)
-    assert info.value.counts == {"ssn": 1}
-    assert blocker.enforce("plain text").text == "plain text"
 
 
 def test_count_does_not_rewrite() -> None:
@@ -182,3 +176,34 @@ def test_email_allowlist_is_case_insensitive_for_the_policy_too() -> None:
     policy = PiiPolicy(allow_email_domains=frozenset({"Apple.COM"}))
     assert policy.allow_email_domains == frozenset({"apple.com"})
     assert PiiRedactor(policy).process("ir@apple.com").counts == {}
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "Net sales 394 32 3654",
+        "2023 412 35 2022 398",
+        "Change +12.50 10.25 11.75 9.80 percent",
+        "Organic growth +5.20 2023 2022",
+        "Loss (125) 340 2019",
+        "Delta +120 340 2023 2022",
+    ],
+)
+def test_table_figures_are_not_redacted(row: str) -> None:
+    assert PiiRedactor().process(row).text == row
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "SSN 078 05 1120",
+        "078-05-1120",
+        "+44 20 7946 0958",
+        "+1 415-555-2671",
+        "+1.415.555.2671",
+        "(415) 555-2671",
+        "call (415) 555 2671",
+    ],
+)
+def test_real_identifiers_are_still_redacted(text: str) -> None:
+    assert PiiRedactor().process(text).total == 1

@@ -396,6 +396,7 @@ async def test_remote_requires_scope_and_index_write_before_any_network(
     settings = Settings(
         demo_token=SecretStr("test-secret"),
         retrieval_backend="qdrant",
+        embedding_base_url="https://embedding.test/v1",
         embedding_api_key=SecretStr("never-print-this"),
     )
     monkeypatch.setattr("ledger_rag.evaluation.harness.get_settings", lambda: settings)

@@ -100,7 +100,7 @@ requests are needed.
 Implementation: [tool allowlist](../services/engine/src/ledger_rag/mcp_adapter/server.py#L70-L93),
 [transport limits](../services/engine/src/ledger_rag/mcp_adapter/server.py#L233-L253),
 [request guard](../services/engine/src/ledger_rag/mcp_adapter/server.py#L265-L346),
-[settings](../services/engine/src/ledger_rag/core/config.py#L210-L215).
+[settings](../services/engine/src/ledger_rag/core/config.py#L236-L241).
 
 Sources: [MCP Python SDK v2.3.0 ASGI lifecycle](https://github.com/modelcontextprotocol/python-sdk/blob/v2.3.0/docs/run/asgi.md),
 [MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization),

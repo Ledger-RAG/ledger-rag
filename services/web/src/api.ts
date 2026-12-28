@@ -1,10 +1,24 @@
 import { z } from "zod";
-import { activitySchema, answerSchema, evidenceSchema } from "./schemas";
+import {
+  activitySchema,
+  answerSchema,
+  evidenceSchema,
+  streamErrorSchema,
+} from "./schemas";
 import type { Activity, Answer, Evidence, HistoryMessage } from "./contracts";
 import { ChatError } from "./errors";
 
 type StreamEvent = { event: string; data: string };
 const MAX_EVENT = 1_000_000;
+
+const STREAM_FAILURES: Record<string, string> = {
+  deadline: "The query deadline was exceeded. Try a narrower question.",
+  rate_limited: "The language model is rate limited. Wait before trying again.",
+  upstream_unavailable: "The language model is unavailable. Try again shortly.",
+  retrieval_unavailable: "Document search is unavailable. Try again shortly.",
+  audit_unavailable:
+    "The audit log is unavailable, so no answer can be released.",
+};
 
 export class EventParser {
   private buffer = "";
@@ -120,11 +134,9 @@ export async function streamAnswer(options: StreamOptions): Promise<Answer> {
           continue;
         const payload: unknown = JSON.parse(event.data);
         if (event.event === "error") {
-          const error = z
-            .object({ request_id: z.string().max(200).optional() })
-            .parse(payload);
+          const error = streamErrorSchema.partial().parse(payload);
           throw new ChatError(
-            "The run failed. Partial evidence is not a final answer.",
+            `${STREAM_FAILURES[error.code ?? ""] ?? "The run failed."} Partial evidence is not a final answer.`,
             error.request_id,
           );
         }

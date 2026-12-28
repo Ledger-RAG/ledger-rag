@@ -1,5 +1,6 @@
 import logging
 import time
+import traceback
 import uuid
 from typing import Any
 
@@ -11,6 +12,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from prometheus_client import CollectorRegistry, Counter, Histogram
+from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ledger_rag.core.config import Settings
@@ -49,6 +51,12 @@ class Metrics:
             "ledger_abstentions_total",
             "Answers without sufficient evidence",
             ["profile"],
+            registry=self.registry,
+        )
+        self.stream_outcomes = Counter(
+            "ledger_stream_outcomes_total",
+            "Finished answer streams by outcome: answered, abstained, cancelled or an error code",
+            ["outcome"],
             registry=self.registry,
         )
         # Process-wide collector observed inside ``validate_citations``; ``reranker_seconds``
@@ -107,6 +115,7 @@ class RequestMiddleware:
         structlog.contextvars.bind_contextvars(request_id=request_id)
         size = 0
         status = 500
+        started = False
         start = time.perf_counter()
 
         async def limited_receive() -> Message:
@@ -119,8 +128,9 @@ class RequestMiddleware:
             return message
 
         async def wrapped_send(message: Message) -> None:
-            nonlocal status
+            nonlocal status, started
             if message["type"] == "http.response.start":
+                started = True
                 status = message["status"]
                 quota = scope.get("state", {}).get("rate_limit_headers") or {}
                 message["headers"] = [
@@ -143,6 +153,18 @@ class RequestMiddleware:
                 structlog.contextvars.bind_contextvars(trace_id=f"{context.trace_id:032x}")
                 await self.app(scope, limited_receive, wrapped_send)
                 span.set_attribute("http.response.status_code", status)
+        except Exception as exc:
+            # Handled here, not re-raised: the server would print the exception message and
+            # traceback, which can carry document text or upstream bodies.
+            frames = traceback.extract_tb(exc.__traceback__)
+            structlog.get_logger().error(
+                "internal_failure",
+                error_class=type(exc).__name__,
+                at=f"{frames[-1].filename}:{frames[-1].lineno}" if frames else None,
+            )
+            if not started:
+                response = JSONResponse({"detail": "Internal service failure"}, status_code=500)
+                await response(scope, receive, wrapped_send)
         finally:
             runtime: Any = getattr(scope["app"].state, "runtime", None)
             route = getattr(scope.get("route"), "path", "unmatched")

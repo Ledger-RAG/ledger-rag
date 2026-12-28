@@ -9,7 +9,7 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from ledger_rag.core.config import Settings
-from ledger_rag.core.retry import retry_budget
+from ledger_rag.core.retry import request_deadline, retry_budget
 from ledger_rag.generation.providers import (
     OpenAIProvider,
     ProviderError,
@@ -80,6 +80,7 @@ def router(
             route("fallback", fallback, clock, kw.get("fallback_limits")),
         ],
         on_event=events.append,
+        fair_attempt_seconds=kw.get("fair", 2.0),
     )
     return result, events
 
@@ -181,7 +182,7 @@ async def test_primary_success_never_touches_fallback() -> None:
     primary, fallback = Fake("gemini"), Fake("qwen")
     provider, events = router(primary, fallback, Clock())
     assert (await provider.complete(MESSAGES))["content"] == "gemini"
-    assert fallback.calls == 0 and provider.model == "gemini"
+    assert fallback.calls == 0
     assert [e.kind for e in events] == ["success"]
 
 
@@ -190,7 +191,7 @@ async def test_retryable_errors_fail_over_and_report_served_model(error: Provide
     primary, fallback = Fake("gemini", error), Fake("qwen")
     provider, events = router(primary, fallback, Clock())
     result = await provider.complete(MESSAGES)
-    assert result["content"] == "qwen" and provider.model == "qwen"
+    assert result["content"] == "qwen" and result["model"] == "qwen"
     assert [e.kind for e in events] == ["failure", "failover", "success"]
     assert events[0].next_provider == "fallback" and events[1].reason == error.kind
 
@@ -326,7 +327,7 @@ async def test_cancellation_releases_probe_and_quota() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert route_.breaker.allow()  # probe slot was released
+    assert route_.breaker.allow() == (True, True)  # probe slot was released
     assert route_.ledger.usage()["tpm"] == 0
 
 
@@ -394,24 +395,70 @@ async def test_concurrent_cancellation_cannot_admit_a_second_probe() -> None:
     assert breaker.allow() == (True, True)
 
 
-async def test_served_model_does_not_leak_between_sequential_requests() -> None:
+async def test_every_completion_names_the_model_that_answered_it() -> None:
     primary, fallback = Fake("gemini", UNAVAILABLE), Fake("qwen")
     provider, _ = router(primary, fallback, Clock())
-    await provider.complete(MESSAGES)
-    assert provider.model == "qwen"
-    primary.outcomes, fallback.outcomes = [UNAVAILABLE], [UNAVAILABLE]
-    with pytest.raises(ProviderError):  # a later failed request in the same task
+    # Graph nodes run in their own context, so the name must travel with the completion.
+    first = await asyncio.create_task(provider.complete(MESSAGES))
+    second = await asyncio.create_task(provider.complete(MESSAGES))
+    assert (first["model"], second["model"]) == ("qwen", "gemini")
+    assert provider.model == "gemini"  # static: never the leftovers of another request
+
+
+class Hang(Fake):
+    async def complete(self, messages: Any, tools: Any = None) -> dict[str, Any]:
+        self.calls += 1
+        await asyncio.sleep(30)
+        return {}
+
+
+async def test_hung_primary_leaves_time_for_the_fallback() -> None:
+    primary, fallback = Hang("gemini"), Fake("qwen")
+    provider, events = router(primary, fallback, Clock(), fair=0.05)
+    for _ in range(2):
+        async with request_deadline(0.8):
+            assert (await provider.complete(MESSAGES))["model"] == "qwen"
+    assert [(e.kind, e.reason) for e in events[:2]] == [
+        ("failure", "timeout"),
+        ("failover", "timeout"),
+    ]
+    assert provider.routes[0].breaker.state == "open"  # two timeouts: stop paying for them
+    async with request_deadline(0.8):
         await provider.complete(MESSAGES)
-    assert provider.model == "gemini"
-    provider.routes[0].breaker.success()
-    await provider.complete(MESSAGES)
-    assert provider.model == "gemini"
-    fallback.outcomes = [{"content": "x", "tool_calls": []}]
-    primary.outcomes = [UNAVAILABLE]
-    await provider.complete(MESSAGES)
-    assert provider.model == "qwen"
-    provider.begin_request()  # an abstained turn never calls complete()
-    assert provider.model == "gemini"
+    assert primary.calls == 2
+
+
+async def test_client_timeout_fails_over_instead_of_retrying_the_primary() -> None:
+    attempts: list[str] = []
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.url.host)
+        raise httpx.ReadTimeout("slow", request=request)
+
+    primary = OpenAIProvider(llm_settings())  # default policy: two retries
+    await primary._client.aclose()
+    primary._client = httpx.AsyncClient(transport=httpx.MockTransport(slow))
+    provider, _ = router(primary, Fake("qwen"), Clock())  # type: ignore[arg-type]
+    async with request_deadline(5):
+        assert (await provider.complete(MESSAGES))["model"] == "qwen"
+    assert attempts == ["primary.test"]
+    await provider.close()
+
+
+async def test_deadline_on_the_last_provider_counts_against_its_health() -> None:
+    provider, events = router(Fake("gemini", UNAVAILABLE), Hang("qwen"), Clock(), fair=0.05)
+    with pytest.raises(TimeoutError):
+        async with request_deadline(0.4):
+            await provider.complete(MESSAGES)
+    assert events[-1].provider == "fallback" and events[-1].reason == "timeout"
+    assert provider.routes[1].breaker._failures == 1
+
+
+async def test_short_attempts_do_not_open_the_breaker() -> None:
+    provider, _ = router(Hang("gemini"), Fake("qwen"), Clock())  # fair attempt: 2 s
+    async with request_deadline(0.8):
+        await provider.complete(MESSAGES)
+    assert provider.routes[0].breaker._failures == 0
 
 
 async def test_telemetry_has_no_content_and_listener_errors_are_isolated() -> None:
@@ -528,7 +575,7 @@ async def test_factory_wires_router_with_distinct_endpoints_and_quotas() -> None
         inner._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))  # type: ignore[attr-defined]
         inner._retry = type(inner._retry)(0, 0.01, 0.01)  # type: ignore[attr-defined]
     result = await provider.complete(MESSAGES)
-    assert result["content"] == "from qwen" and provider.model == "qwen-27b"
+    assert result["content"] == "from qwen" and result["model"] == "qwen-27b"
     assert [r.url.host for r in seen] == ["primary.test", "qwen.test"]
     assert seen[0].headers["authorization"] == "Bearer primary-secret"
     assert seen[1].headers["authorization"] == "Bearer fallback-secret"

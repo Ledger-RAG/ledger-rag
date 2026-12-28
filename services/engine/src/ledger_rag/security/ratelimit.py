@@ -26,6 +26,11 @@ Scope = Literal["principal", "tenant"]
 DenyReason = Literal["rate_limited", "capacity_exhausted", "cost_exceeds_capacity"]
 
 
+# Role of the phone service. Any reader may ask with profile=voice, but only this role spends
+# the voice quota and the slots reserved for calls.
+VOICE_ROLE = "voice"
+
+
 class Bucket(StrEnum):
     CHAT = "chat"
     VOICE = "voice"

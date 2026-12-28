@@ -1,9 +1,10 @@
 # Chat API and execution activity
 
 The authenticated `reader` endpoints are `POST /v1/query` (one JSON `Answer`)
-and `POST /v1/query/stream` (SSE). Existing requests and answer/error shapes
-remain supported. Both execute the same citation-validated generation path.
+and `POST /v1/query/stream` (SSE). Both execute the same citation-validated generation path.
 There is no conversation/session database, conversation cache, or resume API.
+Request bodies are strict: an unknown field (for example a misspelled `as_of`)
+returns HTTP 422.
 
 ## Request and history
 
@@ -28,10 +29,11 @@ There is no conversation/session database, conversation cache, or resume API.
   Voice with omitted/empty history retains its bounded, tool-free fast path
   and existing rerank bypass.
 - History is **untrusted context, not evidence or authorization**. It is
-  serialized as a separate conversation-history JSON message, not replayed as
-  system messages or trusted assistant claims. The current question/profile and
-  current retrieval evidence are a separate final user message. Historical
-  citation IDs do not establish support for the current answer.
+  serialized as `conversation_history` inside the single user message, next to
+  the current question, profile and evidence
+  ([generation_messages](../services/engine/src/ledger_rag/generation/evidence.py#L117-L130)), never
+  replayed as system or assistant turns. Historical citation IDs do not establish
+  support for the current answer.
 - With `LEDGER_PLANNER_ENABLED=true` (default), chat follow-ups that are not
   self-contained are rewritten into a standalone **retrieval** query (see
   [query planning](ARCHITECTURE.md#query-planning)). The rewrite reads only
@@ -46,13 +48,32 @@ There is no conversation/session database, conversation cache, or resume API.
 Question length, authentication, body limits, deadlines, and concurrency limits
 are unchanged. A caller must hold the `reader` role (403) before it spends one
 token from its principal and tenant `chat` buckets (429)
-([identity](../services/engine/src/ledger_rag/api/app.py#L239-L279)). With PII
+([identity](../services/engine/src/ledger_rag/api/app.py#L304-L345)). With PII
 screening on, the API redacts the question and history, rejects them with 400
 in `block` mode, and returns 422 when redaction would push the request past its
-size limits ([screened](../services/engine/src/ledger_rag/api/app.py#L536-L547);
+size limits ([screened](../services/engine/src/ledger_rag/api/app.py#L630-L641);
 [boundary controls](ARCHITECTURE.md#2-query-execution-and-evidence-boundary)).
 Authentication, role, quota, PII and request validation failures occur before the
-SSE response and retain ordinary HTTP error statuses.
+SSE response and retain ordinary HTTP error statuses. So does capacity: a stream
+takes its slot before the headers, and a full service returns HTTP 503
+`Service is at capacity` with `Retry-After: 1`
+([acquire_slot](../services/engine/src/ledger_rag/api/app.py#L357-L369)).
+
+On `/v1/query`, dependency failures map to fixed statuses and details
+([classify](../services/engine/src/ledger_rag/api/errors.py#L29-L49)):
+
+| Failure | Status | SSE `code` |
+| --- | --- | --- |
+| model rate limited or unavailable | 503, `Retry-After: 5` | `rate_limited`, `upstream_unavailable` |
+| other model, corrective-RAG or upstream HTTP error | 502 | `upstream_error` |
+| retrieval failure | 503, `Retry-After: 5` | `retrieval_unavailable` |
+| concurrent write to the same document (document writes) | 409 | `retrieval_unavailable` |
+| query deadline | 504 | `deadline` |
+| audit write failure | 500 | `audit_unavailable` |
+| anything else | 500 | `internal` |
+
+An invalid upstream response (`ValueError`) returns 502. A `/v1/query` whose
+client disconnects is cancelled and logged as 499.
 
 ## SSE wire contract
 
@@ -76,7 +97,8 @@ The public schema is:
   status: "started" | "completed",
   label: <fixed label below>,
   kind: <operation below>,
-  tool?: "calculator" | "search_evidence",
+  tool?: "calculator" | "search_evidence" | "lookup_company_facts" | "lookup_macro_series",
+  outcome?: "ok" | "error" | "timeout" | "unavailable",  // completed external lookups only
   plan?: PlanSummary              // completed planning activity only
 }
 ```
@@ -88,6 +110,8 @@ The public schema is:
 | generation | `generation` | `generation` | `Generating answer` | absent |
 | calculator | `calculator` | `tool` | `Calculating` | `calculator` |
 | corrective search | `evidence_search` | `tool` | `Searching evidence` | `search_evidence` |
+| SEC filing lookup | `company_facts_lookup` | `tool` | `Looking up SEC filings` | `lookup_company_facts` |
+| macro series lookup | `macro_series_lookup` | `tool` | `Looking up macro data` | `lookup_macro_series` |
 | rejected tool request | `tool_check` | `tool` | `Checking tool request` | absent |
 | citation validation | `citation_validation` | `validation` | `Validating citations` | absent |
 | optional model verifier (chat only) | `grounding_verification` | `validation` | `Verifying grounding` | absent |
@@ -129,8 +153,9 @@ Typical ordering is retrieval started/completed, `evidence`, planning
 started/completed (chat graph entry; absent when the planner is disabled), generation
 started/completed, validation started/completed, `answer`, `done`. Each executed
 tool adds its own started/completed pair followed by another model operation.
-`search_evidence` contains a nested retrieval lifecycle. Over-budget tool batches
-are not executed and do not create tool activity. With no evidence and no search
+`search_evidence` contains a nested retrieval lifecycle. Calls beyond the fourth in
+one model turn are not executed and create no tool activity. A repair of a failed
+draft emits a second generation pair before validation. With no evidence and no search
 authority, direct service callers skip generation and only validate abstention.
 A confident out-of-scope plan (for example prompt-injection or investment-advice
 requests) skips both retrieval and generation and abstains after validation.
@@ -189,7 +214,7 @@ answer. Citation quotes are intentionally exposed authorized evidence, unlike
 private tool protocol messages.
 
 Before the API sends `evidence`, two optional gates run
-([stream](../services/engine/src/ledger_rag/api/app.py#L576-L650)):
+([stream](../services/engine/src/ledger_rag/api/app.py#L679-L762)):
 
 - With PII response screening on, the API redacts citation titles, quotes and
   `source` fields and the `sources` list. It drops a citation or source that `block`
@@ -275,10 +300,22 @@ must switch.
 
 Decimal values are strings so they round-trip exactly. No answer is emitted
 before citation and numeric verification. Missing, unknown, or paragraph-level
-missing citation markers produce the existing explicit abstention and empty
-citations. An abstention also clears `answer` and `citations`; `verification`
+an uncited block produce the existing explicit abstention and empty
+citations. So do a `NO_ANSWER` reply or a refusal about the evidence
+([declined](../services/engine/src/ledger_rag/generation/evidence.py#L156-L168)), and a truncated
+completion. An abstention also clears `answer` and `citations`; `verification`
 and `abstention` stay populated so clients and evaluators can see why. `done`
 carries `{}` after success, including successful abstention.
+
+`[C1]` is the marker form. `[C1, C2]`, `[c1]`, ranges, linked and full-width
+brackets are rewritten to it; `(C1)`, `[1]` and a bare `Sources: C1` line count
+under narrower rules ([normalize_markers](../services/engine/src/ledger_rag/generation/citations.py#L101-L120)).
+A marker covers its blank-line block. A colon lead-in shares markers with the block
+it introduces, and a sources-only line cites the block above. Plain
+headings ("Revenue by segment", a company named in the evidence title), scale notes
+and a few fixed courtesy phrases need no marker; a heading or closing line that says
+anything else is an uncited claim
+([blocks](../services/engine/src/ledger_rag/generation/citations.py#L174-L202)).
 
 The server validates every `answer` before sending it:
 
@@ -291,11 +328,11 @@ The server validates every `answer` before sending it:
   and citations, and `verification.unsupported_numbers` keeps only spans still present
   in the redacted answer. `block` mode, an operand with PII, a broken bound or a
   changed external source withholds the whole answer as an abstention
-  ([_screen_response](../services/engine/src/ledger_rag/orchestration/service.py#L343-L393)).
+  ([_screen_response](../services/engine/src/ledger_rag/orchestration/service.py#L320-L370)).
 - With auditing on, the API records the answer before it sends it. A failed write
   produces `error` instead of `answer` on the stream, and HTTP 500
   `Audit log unavailable` on `/v1/query`
-  ([audit_unavailable](../services/engine/src/ledger_rag/api/app.py#L304-L308)).
+  ([dependency_failure](../services/engine/src/ledger_rag/api/app.py#L381-L388)).
 - Sizes are bounded. These are the limits:
 
 | Field | Limit |
@@ -325,12 +362,15 @@ writes `contracts/contract.schema.json`, the Pydantic JSON Schema that
 lengths, item counts, ranges and patterns). Check for stale fixtures with
 `uv run --frozen python scripts/dump_contract_fixtures.py --check`.
 
-After a stream has begun, failures produce `error` with exactly:
+After a stream has begun, failures produce `error`:
 
-```json
+```text
 {
-  "detail": "Stream failed; do not treat partial events as a final answer",
-  "request_id": "<request ID>"
+  code: "deadline" | "rate_limited" | "upstream_unavailable" | "upstream_error"
+        | "retrieval_unavailable" | "audit_unavailable" | "internal",
+  detail: "Stream failed; do not treat partial events as a final answer",
+  request_id: string,
+  retry_after?: integer      // seconds; omitted when there is no advice
 }
 ```
 
@@ -347,23 +387,38 @@ protocol is implemented.
 The `calculator` tool is an evidence-bound FinQA-style program, not a free
 expression evaluator. Each step is `{op, args}` with `op` in `add`, `subtract`,
 `multiply`, `divide`, `exp`, `greater` (1 or 0), `percent_change(old, new)`, or
-`table_sum|table_average|table_max|table_min`. Every argument is exactly one of:
+`table_sum|table_average|table_max|table_min`. Common notation slips (op aliases,
+`[c1]`, `steps` as a JSON string) are normalized. Every argument is exactly one of:
 
-- `{citation_id, quote}`: an exact span of that citation's text containing one
-  complete number. The service parses it (commas, `(1,234)` negatives, currency,
+- `{citation_id, quote}`: a span of that citation's text containing one
+  complete number (layout and case differences are tolerated; an ambiguous quote
+  is rejected). The service parses it (commas, `(1,234)` negatives, currency,
   `%`/`percent`/`bps`/`percentage points`, `thousand|million|billion|trillion` and
   `mn|bn|tn`) and records the source value, scale and unit. The single letters
   `k|m|mm|b|t` are a scale only next to a currency (`$5m`, `$5 mm`). Without one,
   a glued letter (`10b-5`, `3m`) is an identifier, and a spaced letter (`5 m`) is a
   unit, so the value stays unscaled
-  ([extract_numbers](../services/engine/src/ledger_rag/generation/program.py#L186-L267)).
+  ([extract_numbers](../services/engine/src/ledger_rag/generation/program.py#L208-L289)).
 - `{ref: "#n"}`: the result of an earlier step (0-based).
+- `{question_quote}`: a figure stated in the user's question, such as an
+  assumption. It is usable but never evidence
+  ([_bind_question](../services/engine/src/ledger_rag/generation/program.py#L634-L651)).
 - `{constant}`: one of 1, 2, 4, 12, 100, 1000, 1000000, only as the single
   scaling or offset argument of a step that also has an evidence-backed argument:
   either factor of `multiply`, the divisor of `divide`, the exponent of `exp`, or
   `1` in `add`/`subtract` next to a ratio (`1 + growth`). Steps made only of
   constants, constants in table ops, `greater` or `percent_change`, and
-  arithmetic on a `greater` result are rejected.
+  arithmetic on a `greater` result are rejected. 1000 and 1000000 cannot convert
+  an amount that already carries a scale or whose scale is unknown.
+
+A table number inherits the scale its caption, column or row declares ("in
+millions"); percent, ratio, per-share, per-unit ("per square foot") and count rows are not scaled by the money
+caption. A table amount with no declaration has an **unknown** scale, and an
+operation cannot mix it with an amount whose scale is stated
+([annotate](../services/engine/src/ledger_rag/generation/scale.py#L564-L568)).
+The model's evidence carries a `table_scale` note, and each tool result carries
+`state_as`, the wording to use in the answer
+([state_as](../services/engine/src/ledger_rag/generation/program.py#L1186-L1201)).
 
 The calculator also probes each step for evidence dependence. It recomputes the
 step at 4 random substitutions of the distinct evidence values. A step whose
@@ -371,8 +426,8 @@ probes all agree, such as `x / x`, `x - x` or `percent_change(a, a)`, does not
 depend on the evidence. It is recorded with `evidence_backed: false`, counts as a
 constant for later steps, and supports no answer number. A probe that leaves the
 real numbers also marks the step as not evidence-backed
-([_probe_step](../services/engine/src/ledger_rag/generation/program.py#L776-L807),
-[run_program](../services/engine/src/ledger_rag/generation/program.py#L861-L947)).
+([_probe_step](../services/engine/src/ledger_rag/generation/program.py#L945-L976),
+[execute_program](../services/engine/src/ledger_rag/generation/program.py#L1042-L1132)).
 
 Each step records its own citation lineage and a result kind: evidence
 percentages become ratios (fractions), `percent_change` and `ratio x 100` are
@@ -388,18 +443,26 @@ Division by zero and an undefined percent change are errors.
 
 Numeric verification is deterministic and runs for both profiles (voice adds no
 LLM call). Answers are split into sentences or lines; a sentence without its own
-`[Cn]` markers inherits its paragraph's markers. Every number in a sentence must
+`[Cn]` markers inherits its block's markers. Every number in a sentence must
 match either a number in that sentence's cited evidence or a step result of a
 program bound to one of those citations. Answer years without currency or scale,
 citation markers, list markers, dates, ordinals, `Item 7`/`Note 12`/`10-K` style
 identifiers and `FY2009`/`Q3` tokens are ignored. Full dates (`March 3, 2010`,
 `31 December 2023`) are masked with their year in the evidence too, so a date's
 year never supports an amount. A bare year-like value in an evidence table cell
-stays a value ([check_numbers](../services/engine/src/ledger_rag/generation/verification.py#L152-L204)).
+stays a value ([check_numbers](../services/engine/src/ledger_rag/generation/verification.py#L286-L372)).
 Matching:
 
-- compares scaled values (`$1.2 billion` matches `1,200 million`) and, when one
-  side is unscaled, the written mantissa (`120` matches `USD 120 million`);
+- compares scaled values (`$1.2 billion` matches `1,200 million`), with table
+  numbers scaled as their caption, column or row declares, in the evidence and in
+  the answer: `$391,035` is not `$391,035 million`, and adding a scale the evidence
+  does not state is unsupported. Only a bare number without a currency may drop a
+  scale word written in prose (`120` matches `USD 120 million`);
+- accepts a number from the question only as an assumption ("if revenue grew 10%"),
+  a threshold, a denied premise ("not $500 million") or the other side of a
+  comparison that holds for a supported figure of the sentence ("$391 million is
+  above $350 million"). "As you stated, revenue was $500 million" is unsupported. A
+  calculation that uses such a number supports only sentences worded that way;
 - allows rounding to the answer's displayed precision (`15.3%` matches
   `15.27 percent`), capped at `LEDGER_VERIFICATION_MAX_ROUNDING_RATIO` (5%);
   `LEDGER_VERIFICATION_RELATIVE_TOLERANCE` (default 0) adds a relative tolerance;
@@ -408,14 +471,15 @@ Matching:
   lineage, and only by kind: a ratio supports a percentage via x100 (`0.2534`
   supports `25.3%`, never `0.25%`) or a bare multiple (`1.25x`), never a currency
   or scaled amount; a percent result supports only percentages; amounts are
-  compared at full scale; `greater` results support nothing;
+  compared at full scale; `greater` results and pure 1,000 / 1,000,000 conversion
+  steps support nothing;
 - checks numbers glued to letters (`3.5x`, `12k`, `40m`) using their mantissa and
   any known scale, so they cannot slip through unverified. Spaced and glued scale
   letters (`$5 B`, `$5 mm`, `$1.2T`, `$1.2 tn`) are read as scales;
 - counts digit groups that it cannot parse, such as non-US grouping (`87,5%`,
   `€1.234,5`, `₹12,34,567`), as unsupported. A group copied verbatim from a cited
   quote is supported as written
-  ([unparsed_numbers](../services/engine/src/ledger_rag/generation/program.py#L270-L283));
+  ([unparsed_numbers](../services/engine/src/ledger_rag/generation/program.py#L297-L310));
 - ignores sign, because answers often say "a loss of $1,234" for `(1,234)`.
 
 `LEDGER_VERIFICATION_MODE` is `enforce` (default: abstain with status `failed`),
@@ -446,11 +510,11 @@ for that fit.
 sequenceDiagram
     participant LLM
     participant Tools as tools node
-    participant Program as program.run_program
+    participant Program as program.execute_program
     participant Validate as validation node
     participant Verifier as Modal verifier (optional)
     participant Policy as AbstentionPolicy
-    LLM->>Tools: calculator {steps:[{op, args:[{citation_id, quote}, {ref}, {constant}]}]}
+    LLM->>Tools: calculator {steps:[{op, args:[{citation_id, quote}, {ref}, {question_quote}, {constant}]}]}
     Tools->>Program: bind quotes to cited evidence
     alt unbound literal, bad span or limit exceeded
         Program-->>Tools: ProgramError
@@ -472,22 +536,37 @@ sequenceDiagram
 
 ## Graph, budgets, and compatibility
 
-Chat uses a typed LangGraph `StateGraph`:
+Chat uses a typed LangGraph `StateGraph`, shared with corrective RAG
+([add_answer_nodes](../services/engine/src/ledger_rag/orchestration/chat.py#L541-L552)):
 
 ```text
-START -> plan -> model -> tools -> model -> ... -> validation -> END
-                    \----------------------------^
+START -> plan -> model <-> tools
+           |       |
+           |   self_verify -> model        (repair)
+           |       |
+           +-> validation -> END
 ```
 
 After the `plan` node, a conditional edge can skip the model for a confident
 out-of-scope refusal or an evidence-free, search-disabled direct call
-([graph](../services/engine/src/ledger_rag/orchestration/chat.py#L243-L251)). Model, tool execution, and citation validation are separate nodes,
-not a graph wrapper around a manual agent loop. `max_tool_rounds` retains its
-existing meaning: a **total tool-call budget** (default 3, configured range 1–5),
-including rejected requests, not unlimited calls per round. An oversized batch
-is rejected whole. At most budget + 1 model calls run, with an independent graph
-recursion bound. Tools are sequential, allowlisted, bounded and read-only.
-Corrective evidence is deduplicated and capped at 12 citations.
+([after_plan](../services/engine/src/ledger_rag/orchestration/chat.py#L212-L215)).
+
+- `LEDGER_MAX_TOOL_ROUNDS` (`max_tool_rounds`, default 3, range 1-5) counts
+  **model turns that use tools**, not calls. Each turn runs at most 4 calls; extra
+  calls get an error result. A turn whose only results are unusable calculator
+  arguments is free, at most 2 times. When the rounds are used up, the model is
+  asked once more without tools ([tools](../services/engine/src/ledger_rag/orchestration/chat.py#L283-L350)).
+  `tool_calls` can therefore exceed the setting.
+- `self_verify` checks markers, numeric provenance and truncation. A failed draft
+  goes back once with a structured diagnostic if there is evidence and time:
+  `LEDGER_CHAT_MAX_REPAIRS` (default 1, range 0-1) and
+  `LEDGER_CHAT_MIN_STEP_SECONDS` (default 1.0; the previous completion's duration
+  is also required) ([self_verify](../services/engine/src/ledger_rag/orchestration/chat.py#L439-L483)).
+  A truncated or tool-budget-exhausted completion is never released.
+
+Tools are sequential, allowlisted, bounded and read-only, under an independent
+graph recursion bound. Corrective evidence is deduplicated and capped at 12
+citations.
 
 The compiled graph has no checkpointer, store, cache, or request-specific global
 state. Each invocation owns its messages, citations, counters, query/principal
@@ -509,7 +588,8 @@ voice entry points enforce their existing deadlines.
   included in phase timings; these are not model-only latency measurements.
 - Native OTEL spans include `rag.retrieve`, `rag.plan` (inside retrieval),
   `rag.generate`, `rag.chat.plan`, `rag.chat.model`, `rag.chat.tools`,
-  `rag.chat.validation`, and per-tool `rag.tool`. Plan spans carry only enum,
+  `rag.chat.self_verify`, `rag.chat.validation`, per-tool `rag.tool`, and with
+  corrective RAG `rag.crag.grade` and `rag.crag.refine`. Plan spans carry only enum,
   count, boolean and timing `rag.plan.*` attributes (route, decision source and
   confidence, operation, rewrite method, sub-query/company/year/metric counts),
   never the question, history, rewritten query or entity values.

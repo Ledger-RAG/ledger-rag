@@ -42,7 +42,7 @@ Modal batch jobs reuse engine code and write new Qdrant collections.
 | Engine API (`ledger-rag`) | Authorize, retrieve, generate, validate and abstain for every channel | Python 3.11+, FastAPI, LangGraph, qdrant-client | `/v1/query`, `/v1/query/stream`, `/v1/documents`, `/health/*`, `/metrics`, `/mcp`; [CHAT_API.md](../CHAT_API.md) | [app.py](../../services/engine/src/ledger_rag/api/app.py) |
 | In-process voice gateway | Transitional PCM and Twilio WebSocket gateway inside the engine, off by default | Engine code, `LEDGER_VOICE_ENABLED` | `/v1/voice/twilio`, `/v1/voice/stream` | [transport.py](../../services/engine/src/ledger_rag/voice/transport.py) |
 | Web workspace | Show answers, sources, artifacts and live activity | React 19, TypeScript, Vite, zod, Nginx | Calls `/v1/query/stream`; Nginx proxies `/v1/` | [api.ts](../../services/web/src/api.ts), [nginx.conf](../../services/web/nginx.conf#L25-L35) |
-| `ledger-voice` | Take Twilio calls and speak only validated answers or fixed phrases | Python, FastAPI, Pipecat 1.14.0, ElevenLabs | `/twilio/voice`, media WebSocket; calls `/v1/query` | [app.py](../../services/voice/src/ledger_voice/app.py), [ADR 0006](../adr/0006-voice-channel-service.md) |
+| `ledger-voice` | Take Twilio calls and speak only validated answers or fixed phrases | Python, FastAPI, Pipecat 1.14.0, ElevenLabs | `/twilio/voice`, media WebSocket; calls `/v1/query` and `/health/live` | [app.py](../../services/voice/src/ledger_voice/app.py), [ADR 0006](../adr/0006-voice-channel-service.md) |
 | Modal serving apps | Host embeddings, rerankers, a Qwen LLM, Laya decisions and a groundedness verifier | Modal, TEI, vLLM | Bearer-authenticated HTTPS endpoints | [compute README](../../compute/README.md) |
 | Modal batch jobs | Build indexes, run evaluations, cache summaries and train embeddings | Modal GPU functions | `modal run` through `ledgerctl modal` | [ingestion.py](../../compute/ingestion.py), [INGESTION.md](../INGESTION.md) |
 | `ledgerctl` | Store, inject and push secrets by a routing manifest | Python standard library, SOPS, age | CLI | [cli.py](../../tools/ledgerctl/src/ledgerctl/cli.py), [secrets.toml](../../config/secrets.toml), [SECRETS.md](../SECRETS.md) |
@@ -65,15 +65,16 @@ No owner is recorded for any unit.
 | Unit | Status | Evidence |
 |---|---|---|
 | Engine | Runs locally and in Compose; production runtime is being defined | [OPERATIONS.md](../OPERATIONS.md#production-status) |
-| `ledger-voice` | Implemented; not deployed or measured with live calls. Gates 4 and 5 need paid live runs | [modal_app.py](../../services/voice/modal_app.py), [ADR 0006](../adr/0006-voice-channel-service.md#gate-status-2026-12-03), [live gates runbook](../VOICE_LIVE_GATES.md) |
+| `ledger-voice` | Implemented; not deployed or measured with live calls. Gates 4 and 5 need paid live runs | [modal_app.py](../../services/voice/modal_app.py), [ADR 0006](../adr/0006-voice-channel-service.md#gate-status-2026-12-28), [live gates runbook](../VOICE_LIVE_GATES.md) |
 | Modal serving and jobs | Ephemeral measured runs exist; no production warm tier | [ARCHITECTURE.md](../ARCHITECTURE.md#1-current-system-boundaries), [EVALUATION.md](../EVALUATION.md) |
-| Observability stack | Reference configuration with one starter dashboard and 16 alert rules; thresholds are unmeasured; no log shipper | [ARCHITECTURE.md](../ARCHITECTURE.md#5-identity-secrets-and-operations), [compose.yaml](../../compose.yaml#L72-L93) |
+| Observability stack | Reference configuration with one starter dashboard and 17 alert rules; thresholds are unmeasured; no log shipper | [ARCHITECTURE.md](../ARCHITECTURE.md#5-identity-secrets-and-operations), [compose.yaml](../../compose.yaml#L72-L93) |
 
 ## Failure and tradeoffs
 
 - The token-bucket rate limiter, admission slots, failure-audit bounds, LLM router state and write coordination are per process.
   More engine replicas need shared quotas and durable coordination ([release gates](../ARCHITECTURE.md#6-release-and-scaling-constraints)).
-- `POST /v1/documents` shares query capacity and can block queries during replacement ([app.py](../../services/engine/src/ledger_rag/api/app.py#L353-L379)).
+- `POST /v1/documents` takes a slot from the capacity that chat queries use; voice queries of a principal with the `voice` role have reserved slots ([app.py](../../services/engine/src/ledger_rag/api/app.py#L356-L374), [app.py](../../services/engine/src/ledger_rag/api/app.py#L430-L452)).
+- A started index write runs to its end even if the request is cancelled, so an ingest 504 does not mean nothing was written ([qdrant.py](../../services/engine/src/ledger_rag/retrieval/qdrant.py#L346-L384)).
 
 ## Evidence and gaps
 

@@ -38,8 +38,11 @@ invariants allow, vendor bake-offs for speech, and a single maintainer.
 4. **Media pipeline.** Build on [Pipecat](https://pypi.org/project/pipecat-ai/)
    (BSD-2-Clause, pinned to an exact version) for the WebSocket transport, Twilio
    serializer, STT/TTS services, turn detection and interruptions. Ledger owns:
-   - the answer step: a frame processor turns a final transcription into one
-     engine call and speaks only the validated answer text or a fixed abstention.
+   - the answer step: a frame processor turns a finished caller turn into one
+     engine query (retried once when that can help) and speaks only the validated
+     answer, rendered for speech with its first source named, or fixed phrases.
+     Requests such as repeat, goodbye or a transfer are
+     [handled without the engine](../../services/voice/src/ledger_voice/answer.py#L250-L274).
      The pipeline contains **no LLM service**, so no model token can reach TTS;
    - session and frame bounds, connection authentication and redacted telemetry.
 
@@ -88,7 +91,8 @@ and upgraded only after the voice regression suite passes.
 ## Gates before removing the in-process gateway
 
 1. **Validated speech only.** A test asserts the pipeline has no LLM service and
-   that TTS receives only engine-validated text or the fixed abstention.
+   that TTS receives only engine-validated answers or fixed and configured phrases
+   ([to_speakable](../../services/voice/src/ledger_voice/engine.py#L137-L154)).
 2. **Security parity.** Twilio signature and per-call token are checked before
    media; browser-origin WebSockets are rejected; the current frame, session,
    transcript and deadline bounds are ported with their tests. The in-process
@@ -97,28 +101,49 @@ and upgraded only after the voice regression suite passes.
    exhausted quota, a server error or an audit-log outage
    ([_authenticate](../../services/engine/src/ledger_rag/voice/transport.py#L103-L144),
    [audit-outage test](../../services/engine/tests/integration/test_enterprise_wiring.py#L598-L616)).
-   The engine applies the same role-before-quota order to `POST /v1/query`.
+   The engine applies the same role-before-quota order to `POST /v1/query`, where the
+   voice quota and reserved slots also need the `voice` role.
    Automated tests in [`services/voice/tests`](../../services/voice/tests/) now
    cover capacity exhaustion (`1013`), `max_message_bytes` (pre-start `1008` and
-   mid-session `1009`), `max_call_seconds` (normal `1000` close), and engine
-   failure parity (`401`/`403` error log and silent `1008`; `429`/`5xx`/timeout/connection
-   error speaking the fixed busy (`429`) or failure prompt, then closing `1013`)
-   ([EngineClient.answer](../../services/voice/src/ledger_voice/engine.py#L142-L167),
-   [_SessionWebSocket](../../services/voice/src/ledger_voice/app.py#L61-L105),
-   [session close handlers](../../services/voice/src/ledger_voice/app.py#L175-L214)).
-3. **Barge-in.** Caller speech during playback sends Twilio `clear` and cancels
-   in-flight engine and TTS work, releasing session capacity. Automated tests in
+   mid-session `1009`), `max_call_seconds` (normal `1000` close) and engine
+   failures. `401`/`403` logs an error, speaks nothing from the pipeline and closes
+   `1008`. `429`/`503` speaks the busy prompt; other `5xx` statuses, timeouts and
+   connection errors speak the failure prompt. These keep the call, which closes
+   `1013` only after `LEDGER_VOICE_MAX_ENGINE_FAILURES` (default 3) such replies in
+   a row. `400`/`422` speaks a fixed rephrase request and keeps the call
+   ([EngineClient.answer](../../services/voice/src/ledger_voice/engine.py#L175-L199),
+   [failure count](../../services/voice/src/ledger_voice/answer.py#L331-L356),
+   [_SessionWebSocket](../../services/voice/src/ledger_voice/app.py#L64-L113),
+   [close handling](../../services/voice/src/ledger_voice/app.py#L197-L206)).
+   When the service ends the stream on a failure or for a transfer, it does not hang
+   up. Twilio runs the TwiML after `<Connect>`: a fixed apology, or a transfer when
+   `LEDGER_VOICE_TRANSFER_NUMBER` is set
+   ([_after_stream](../../services/voice/src/ledger_voice/app.py#L448-L460),
+   [transfer](../../services/voice/src/ledger_voice/app.py#L208-L212)).
+   A speech service that stops working, or speech that never becomes audible, takes
+   the same route ([speech_failed](../../services/voice/src/ledger_voice/app.py#L217-L224)).
+3. **Barge-in.** Caller words during playback send Twilio `clear` and cancel TTS
+   work. Noise and fillers neither stop playback nor cancel the engine call
+   ([_heard](../../services/voice/src/ledger_voice/answer.py#L190-L207)). A new question cancels the engine call in
+   flight. Automated tests in
    [`test_voice_app.py`](../../services/voice/tests/test_voice_app.py) assert
-   `clear`, cancellation of both in-flight engine and TTS work, zero leaked
-   tasks, and restored `max_calls` capacity with fake speech services; live
-   barge-in on a real call with Twilio and ElevenLabs remains open.
+   `clear`, cancellation of in-flight engine and TTS work, zero leaked
+   tasks, and restored `max_calls` capacity with fake speech services.
+   [`test_voice_turns.py`](../../services/voice/tests/test_voice_turns.py) covers noise or a filler while
+   the engine works, a reply held while the caller makes a sound, noise and real
+   words during playback, a question split by a pause, a late first segment and a
+   transcript without VAD.
+   [`test_voice_failures.py`](../../services/voice/tests/test_voice_failures.py) covers a dead STT or TTS
+   service. Live barge-in on a real call with Twilio and ElevenLabs remains open.
 4. **Long sessions on Modal.** A 15-minute WebSocket session survives with the
    function timeout above the session limit. Modal's documentation pages checked
    on 2026-11-09 state no WebSocket duration or idle limit, so this is measured.
-   The service itself hangs up after `LEDGER_VOICE_IDLE_TIMEOUT_SECONDS` (default
-   120 s) without caller speech, transcripts or bot speech
-   ([idle_timeout_seconds](../../services/voice/src/ledger_voice/config.py#L49-L50),
-   [pipeline worker](../../services/voice/src/ledger_voice/app.py#L196-L204)). The
+   The service itself asks a silent caller once, at half of
+   `LEDGER_VOICE_IDLE_TIMEOUT_SECONDS` (default 120 s), and says goodbye at the
+   next such silence; the pipeline worker's idle timeout is the backstop
+   ([idle_timeout_seconds](../../services/voice/src/ledger_voice/config.py#L69-L71),
+   [_caller_silent](../../services/voice/src/ledger_voice/answer.py#L295-L303),
+   [pipeline worker](../../services/voice/src/ledger_voice/app.py#L260-L268)). The
    gate-4 deployment raises it above the call limit through
    `LEDGER_DEPLOY_VOICE_IDLE_TIMEOUT_SECONDS`
    ([DEPLOY_OVERRIDES](../../services/voice/modal_app.py#L31-L49)).
@@ -126,33 +151,38 @@ and upgraded only after the voice regression suite passes.
    stage (turn commit, engine, TTS first byte, transport) on recorded 8 kHz
    financial questions, reported as p50/p95 with sample counts. The engine hop
    is included. The service logs one `voice_turn_latency` record per turn with a spoken reply,
-   including the fixed busy and failure prompts. Each record holds the turn `outcome`
+   including the fixed busy, failure and rephrase prompts. Each record holds the turn `outcome`
    and numbers only, with no transcript or answer text: VAD stop wait, turn commit,
    engine, TTS first byte, transport, and `server_ms` from estimated end of speech to
    the first reply `media` write
-   ([TurnLatency](../../services/voice/src/ledger_voice/latency.py#L74-L143),
-   [TTSAudioProbe](../../services/voice/src/ledger_voice/pipeline.py#L43-L54),
-   [first media write](../../services/voice/src/ledger_voice/app.py#L73-L81)).
-   An interrupted turn, or a turn without audio, logs nothing.
+   ([TurnLatency](../../services/voice/src/ledger_voice/latency.py#L95-L202),
+   [TTSAudioProbe](../../services/voice/src/ledger_voice/pipeline.py#L51-L68),
+   [first media write](../../services/voice/src/ledger_voice/app.py#L76-L89)).
+   An interrupted turn, or a turn without audio, logs nothing. The audio stages count
+   only the reply itself: a spoken "One moment." is reported as `filler` with its own
+   `first_sound_ms`.
    `server_ms` excludes network time to and from the caller. The simulator's
    `end_of_audio_to_first_reply_ms` includes it. At call end, the service logs one
    `voice_call_latency` summary with p50, p95 and sample counts per stage over
-   answered, abstained and too-long turns
-   ([call summary](../../services/voice/src/ledger_voice/app.py#L218-L228)).
+   answered, abstained, truncated and too-long turns
+   ([call summary](../../services/voice/src/ledger_voice/app.py#L297-L307)).
    `ledger-voice-latency` reports p50, p95 and sample counts per stage from saved logs
-   and simulator output. By default it leaves out busy and failed turns, whose engine
-   time is a rejection or a client timeout. The `--all-outcomes` flag includes them
-   ([main](../../services/voice/src/ledger_voice/latency.py#L214-L237)).
+   and simulator output. By default it counts only those four outcomes, which leaves
+   out busy, failed and blocked turns. The `--all-outcomes` flag includes them
+   ([main](../../services/voice/src/ledger_voice/latency.py#L273-L296)).
 6. **Contract.** CI checks the engine `Answer` fixtures against the voice
    client models.
 
-### Gate status (2026-12-03)
+### Gate status (2026-12-28)
+
+The call-handling changes and tests of 2026-12-28 had not run in CI when this table
+was updated.
 
 | Gate | Status | Evidence |
 |---|---|---|
 | 1. Validated speech only | Passes in CI | `test_voice_pipeline.py` structural guard and speech-path tests |
-| 2. Security parity | Passes in CI | `test_voice_app.py` and `test_voice_engine.py` (signature, token, origin, bounds, engine failure close codes) |
-| 3. Barge-in | Passes in CI with fake speech services; **live call not run** | `test_voice_app.py` barge-in tests; the live check is in the runbook |
+| 2. Security parity | Passes in CI | `test_voice_app.py` and `test_voice_engine.py` (signature, token, origin, bounds, engine failure handling); `test_voice_failures.py` |
+| 3. Barge-in | Passes in CI with fake speech services; **live call not run** | `test_voice_app.py` barge-in tests and `test_voice_turns.py`; the live check is in the runbook |
 | 4. Long sessions on Modal | **Not run** (paid) | [Voice live gates runbook](../VOICE_LIVE_GATES.md) |
 | 5. Latency | **Not run** (paid); per-stage instrumentation exists and passes local tests with fake speech services | [Voice live gates runbook](../VOICE_LIVE_GATES.md); `test_voice_latency.py` and the per-stage log test in `test_voice_app.py` |
 | 6. Contract | Passes in CI | `test_generated_engine_fixtures_satisfy_the_voice_contract` |

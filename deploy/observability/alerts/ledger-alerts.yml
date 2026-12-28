@@ -29,6 +29,17 @@ groups:
         annotations:
           summary: More than 5% of requests fail with 5xx
           description: 5xx ratio is {{ $value | humanizePercentage }} over 5 minutes.
+      # A stream that fails after its first event keeps HTTP 200, so it needs its own rule.
+      - alert: LedgerStreamFailureRatio
+        expr: |
+          sum(rate(ledger_stream_outcomes_total{outcome!~"answered|abstained|cancelled"}[5m]))
+            / sum(rate(ledger_stream_outcomes_total[5m])) > 0.05
+          and sum(rate(ledger_stream_outcomes_total[5m])) > 0.05
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: More than 5% of chat streams fail
+          description: Failed-stream ratio is {{ $value | humanizePercentage }}; see the outcome label.
 
   - name: ledger-latency
     rules:
@@ -91,8 +102,6 @@ groups:
         annotations:
           summary: Qdrant points rejected ({{ $labels.reason }})
           description: Non-zero means schema corruption or a tenant/ACL/as-of filter bug. Investigate immediately; counts only are logged.
-      # The two rules below need metrics the engine does not emit yet. They stay silent
-      # (no data) until the instrumentation exists and are listed so the contract is explicit.
       - alert: LedgerCitationValidationFailures
         expr: sum(rate(ledger_citation_validation_failures_total[15m])) > 0.05
         for: 15m

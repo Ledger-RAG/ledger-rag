@@ -1026,6 +1026,55 @@
       "title": "Provenance",
       "type": "object"
     },
+    "StreamError": {
+      "additionalProperties": false,
+      "description": "The streaming ``error`` event. Partial events before it are never a final answer.",
+      "properties": {
+        "code": {
+          "enum": [
+            "deadline",
+            "rate_limited",
+            "upstream_unavailable",
+            "upstream_error",
+            "retrieval_unavailable",
+            "audit_unavailable",
+            "internal"
+          ],
+          "title": "Code",
+          "type": "string"
+        },
+        "detail": {
+          "maxLength": 500,
+          "title": "Detail",
+          "type": "string"
+        },
+        "request_id": {
+          "maxLength": 200,
+          "title": "Request Id",
+          "type": "string"
+        },
+        "retry_after": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retry After"
+        }
+      },
+      "required": [
+        "code",
+        "detail",
+        "request_id"
+      ],
+      "title": "StreamError",
+      "type": "object"
+    },
     "Verification": {
       "properties": {
         "status": {

@@ -18,7 +18,7 @@ from ledger_rag.core.models import Document, Hit, Principal, QueryRequest
 from ledger_rag.ingestion.chunking import chunk_document
 from ledger_rag.orchestration.service import RagService
 from ledger_rag.retrieval.memory import MemoryRetriever
-from ledger_rag.security.auth import Authenticator, RateLimiter
+from ledger_rag.security.auth import Authenticator
 from tests.unit.test_core import FakeProvider
 
 
@@ -232,11 +232,3 @@ def test_principal_bounds_values_and_deduplicates() -> None:
         with pytest.raises(ValueError) as error:
             Principal(**{"subject": "s", "tenant_id": "t", **bad})
         assert "xxxx" not in str(error.value)
-
-
-def test_rate_limiter_capacity_fails_closed(principal: Principal) -> None:
-    limiter = RateLimiter(limit=1, capacity=1)
-    limiter.check(principal)
-    with pytest.raises(HTTPException) as error:
-        limiter.check(principal.model_copy(update={"subject": "second"}))
-    assert error.value.status_code == 503

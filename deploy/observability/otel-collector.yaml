@@ -23,7 +23,7 @@ processors:
     trace_statements:
       - context: span
         statements:
-          - keep_keys(attributes, ["http.request.method", "http.response.status_code", "http.route", "error.type", "rag.stage", "rag.tool", "rag.profile", "rag.tool_calls", "rag.abstained", "rag.citation_count", "retrieval.hit_count", "rag.plan.route", "rag.plan.decision_source", "rag.plan.decision_confidence", "rag.plan.operation", "rag.plan.needs_calculation", "rag.plan.decompose", "rag.plan.needs_handoff", "rag.plan.rewrite", "rag.plan.subqueries", "rag.plan.companies", "rag.plan.years", "rag.plan.metrics", "rag.plan.analysis_confidence", "rag.plan.ms"])
+          - keep_keys(attributes, ["http.request.method", "http.response.status_code", "http.route", "error.type", "rag.stage", "rag.tool", "rag.profile", "rag.tool_calls", "rag.abstained", "rag.citation_count", "rag.verification", "rag.verify_failed", "rag.repair", "rag.repairs", "rag.tool_rounds", "rag.error_count", "rag.abstain_reason", "rag.rerank.candidates", "rag.crag.round", "rag.crag.next", "rag.crag.coverage", "rag.crag.sufficient", "rag.crag.new_evidence", "retrieval.hit_count", "rag.plan.route", "rag.plan.decision_source", "rag.plan.decision_confidence", "rag.plan.operation", "rag.plan.needs_calculation", "rag.plan.decompose", "rag.plan.needs_handoff", "rag.plan.rewrite", "rag.plan.subqueries", "rag.plan.companies", "rag.plan.years", "rag.plan.metrics", "rag.plan.analysis_confidence", "rag.plan.ms"])
     log_statements:
       - context: log
         statements:

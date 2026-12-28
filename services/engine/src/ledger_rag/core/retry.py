@@ -2,8 +2,8 @@
 
 Only the provider, embedding and reranker requests use this. They are pure
 computations, so repeating them is safe; a retried LLM call can still be billed
-twice. Qdrant writes are never retried here: their failure semantics are owned by
-the write lease in ``retrieval.qdrant``.
+twice. Qdrant writes are not retried here: ``retrieval.qdrant`` retries each
+idempotent step itself and keeps an unfinished document hidden.
 
 Request handlers open a :func:`retry_budget` scope holding the request deadline and
 an optional retry cap (voice allows at most one retry). A retry happens only when

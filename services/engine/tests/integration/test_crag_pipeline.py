@@ -68,7 +68,7 @@ async def test_refinement_and_parent_expansion_never_cross_acl_or_tenant(
             principal=principal,
             provider=provider,
             retrieve=retrieve,
-            max_tool_calls=2,
+            max_tool_rounds=2,
             on_activity=None,
         ),
     )

@@ -21,14 +21,15 @@ docker compose logs --tail=50 engine
 Startup rejects a missing or short token. The application never loads a dotenv
 file and there is no `.env` to source. For authenticated requests use
 `Authorization: Bearer <token>`. The demo token grants `reader` and `admin` for
-the synthetic `demo` tenant only.
+the synthetic `demo` tenant only (`LEDGER_DEMO_TENANT` and `LEDGER_DEMO_GROUPS`
+change that identity).
 
 `POST /v1/query` returns a citation-validated answer.
 `POST /v1/query/stream` sends SSE evidence followed by the validated final answer;
 it is **not model-token streaming**. `POST /v1/documents` ingests documents as
 admin. The admin-only `PATCH /v1/documents/{id}/acl` and `DELETE /v1/documents/{id}`
 change or erase one tenant document without re-embedding
-([routes](../services/engine/src/ledger_rag/api/app.py#L468-L534)).
+([routes](../services/engine/src/ledger_rag/api/app.py#L573-L628)).
 `/metrics` also requires an admin bearer identity. Health endpoints are
 unauthenticated and must not be exposed beyond a trusted ingress.
 
@@ -43,7 +44,10 @@ through `ledgerctl`: local commands get child-process variables, and Modal apps 
 per-app Modal Secrets. Non-secret settings per environment are committed in
 `config/env/`. See [secrets and configuration](SECRETS.md) for setup, rotation and
 incident response, and [ADR 0005](adr/0005-sops-age-secrets.md) for the decision.
-The API reads `LEDGER_*` environment variables only.
+The API reads `LEDGER_*` environment variables only. A name that no setting reads
+is logged as `Unknown setting ... is ignored`; with `LEDGER_ENVIRONMENT=production`,
+one that closely resembles a real setting stops startup
+([get_settings](../services/engine/src/ledger_rag/core/config.py#L582-L604)).
 
 ```bash
 ledgerctl status                  # what is set, missing and synced
@@ -76,6 +80,23 @@ embedding credential (`LEDGER_TEI_API_KEY` in the secret manifest). Production c
 for self-hosting, so put TEI behind an authenticated gateway. Test batching and
 dimensions against the actual model; changing model or dimensions requires a new
 Qdrant collection and re-embedding, not reuse of an existing collection.
+
+The LLM and embedding base URLs have no default. API keys are optional outside
+production, so keyless local servers work. The `dimensions` request field is sent
+only after the server returns vectors longer than configured. A response naming
+another model is rejected: names match on their last path component, ignoring
+case. For a gateway alias, set `LEDGER_EMBEDDING_SPACE_ID`; the mismatch is then
+only logged (`embedding_model_name_differs`). The space ID is part of the
+collection identity, but the server's address is not, so moving the embedding
+server does not invalidate an index.
+
+For an LLM server without native tool calling (for example Gemma 3), set
+`LEDGER_LLM_TOOL_MODE=prompted` (`native` default, `prompted` or `off`);
+`LEDGER_LLM_FALLBACK_TOOL_MODE` does the same for the fallback. The mode is never
+switched automatically. One repair of an answer that fails citation or number
+validation is controlled by `LEDGER_CHAT_MAX_REPAIRS` (0 or 1, default 1), and
+`LEDGER_CHAT_MIN_STEP_SECONDS` (default 1) is the least time left before another
+optional model call; both apply to default chat and CRAG.
 
 For optional BGE reranking, set `LEDGER_RERANKER_URL` to the TEI HTTPS base endpoint
 (the adapter appends `/rerank`), with timeout
@@ -207,11 +228,15 @@ Available metrics: `ledger_http_requests_total`,
 `ledger_citation_validation_failures_total{reason}`, `ledger_reranker_seconds`
 (when a reranker is configured) and (Qdrant backend)
 `ledger_qdrant_rejected_points_total{reason}`. The last counts retrieved points
-dropped as `invalid_payload` (schema corruption), `filter_violation` (tenant/ACL/
+dropped as `invalid_payload` (schema corruption), `missing_acl`, `pending_write`
+(an unpublished chunk despite the server filter), `filter_violation` (tenant/ACL/
 as-of mismatch despite the server filter) or `invalid_score`; search refills
 `top_k` from the remaining fused candidates and logs `qdrant_points_rejected`
 with counts only, never payloads or point IDs. Any non-zero rate signals index
-corruption or a filter bug and should page. When the in-process voice gateway is
+corruption or a filter bug and should page. `ledger_stream_outcomes_total{outcome}`
+counts finished SSE answer streams as `answered`, `abstained`, `cancelled` or an
+error code; a stream that fails after its first event keeps HTTP 200, so the
+`LedgerStreamFailureRatio` alert watches this counter. When the in-process voice gateway is
 enabled, the same registry adds `ledger_voice_*` session, turn, STT, TTS
 first-byte, first-audio and barge-in metrics
 ([voice metrics](../services/engine/src/ledger_rag/voice/metrics.py)).
@@ -220,9 +245,7 @@ Qdrant disk exhaustion, rising abstentions, and provider timeouts. Prometheus
 retains 15 days; Loki/Tempo retain seven days with local storage in this reference.
 A starter Grafana dashboard (`deploy/observability/dashboards/`) and Prometheus alert rules
 (`deploy/observability/alerts/`) ship with the observability profile; their thresholds are
-unmeasured starting points. The engine now emits the reranker and citation-failure
-metrics, but those panel titles and rule descriptions still say the metrics are missing.
-No managed SIEM or measured SLO compliance is implied.
+unmeasured starting points. No managed SIEM or measured SLO compliance is implied.
 
 ### Observability data flow
 
@@ -276,7 +299,12 @@ automount unless workload identity needs it; restrict shell/exec permissions and
 run inference/storage/telemetry in separate trust zones.
 
 OIDC accepts RS256/ES256 and requires issuer, audience, expiration, issued-at,
-subject, and `tenant_id`; `roles` and `groups` are lists of strings.
+subject, and a tenant claim; roles and groups are lists of strings (at most 32 and
+128). `LEDGER_OIDC_TENANT_CLAIM`, `LEDGER_OIDC_ROLES_CLAIM` and
+`LEDGER_OIDC_GROUPS_CLAIM` (defaults `tenant_id`, `roles`, `groups`) take an exact
+claim name or a dotted path such as `realm_access.roles`. For a single-tenant
+install, `LEDGER_OIDC_DEFAULT_TENANT` covers tokens without a tenant claim
+([authenticate](../services/engine/src/ledger_rag/security/auth.py#L49-L129)).
 Readers query; admins ingest, change document ACLs, delete documents and scrape
 metrics. Authorization derives tenant and
 groups from verified claims, not user input. Review IdP role/group mapping and
@@ -290,13 +318,18 @@ Use `/health/live` for liveness and `/health/ready` for readiness.
 Readiness must gate load-balancer traffic; it is not a remote LLM accuracy or
 provider-availability guarantee. Use separate synthetic identity/model probes.
 Readiness is **read-only and lock-free**: one collection-info read validates
-reachability, vector/sparse schema, embedding identity, quantization and write
-state. It never creates or alters a collection and does not wait behind writers.
-A missing collection is reported unready. Provision explicitly: set
+reachability, vector/sparse schema, embedding identity and quantization. It never
+creates or alters a collection and does not wait behind writers. A missing
+collection is reported unready, and each new reason is logged once as
+`retrieval_not_ready`. With auditing on, readiness also returns 503 when the audit
+log cannot be read or extended or its filesystem is full. Provision explicitly: set
 `LEDGER_QDRANT_BOOTSTRAP_ON_STARTUP=true` to create a missing collection with its payload
 indexes at startup, ingest documents (the write path provisions the same way),
 or build a staged collection with the [ingestion runbook](INGESTION.md). An
-existing collection is validated and never migrated in place.
+existing collection is validated and never migrated in place, except that
+bootstrap and uploads create any missing payload index, including `pending_write`.
+If an older collection is served read-only by a server that forbids unindexed
+filters (strict mode), run bootstrap or one upload first.
 The image's healthcheck uses installed Python, not a nonexistent curl binary.
 Minimal infrastructure images without guaranteed HTTP clients have no pretend
 curl/wget healthchecks. Probe their HTTP health
@@ -310,28 +343,47 @@ no privilege escalation, and a writable bounded `/run/ledger-runtime` tmpfs.
 Apply namespace quotas/LimitRanges and pod disruption budgets in the actual
 cluster; no Kubernetes manifests are claimed to be installed.
 
-Compose limits API to 1 CPU/768 MiB, concurrency to the app default 32, and Qdrant
-to 2 CPU/2 GiB; these are **starting budgets, not capacity measurements**. Run one
-uvicorn worker and **one API replica** for this reference. Do not enable horizontal
-autoscaling or multiple workers: document replacement is serialized only inside
-one instance (reads there run concurrently; writes are exclusive).
+Compose limits API to 1 CPU/768 MiB, concurrency to the app default 32 (plus 8
+slots reserved for `profile=voice` queries of principals with the `voice` role,
+`LEDGER_MAX_CONCURRENT_VOICE_QUERIES`), and Qdrant to 2 CPU/2 GiB; these are
+**starting budgets, not capacity measurements**. A query or stream with no free
+slot gets 503. The engine image keeps idle connections for 75 s. Run one uvicorn
+worker and **one API replica** for this reference. Do not enable horizontal
+autoscaling or multiple workers: document writes are serialized only inside one
+instance (searches never wait for them).
 
-Failed-replacement quarantine is **durable and fails closed**. Before mutating, a
-writer stores a `ledger_write_lease` (`writer`, `expires_at`) in the Qdrant
-collection metadata and removes it only after all upserts and stale deletes
-succeed; long writes refresh it. Searches and readiness already read collection
-metadata, so an expired lease (crash, cancellation, restart or failure
-mid-replacement) makes **every** instance, including restarted ones, unready
-and refuse searches and writes. An unexpired lease held by another process is an
-in-flight write: reads continue and other writers refuse. This is best-effort
-coordination, not a distributed lock. Size `LEDGER_QDRANT_WRITE_LEASE_SECONDS`
-(default 120) above one upsert batch plus the stale deletes; an over-long write
-fails closed until it finishes. Restarting an API is **not repair**. If a
-replacement fails, stop ingestion, reconcile the full authoritative
-document/ACL state with the index, validate it, then explicitly release the
-lease with `uv run python scripts/release_qdrant_write_lease.py
---confirm-reconciled` (same `LEDGER_*` settings as the API) before restoring
-traffic.
+`POST /v1/documents` has its own deadline, `LEDGER_INGEST_DEADLINE_SECONDS`
+(default 600), and returns 504 when it passes. A 504 does **not** mean "not
+written": a write that has started finishes in the background
+(`qdrant_write_detached`, then `qdrant_write_settled`). An immediate re-send waits
+for it and can time out too. Shutdown waits up to 30 s for running writes.
+
+An interrupted replacement affects only its own document. Unfinished chunks carry
+`pending_write`, which every search filters out, so a failure leaves either the
+previous version served or that one document hidden, across instances and
+restarts; a half-replaced version is never shown. A document is briefly invisible
+while it is replaced. **Send the same upload again** to repair it. An ACL change, a
+delete or another upload that finishes while a document is being embedded wins: the
+older upload gets HTTP 409 (`write_conflict`) and changes nothing. Other documents of
+the same batch may already be published. Within one process this always holds. Across
+processes it is a check before writing, not a distributed lock: an admin change that
+lands in the instant between that check and the first rewritten chunk of an unchanged
+text can be overwritten, and deleting a document that is not stored yet does not stop
+its first upload elsewhere. After an urgent restriction, read the document back. Failed writes log
+`qdrant_write_failed`, and retrieval failures carry a `reason` code.
+
+When re-sending is not possible at once, list interrupted uploads, then settle them:
+
+```bash
+ledgerctl run -- uv run python scripts/release_qdrant_write_lease.py
+ledgerctl run -- uv run python scripts/release_qdrant_write_lease.py --confirm-reconciled
+```
+
+The first only reports. `--confirm-reconciled` publishes versions whose chunks were
+all stored and deletes leftovers beside a version that is still served; anything
+still listed must be sent again or deleted. It is safe while the API runs, although
+an upload running at that moment can then fail with a conflict. Exit codes: 0 none
+left, 1 some left, 2 collection unusable.
 
 Upstream **retries** cover only idempotent computations: LLM, embedding and
 reranker HTTP calls. 408/425/429/500/502/503/504/529 and transport errors
@@ -344,8 +396,9 @@ exceeds the max delay, the call fails at once. A retry starts only if the delay 
 The `voice` profile is capped at **one** retry. Other 4xx statuses fail fast.
 Each retry logs `upstream_retry` (operation, attempt, status, delay; no content).
 A retried LLM 5xx or timeout may be **billed twice**; set the cap to 0 if that
-matters. Qdrant reads and writes are never retried; writes stay governed by the
-lease above.
+matters. Qdrant searches are never retried. Each idempotent step of a document
+write is repeated while Qdrant is unavailable, for up to 30 s
+(`qdrant_write_retry`).
 
 Horizontal scaling requires a distributed index coordinator, durable ACL
 versioning, and a transactional ingestion outbox/reconciliation mechanism first.
@@ -375,12 +428,17 @@ always on and adds per-tenant ceilings that the earlier limiter did not have:
   `LEDGER_RATE_LIMIT_VOICE_*`, `LEDGER_RATE_LIMIT_ADMIN_*`, `LEDGER_RATE_LIMIT_CAPACITY`).
   A request must hold the route's role before it spends one principal and one tenant
   token, so callers without the role never drain the role's buckets. An empty bucket
-  returns 429; a full key table returns 503. REST, SSE and MCP spend the `chat` bucket, even for
-  `profile=voice`; only the in-process voice gateway spends `voice`. Role, auth and
+  returns 429; a full key table returns 503. REST and SSE queries with `profile=voice`
+  from a principal with the `voice` role, and the in-process voice gateway, spend `voice`
+  (default 300 per minute per principal and per tenant; the phone service is one principal
+  for all callers and needs the roles `reader` and `voice`). The same role gives access to
+  the slots reserved for calls (`LEDGER_MAX_CONCURRENT_VOICE_QUERIES`); other principals
+  may use the voice profile within their chat quota. Other queries
+  and MCP spend `chat`; document and metrics routes spend `admin`. Role, auth and
   rate-limit rejections write at most 10 audit records per (event, outcome, principal)
   per 60 s window per process. The rest are counted and written as `summary` records
   (`suppressed=N`) when the window ends, on key eviction and at API shutdown
-  ([identity](../services/engine/src/ledger_rag/api/app.py#L239-L279),
+  ([identity](../services/engine/src/ledger_rag/api/app.py#L304-L345),
   [FailureAuditGate](../services/engine/src/ledger_rag/security/boundary.py#L114-L180),
   [flush_failures](../services/engine/src/ledger_rag/security/boundary.py#L189-L205)).
   After admission, `RequestMiddleware` emits `X-RateLimit-Limit`,
@@ -394,7 +452,9 @@ always on and adds per-tenant ceilings that the earlier limiter did not have:
   citation whose source would change is withheld. `block`
   drops flagged citations and turns a flagged answer into an abstention, while preserving
   financial figures, percentages, CIKs, CUSIP/ISIN/SEDOL and space-separated table
-  numbers. Raw PII values are never logged or echoed.
+  numbers. A space-separated SSN is matched only next to an SSN cue; a phone number
+  written only with spaces or parentheses needs a phone cue or an international `+`
+  form. Raw PII values are never logged or echoed.
 - **Tamper-evident audit trail (`observability/audit.py`):** Set
   `LEDGER_AUDIT_LOG_PATH` (optional `LEDGER_AUDIT_HMAC_KEY` >= 16 bytes,
   `LEDGER_AUDIT_FSYNC=true`) to write a SHA-256/HMAC hash-chained, `fcntl.flock`-locked
@@ -403,17 +463,24 @@ always on and adds per-tenant ceilings that the earlier limiter did not have:
   before every answer or MCP search result), `DOCUMENT_INGEST`, `ACL_CHANGE` and
   `DOCUMENT_DELETE`. Principal subject, tenant and roles that are not plain tokens are
   recorded as `hmac-` pseudonyms with the HMAC key, else as `sha256-` digests
-  ([pseudonymize_identifier](../services/engine/src/ledger_rag/observability/audit.py#L123-L136)).
+  ([pseudonymize_identifier](../services/engine/src/ledger_rag/observability/audit.py#L126-L139)).
   Admin mutations write a `pending` record before the change and
   the outcome after it; a missing outcome means the operator must reconcile. Fails
   closed on sink error: REST returns HTTP 500 `"Audit log unavailable"`, SSE sends
   `error`, MCP returns its fixed service error and voice closes the session
-  ([record_mutation](../services/engine/src/ledger_rag/api/app.py#L381-L402)).
+  ([record_mutation](../services/engine/src/ledger_rag/api/app.py#L486-L507)). A torn final line left by a crash
+  is moved to `<log>.torn` (`audit_torn_tail_quarantined`) and noted in the chain as
+  `audit_recovery`. Verify a log with
+  `uv run python -m ledger_rag.observability.audit verify <log>`
+  (`--expected-head` checks an externally anchored hash; an HMAC log needs
+  `LEDGER_AUDIT_HMAC_KEY`; exit 1 means broken;
+  [main](../services/engine/src/ledger_rag/observability/audit.py#L706-L718)).
 - **Failover LLM router (`generation/router.py`):** Configure
   `LEDGER_LLM_FALLBACK_{PROVIDER,BASE_URL,API_KEY,MODEL,EXTRA_BODY}`,
   `LEDGER_LLM_{PRIMARY,FALLBACK}_{RPM,TPM,RPD}`, and `LEDGER_LLM_BREAKER_*`. Fails
-  over only on quota exhaustion, open circuit, or retryable upstream errors; auth and
-  bad-request errors propagate immediately.
+  over only on quota exhaustion, open circuit, retryable upstream errors, or a
+  provider using up its share of the request deadline (part is reserved for the
+  fallback); auth, bad-request and invalid-response errors propagate immediately.
 - **Retrieval & orchestration controls:** `LEDGER_TABLE_BOOST_ENABLED` (CPU
   table/period/scale reranker, outermost wrapper, voice-bypassed by default),
   `LEDGER_QDRANT_ANN_STRATEGY` (`legacy`, `exact_small`, `hnsw_balanced`,
@@ -426,7 +493,7 @@ always on and adds per-tenant ceilings that the earlier limiter did not have:
 - **Prometheus & Grafana (`deploy/observability/`):** Engine now emits
   `ledger_reranker_seconds` (by `profile`) and
   `ledger_citation_validation_failures_total` (by `reason`), used by 22 panels in five
-  rows of `dashboards/ledger-overview.json` and 16 rules in `alerts/ledger-alerts.yml`.
+  rows of `dashboards/ledger-overview.json` and 17 rules in `alerts/ledger-alerts.yml`.
 
 ## Backup, restore, and cost controls
 
@@ -461,10 +528,13 @@ shared limiter explicit follow-up infrastructure, not assumed features.
 ## CI and verified baseline
 
 CI runs locked `uv sync`, Ruff, strict mypy, import-linter module boundary contracts
-(once, on Python 3.12; [ci.yml](../.github/workflows/ci.yml#L133-L135)), pytest on Python 3.11–3.13, package
+(once, on Python 3.12; [ci.yml](../.github/workflows/ci.yml#L140-L142)), pytest on Python 3.11–3.13, package
 build, a threshold-gated synthetic evaluation (`ledger_rag.evaluation.harness --smoke`),
 image build and Compose schema validation. Synthetic smoke gates are not an
-independent real-world quality benchmark. The production Docker image
+independent real-world quality benchmark. Each pytest job also runs a Qdrant
+service ([ci.yml](../.github/workflows/ci.yml#L116-L122)). The write-path tests use
+it when `LEDGER_TEST_QDRANT_URL` is set (skipped otherwise), naming collections
+with `LEDGER_TEST_QDRANT_PREFIX` (default `ledger-test`). The production Docker image
 uses frozen, no-dev, non-editable installation in a separate builder. Secret
 scanning uses the pinned Gitleaks CLI for checkout and full history; it does not
 depend on a paid organization Action license. No image publishing/cloud

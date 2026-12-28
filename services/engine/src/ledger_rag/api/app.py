@@ -1,9 +1,8 @@
 import asyncio
 import hashlib
-import json
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from typing import Annotated, Any
 
 import httpx
@@ -13,7 +12,9 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import ValidationError
 from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 
+from ledger_rag.api.errors import classify, log_failure
 from ledger_rag.api.streaming import SendEvent, buffered_events
 from ledger_rag.core.config import Settings, get_settings
 from ledger_rag.core.contracts import Provider, Retriever
@@ -27,9 +28,11 @@ from ledger_rag.core.models import (
     Principal,
     Profile,
     QueryRequest,
+    StreamError,
 )
 from ledger_rag.core.retry import request_deadline
 from ledger_rag.generation.evidence import evidence_event
+from ledger_rag.generation.providers import ProviderError
 from ledger_rag.ingestion.chunking import chunk_document
 from ledger_rag.mcp_adapter.server import MCPAdapter, MCPRoute
 from ledger_rag.observability.audit import AuditEventType, AuditLogger, AuditWriteError
@@ -39,8 +42,10 @@ from ledger_rag.observability.telemetry import (
     RequestMiddleware,
     configure_telemetry,
 )
+from ledger_rag.orchestration.crag import CragError
 from ledger_rag.orchestration.service import RagService
 from ledger_rag.retrieval.memory import make_retriever
+from ledger_rag.retrieval.qdrant import RetrievalError
 from ledger_rag.security.auth import Authenticator
 from ledger_rag.security.boundary import (
     BLOCKED_DETAIL,
@@ -61,6 +66,7 @@ from ledger_rag.security.boundary import (
 )
 from ledger_rag.security.pii import PiiMode, PiiRedactor
 from ledger_rag.security.ratelimit import (
+    VOICE_ROLE,
     Bucket,
     BucketLimits,
     BucketPolicy,
@@ -99,6 +105,49 @@ class Runtime:
     pii: PiiRedactor | None = None
     audit: AuditLogger | None = None
     failure_gate: FailureAuditGate | None = None
+    voice_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(8))
+
+
+@dataclass
+class Mutation:
+    """What an admin write reports to the audit log when it returns."""
+
+    decisions: dict[str, str | int]
+    outcome: str = "success"
+
+
+class SlotStreamingResponse(StreamingResponse):
+    """Holds a capacity slot, taken before the 200 headers, until the stream ends."""
+
+    def __init__(
+        self, content: AsyncIterator[str], *, release: Callable[[], None], **kwargs: Any
+    ) -> None:
+        super().__init__(content, **kwargs)
+        self._release = release
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._release()
+
+
+async def unless_disconnected(request: Request, work: Coroutine[Any, Any, Answer]) -> Answer | None:
+    """Run ``work``, cancelling it (and returning None) if the client hangs up first."""
+
+    async def disconnected() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    task = asyncio.create_task(work)
+    watcher = asyncio.create_task(disconnected())
+    try:
+        await asyncio.wait((task, watcher), return_when=asyncio.FIRST_COMPLETED)
+        return task.result() if task.done() else None
+    finally:
+        task.cancel()
+        watcher.cancel()
+        await asyncio.gather(task, watcher, return_exceptions=True)
 
 
 def rate_limits(settings: Settings) -> dict[Bucket, BucketLimits]:
@@ -185,6 +234,7 @@ def create_app(
                     rate_limits(resolved), capacity=resolved.rate_limit_capacity
                 ),
                 slots=asyncio.Semaphore(resolved.max_concurrent_queries),
+                voice_slots=asyncio.Semaphore(resolved.max_concurrent_voice_queries),
                 metrics=metrics,
                 voice=voice,
                 pii=pii,
@@ -196,6 +246,12 @@ def create_app(
                 environment=resolved.environment,
                 retrieval=resolved.retrieval_backend,
                 provider=resolved.provider,
+                # Effective state of the controls a mistyped variable would silently leave off.
+                auth=resolved.auth_mode,
+                pii=resolved.pii_mode,
+                audit=audit is not None,
+                tracing=bool(resolved.otlp_endpoint),
+                external_data=resolved.external_data_enabled,
             )
             async with AsyncExitStack() as stack:
                 if resolved.mcp_enabled:
@@ -236,7 +292,16 @@ def create_app(
         state: Runtime = request.app.state.runtime
         return state
 
-    def identity(bucket: Bucket, role: str) -> Callable[..., Coroutine[Any, Any, Principal]]:
+    async def query_bucket(request: Request, principal: Principal) -> Bucket:
+        """The quota a query spends, read from the (already buffered) body's profile."""
+        try:
+            body = await request.json()
+        except ValueError:
+            return Bucket.CHAT
+        voice = isinstance(body, dict) and body.get("profile") == Profile.VOICE.value
+        return Bucket.VOICE if voice and VOICE_ROLE in principal.roles else Bucket.CHAT
+
+    def identity(fixed: Bucket | None, role: str) -> Callable[..., Coroutine[Any, Any, Principal]]:
         async def dependency(
             request: Request, authorization: Annotated[str | None, Header()] = None
         ) -> Principal:
@@ -261,6 +326,7 @@ def create_app(
                     request_id=request_id,
                 )
                 raise HTTPException(403, f"{role} role required")
+            bucket = fixed or await query_bucket(request, principal)
             decision = await state.limiter.acquire(bucket, principal.tenant_id, principal.subject)
             request.state.rate_limit_headers = decision.headers()
             if not decision.allowed:
@@ -278,7 +344,7 @@ def create_app(
 
         return dependency
 
-    Reader = Annotated[Principal, Depends(identity(Bucket.CHAT, "reader"))]
+    Reader = Annotated[Principal, Depends(identity(None, "reader"))]
     Admin = Annotated[Principal, Depends(identity(Bucket.ADMIN, "admin"))]
 
     def observe(state: Runtime, answer: Answer) -> None:
@@ -288,44 +354,53 @@ def create_app(
         if answer.abstained:
             state.metrics.abstentions.labels(profile).inc()
 
-    @asynccontextmanager
-    async def slot(state: Runtime) -> AsyncIterator[None]:
+    async def acquire_slot(
+        state: Runtime, profile: Profile = Profile.CHAT, principal: Principal | None = None
+    ) -> Callable[[], None]:
+        """Take a capacity slot or answer 503; returns the release."""
+        phone = profile == Profile.VOICE and principal and VOICE_ROLE in principal.roles
+        slots = state.voice_slots if phone else state.slots
         try:
-            await asyncio.wait_for(state.slots.acquire(), timeout=0.01)
+            await asyncio.wait_for(slots.acquire(), timeout=0.01)
         except TimeoutError as exc:
             raise HTTPException(
                 503, "Service is at capacity", headers={"Retry-After": "1"}
             ) from exc
+        return slots.release
+
+    @asynccontextmanager
+    async def slot(
+        state: Runtime, profile: Profile = Profile.CHAT, principal: Principal | None = None
+    ) -> AsyncIterator[None]:
+        release = await acquire_slot(state, profile, principal)
         try:
             yield
         finally:
-            state.slots.release()
+            release()
 
-    @app.exception_handler(AuditWriteError)
-    async def audit_unavailable(request: Request, exc: AuditWriteError) -> JSONResponse:
-        # Fail closed: an unaudited action is not released to the caller.
-        logger.error("audit_write_failure")
-        return JSONResponse(status_code=500, content={"detail": "Audit log unavailable"})
+    async def dependency_failure(request: Request, exc: Exception) -> JSONResponse:
+        failure = classify(exc)
+        log_failure("upstream_failure", exc, failure)
+        return JSONResponse(
+            status_code=failure.status,
+            content={"detail": failure.detail},
+            headers=failure.headers,
+        )
+
+    # AuditWriteError fails closed: an unaudited action is not released to the caller.
+    # Anything unlisted reaches RequestMiddleware, which logs no message and returns 500.
+    for error in (AuditWriteError, ProviderError, RetrievalError, CragError, httpx.HTTPError):
+        app.add_exception_handler(error, dependency_failure)
 
     @app.exception_handler(BodyTooLarge)
     async def too_large(request: Request, exc: BodyTooLarge) -> JSONResponse:
         logger.warning("request_body_too_large")
         return JSONResponse(status_code=413, content={"detail": "Request body exceeds 2 MB"})
 
-    @app.exception_handler(httpx.HTTPError)
-    async def upstream_error(request: Request, exc: httpx.HTTPError) -> JSONResponse:
-        logger.error("upstream_failure", error_class=type(exc).__name__)
-        return JSONResponse(status_code=502, content={"detail": "Upstream service failed"})
-
     @app.exception_handler(ValueError)
     async def invalid_upstream(request: Request, exc: ValueError) -> JSONResponse:
         logger.error("invalid_upstream_response", error_class=type(exc).__name__)
         return JSONResponse(status_code=502, content={"detail": "Invalid upstream response"})
-
-    @app.exception_handler(Exception)
-    async def internal_error(request: Request, exc: Exception) -> JSONResponse:
-        logger.error("internal_failure", error_class=type(exc).__name__)
-        return JSONResponse(status_code=500, content={"detail": "Internal service failure"})
 
     @app.get("/health/live")
     async def live() -> dict[str, str]:
@@ -342,6 +417,8 @@ def create_app(
             raise HTTPException(503, "Retrieval dependency unavailable") from exc
         if not healthy:
             raise HTTPException(503, "Retrieval dependency unavailable")
+        if state.audit is not None and not await asyncio.to_thread(state.audit.healthy):
+            raise HTTPException(503, "Audit log unavailable")
         return {"status": "ready"}
 
     @app.get("/metrics", include_in_schema=False)
@@ -361,22 +438,50 @@ def create_app(
         documents = await screen_documents(state, payload.documents, principal, request)
         chunks = [chunk for document in documents for chunk in api_chunks(state.settings, document)]
         doc_ids = audit_doc_ids(doc.id for doc in documents)
-        decisions = {"documents": len(documents), "chunks": len(chunks)}
-        # Intent first: if the audit log is down, nothing is written to the index.
-        await record_mutation(
-            state, AuditEventType.DOCUMENT_INGEST, principal, request, doc_ids, "pending", decisions
-        )
-        async with slot(state):
+        decisions: dict[str, str | int] = {"documents": len(documents), "chunks": len(chunks)}
+        async with (
+            slot(state),
+            audited(state, AuditEventType.DOCUMENT_INGEST, principal, request, doc_ids, decisions),
+        ):
             try:
-                async with request_deadline(state.settings.query_deadline_seconds):
+                async with request_deadline(state.settings.ingest_deadline_seconds):
                     await state.service.retriever.upsert(chunks)
             except TimeoutError as exc:
                 raise HTTPException(504, "Ingestion deadline exceeded") from exc
-        await record_mutation(
-            state, AuditEventType.DOCUMENT_INGEST, principal, request, doc_ids, "success", decisions
-        )
         logger.info("documents_ingested", document_count=len(documents), chunk_count=len(chunks))
         return {"documents": len(documents), "chunks": len(chunks)}
+
+    @asynccontextmanager
+    async def audited(
+        state: Runtime,
+        event_type: AuditEventType,
+        principal: Principal,
+        request: Request,
+        doc_ids: list[str],
+        decisions: dict[str, str | int],
+    ) -> AsyncIterator[Mutation]:
+        """Record ``pending`` before the write and its outcome after, whatever it was."""
+        await record_mutation(state, event_type, principal, request, doc_ids, "pending", decisions)
+        mutation = Mutation(dict(decisions))
+        try:
+            yield mutation
+        except BaseException as exc:
+            timed_out = isinstance(exc, TimeoutError) or isinstance(exc.__cause__, TimeoutError)
+            # The original failure matters more than a failed outcome write.
+            with suppress(AuditWriteError):
+                await record_mutation(
+                    state,
+                    event_type,
+                    principal,
+                    request,
+                    doc_ids,
+                    "timeout" if timed_out else "failed",
+                    decisions,
+                )
+            raise
+        await record_mutation(
+            state, event_type, principal, request, doc_ids, mutation.outcome, mutation.decisions
+        )
 
     async def record_mutation(
         state: Runtime,
@@ -465,7 +570,7 @@ def create_app(
         # Correlates log lines without writing document identifiers to logs.
         return hashlib.sha256(document_id.encode()).hexdigest()[:12]
 
-    @app.patch("/v1/documents/{document_id}/acl")
+    @app.patch("/v1/documents/{document_id:path}/acl")
     async def update_acl(
         document_id: str, payload: AccessUpdate, request: Request, principal: Admin
     ) -> dict[str, int]:
@@ -473,28 +578,22 @@ def create_app(
         state = runtime(request)
         doc_ids = audit_doc_ids([document_id])
         groups = len(payload.allowed_groups)
-        await record_mutation(
-            state,
-            AuditEventType.ACL_CHANGE,
-            principal,
-            request,
-            doc_ids,
-            "pending",
-            {"groups": groups},
-        )
-        async with slot(state):
+        async with (
+            slot(state),
+            audited(
+                state,
+                AuditEventType.ACL_CHANGE,
+                principal,
+                request,
+                doc_ids,
+                {"groups": groups},
+            ) as mutation,
+        ):
             changed = await state.service.retriever.update_document_acl(
                 principal.tenant_id, document_id, list(payload.allowed_groups)
             )
-        await record_mutation(
-            state,
-            AuditEventType.ACL_CHANGE,
-            principal,
-            request,
-            doc_ids,
-            "success" if changed else "not_found",
-            {"groups": groups, "chunks": changed},
-        )
+            mutation.outcome = "success" if changed else "not_found"
+            mutation.decisions["chunks"] = changed
         if not changed:
             raise HTTPException(404, "Document not found")
         logger.info(
@@ -505,29 +604,24 @@ def create_app(
         )
         return {"chunks": changed}
 
-    @app.delete("/v1/documents/{document_id}")
+    @app.delete("/v1/documents/{document_id:path}")
     async def delete_document(
         document_id: str, request: Request, principal: Admin
     ) -> dict[str, int]:
         """Erase every chunk of a document in the caller's tenant."""
         state = runtime(request)
         doc_ids = audit_doc_ids([document_id])
-        await record_mutation(
-            state, AuditEventType.DOCUMENT_DELETE, principal, request, doc_ids, "pending", {}
-        )
-        async with slot(state):
+        async with (
+            slot(state),
+            audited(
+                state, AuditEventType.DOCUMENT_DELETE, principal, request, doc_ids, {}
+            ) as mutation,
+        ):
             deleted = await state.service.retriever.delete_document(
                 principal.tenant_id, document_id
             )
-        await record_mutation(
-            state,
-            AuditEventType.DOCUMENT_DELETE,
-            principal,
-            request,
-            doc_ids,
-            "success" if deleted else "not_found",
-            {"chunks": deleted},
-        )
+            mutation.outcome = "success" if deleted else "not_found"
+            mutation.decisions["chunks"] = deleted
         if not deleted:
             raise HTTPException(404, "Document not found")
         logger.info("document_deleted", document=_audit_id(document_id), chunks=deleted)
@@ -547,21 +641,30 @@ def create_app(
         return result.query
 
     @app.post("/v1/query", response_model=Answer)
-    async def query(payload: QueryRequest, request: Request, principal: Reader) -> Answer:
+    async def query(
+        payload: QueryRequest, request: Request, principal: Reader
+    ) -> Answer | Response:
         state = runtime(request)
         payload = await screened(state, payload, principal, request)
-        async with slot(state):
+
+        async def answer_query() -> Answer:
+            async with request_deadline(
+                state.settings.query_deadline_seconds, voice=payload.profile == Profile.VOICE
+            ):
+                hits, retrieval_ms = await state.service.retrieve(payload, principal)
+                return await state.service.generate(
+                    payload, hits, retrieval_ms, request.state.request_id, principal
+                )
+
+        async with slot(state, payload.profile, principal):
             try:
-                async with request_deadline(
-                    state.settings.query_deadline_seconds, voice=payload.profile == Profile.VOICE
-                ):
-                    hits, retrieval_ms = await state.service.retrieve(payload, principal)
-                    answer = await state.service.generate(
-                        payload, hits, retrieval_ms, request.state.request_id, principal
-                    )
+                answer = await unless_disconnected(request, answer_query())
             except TimeoutError as exc:
                 logger.warning("query_deadline_exceeded")
                 raise HTTPException(504, "Query deadline exceeded") from exc
+        if answer is None:
+            logger.info("query_cancelled_by_client")
+            return Response(status_code=499)
         observe(state, answer)
         await audit_query(
             state.audit,
@@ -579,72 +682,81 @@ def create_app(
     ) -> StreamingResponse:
         state = runtime(request)
         payload = await screened(state, payload, principal, request)
+        release = await acquire_slot(state, payload.profile, principal)
 
         async def produce(send: SendEvent) -> None:
             async def on_activity(event: Activity) -> None:
                 await send(f"event: activity\ndata: {event.model_dump_json(exclude_none=True)}\n\n")
 
+            outcome = "cancelled"
             try:
-                async with slot(state):
-                    async with request_deadline(
-                        state.settings.query_deadline_seconds,
-                        voice=payload.profile == Profile.VOICE,
-                    ):
-                        hits, retrieval_ms = await state.service.retrieve(
-                            payload, principal, on_activity=on_activity
-                        )
-                        evidence = evidence_event(request.state.request_id, retrieval_ms, hits)
-                        if state.pii is not None and screens_responses(state.pii, state.settings):
-                            evidence = await screen_evidence(
-                                state.pii,
-                                state.audit,
-                                evidence,
-                                principal,
-                                request_id=request.state.request_id,
-                            )
-                        # Audited before release: a failed write means no evidence leaves.
-                        await audit_evidence(
+                async with request_deadline(
+                    state.settings.query_deadline_seconds,
+                    voice=payload.profile == Profile.VOICE,
+                ):
+                    hits, retrieval_ms = await state.service.retrieve(
+                        payload, principal, on_activity=on_activity
+                    )
+                    evidence = evidence_event(request.state.request_id, retrieval_ms, hits)
+                    if state.pii is not None and screens_responses(state.pii, state.settings):
+                        evidence = await screen_evidence(
+                            state.pii,
                             state.audit,
+                            evidence,
                             principal,
-                            (citation.document_id for citation in evidence.citations),
-                            as_of=payload.as_of,
                             request_id=request.state.request_id,
-                            channel="stream",
                         )
-                        await send(f"event: evidence\ndata: {evidence.model_dump_json()}\n\n")
-                        answer = await state.service.generate(
-                            payload,
-                            hits,
-                            retrieval_ms,
-                            request.state.request_id,
-                            principal,
-                            on_activity=on_activity,
-                        )
-                        observe(state, answer)
-                        # Audit first: a failed write becomes ``event: error``, never an
-                        # unaudited answer.
-                        await audit_query(
-                            state.audit,
-                            principal,
-                            answer,
-                            payload,
-                            request_id=request.state.request_id,
-                            channel="stream",
-                        )
-                        await send(f"event: answer\ndata: {answer.model_dump_json()}\n\n")
-                        await send("event: done\ndata: {}\n\n")
+                    # Audited before release: a failed write means no evidence leaves.
+                    await audit_evidence(
+                        state.audit,
+                        principal,
+                        (citation.document_id for citation in evidence.citations),
+                        as_of=payload.as_of,
+                        request_id=request.state.request_id,
+                        channel="stream",
+                    )
+                    await send(f"event: evidence\ndata: {evidence.model_dump_json()}\n\n")
+                    answer = await state.service.generate(
+                        payload,
+                        hits,
+                        retrieval_ms,
+                        request.state.request_id,
+                        principal,
+                        on_activity=on_activity,
+                    )
+                    observe(state, answer)
+                    # Audit first: a failed write becomes ``event: error``, never an
+                    # unaudited answer.
+                    await audit_query(
+                        state.audit,
+                        principal,
+                        answer,
+                        payload,
+                        request_id=request.state.request_id,
+                        channel="stream",
+                    )
+                    await send(f"event: answer\ndata: {answer.model_dump_json()}\n\n")
+                    outcome = "abstained" if answer.abstained else "answered"
+                    await send("event: done\ndata: {}\n\n")
             except Exception as exc:
-                logger.error("stream_failure", error_class=type(exc).__name__)
-                error_event = json.dumps(
-                    {
-                        "detail": "Stream failed; do not treat partial events as a final answer",
-                        "request_id": request.state.request_id,
-                    }
+                failure = classify(exc)
+                outcome = failure.code
+                log_failure("stream_failure", exc, failure)
+                error_event = StreamError(
+                    code=failure.code,
+                    detail="Stream failed; do not treat partial events as a final answer",
+                    request_id=request.state.request_id,
+                    retry_after=failure.retry_after,
                 )
-                await send(f"event: error\ndata: {error_event}\n\n")
+                await send(
+                    f"event: error\ndata: {error_event.model_dump_json(exclude_none=True)}\n\n"
+                )
+            finally:
+                state.metrics.stream_outcomes.labels(outcome).inc()
 
-        return StreamingResponse(
+        return SlotStreamingResponse(
             buffered_events(produce),
+            release=release,
             media_type="text/event-stream",
             headers={"X-Accel-Buffering": "no"},
         )

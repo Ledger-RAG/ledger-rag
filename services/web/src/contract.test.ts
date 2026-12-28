@@ -8,6 +8,7 @@ import {
   answerSchema,
   evidenceSchema,
   MAX_RESPONSE_JSON_BYTES,
+  streamErrorSchema,
 } from "./schemas";
 
 type Node = Record<string, unknown>;
@@ -136,6 +137,7 @@ describe("bound parity with the Pydantic response models", () => {
     ["Answer", answerSchema],
     ["Activity", activitySchema],
     ["Evidence", evidenceSchema],
+    ["StreamError", streamErrorSchema],
   ] as const)("%s matches field for field", (model, schema) => {
     compare(model, schema);
   });

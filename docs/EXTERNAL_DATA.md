@@ -14,7 +14,7 @@ A principal needs the `reader` role and, when configured,
 arguments. A missing or rejected FRED credential disables FRED rather than
 falling back to current observations.
 
-SEC requires `LEDGER_SEC_USER_AGENT` with a contact email. The FRED key is
+SEC requires `LEDGER_SEC_USER_AGENT` with a contact email; it has no default. The FRED key is
 `LEDGER_FRED_API_KEY` in the encrypted store ([secrets](SECRETS.md)); never put
 credentials in command arguments, record request URLs, or log upstream bodies.
 
@@ -107,7 +107,7 @@ This verifies one tightly bounded historical observation, not every series,
 ongoing availability or real voice latency. Live SEC verification and broader
 provider coverage remain release checks. No paid jobs or deployments ran.
 
-Implementation: [default limits](../services/engine/src/ledger_rag/core/config.py#L191-L208),
+Implementation: [default limits](../services/engine/src/ledger_rag/core/config.py#L195-L212),
 [tool schemas](../services/engine/src/ledger_rag/external/tools.py#L29-L47),
 [evidence identity limit](../services/engine/src/ledger_rag/core/provenance.py#L21-L25).
 

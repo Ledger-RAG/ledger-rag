@@ -14,7 +14,9 @@ Clients still need progress signals while retrieval, tools and validation run.
 
 `POST /v1/query/stream` sends `activity` and `evidence` events, then one validated `answer`, then `done`.
 It never forwards raw model tokens or private reasoning.
-A failure sends `error` and no `answer` or `done`.
+A failure after the stream starts sends `error` and no `answer` or `done`.
+The `error` event carries `code`, `detail`, `request_id` and, for some codes, `retry_after` ([models.py](../../services/engine/src/ledger_rag/core/models.py#L517-L525), [error codes](../../services/engine/src/ledger_rag/api/errors.py#L29-L51)).
+When no capacity slot is free, the request gets HTTP 503 instead of a stream ([app.py](../../services/engine/src/ledger_rag/api/app.py#L357-L365)).
 
 ## Rationale
 
@@ -25,16 +27,18 @@ The same rule keeps chat and voice on one validation path.
 
 | Option | Benefits | Costs and risks | Evidence | Outcome |
 |---|---|---|---|---|
-| Activity and evidence events, then one validated answer | Nothing unvalidated reaches a client or speaker | The client waits for the full draft and validation | [app.py](../../services/engine/src/ledger_rag/api/app.py#L576-L650), [CHAT_API.md](../CHAT_API.md#sse-wire-contract) | Selected |
+| Activity and evidence events, then one validated answer | Nothing unvalidated reaches a client or speaker | The client waits for the full draft and validation | [app.py](../../services/engine/src/ledger_rag/api/app.py#L679-L762), [CHAT_API.md](../CHAT_API.md#sse-wire-contract) | Selected |
 | Raw model token streaming | Lowest time to first visible text | Clients would show or speak text that may later abstain | [AGENTS.md](../../AGENTS.md), [README](../../README.md#what-actually-runs) | Rejected by recorded intent |
 | Validated-sentence streaming as an additive event | Voice could start speech on the first validated sentence | Needs per-sentence validation as a stable contract | [ADR 0006](0006-voice-channel-service.md) | Proposed follow-up; not evaluated |
 
 ## Consequences
 
-- Clients accept an answer only after `done` ([api.ts](../../services/web/src/api.ts#L57-L162)).
+- Clients accept an answer only after `done` ([api.ts](../../services/web/src/api.ts#L71-L174)).
 - Time to first answer text includes generation and validation. No latency measurement for this path was found.
-- An abstention never shows a rejected draft ([service.py](../../services/engine/src/ledger_rag/orchestration/service.py#L310-L315)).
-- With auditing on, the API records the evidence release and the answer before it sends each event. A failed write sends `error` instead ([app.py](../../services/engine/src/ledger_rag/api/app.py#L605-L635)).
+- A draft that fails verification may be rewritten once, so a client can see a second `generation` started/completed pair ([chat.py](../../services/engine/src/ledger_rag/orchestration/chat.py#L456-L462)).
+- `ledger_stream_outcomes_total` counts finished streams by outcome ([telemetry.py](../../services/engine/src/ledger_rag/observability/telemetry.py#L56-L61)).
+- An abstention never shows a rejected draft ([service.py](../../services/engine/src/ledger_rag/orchestration/service.py#L201-L206)).
+- With auditing on, the API records the evidence release and the answer before it sends each event. A failed write sends `error` instead ([app.py](../../services/engine/src/ledger_rag/api/app.py#L709-L739)).
 
 ## Reversal cost
 
@@ -54,5 +58,5 @@ User-perceived latency is unmeasured.
 
 ## Links
 
-- Implementation: [stream route](../../services/engine/src/ledger_rag/api/app.py#L576-L650).
+- Implementation: [stream route](../../services/engine/src/ledger_rag/api/app.py#L679-L762).
 - Journey: [chat query](../architecture/runtime/chat-query-stream.md).

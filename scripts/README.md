@@ -13,5 +13,5 @@ secrets are `ledgerctl`.
 | `clone_qdrant_benchmark.py` | evaluation | Copy stored vectors into a new benchmark collection |
 | `dump_contract_fixtures.py` | contract | Regenerate `contracts/` (and the web demo fixture); `--check` in CI |
 | `export_requirements.py` | build | Hash-pinned Modal image requirements from `uv.lock`; `--check` in CI |
-| `release_qdrant_write_lease.py` | operations | Release an abandoned Qdrant write lease after reconciliation |
+| `release_qdrant_write_lease.py` | operations | List interrupted uploads and settle the complete ones; safe while the API runs |
 | `check_agent_skills.py` | repository | Validate agent skills and their links |

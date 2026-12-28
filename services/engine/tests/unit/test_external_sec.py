@@ -342,7 +342,7 @@ async def test_client_resolves_tickers_ciks_and_names() -> None:
         await data.sec.resolve("42")
     assert upstream.count("company_tickers.json") == 1  # cached
     user_agents = {request.headers["user-agent"] for request in upstream.requests}
-    assert user_agents == {"Ledger RAG tusharmahalya@gmail.com"}
+    assert user_agents == {"Ledger Test contact@example.com"}
     await data.aclose()
 
 

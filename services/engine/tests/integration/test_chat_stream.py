@@ -117,7 +117,9 @@ def test_stream_activity_and_evidence_contract(settings: Settings, document: Doc
 def test_invalid_answer_is_abstention_only_after_validation(
     settings: Settings, document: Document
 ) -> None:
-    with seeded_client(settings, document, [{"content": "UNVALIDATED SECRET [C999]"}]) as client:
+    with seeded_client(
+        settings, document, [{"content": "UNVALIDATED SECRET [C999]"}] * 2
+    ) as client:
         response = client.post("/v1/query/stream", json={"question": "Revenue"}, headers=AUTH)
     assert "UNVALIDATED SECRET" not in response.text
     events = parse_events(response.text)
@@ -208,7 +210,7 @@ async def test_stream_failures_have_no_fake_completion_or_hang(
                     "/v1/query/stream", json={"question": "Revenue"}, headers=AUTH
                 )
         events = parse_events(response.text)
-        assert events[-1][0] == "error" and set(events[-1][1]) == {"detail", "request_id"}
+        assert events[-1][0] == "error" and set(events[-1][1]) == {"code", "detail", "request_id"}
         assert not any(name in {"answer", "done"} for name, _ in events)
         assert "private" not in response.text and "credentials" not in response.text
         activities = [event for name, event in events if name == "activity"]
@@ -415,7 +417,7 @@ async def test_capacity_failure_does_not_begin_activity_or_leak_permits(
                 response = await client.post(
                     "/v1/query/stream", json={"question": "Revenue"}, headers=AUTH
                 )
-            assert [name for name, _ in parse_events(response.text)] == ["error"]
+            assert response.status_code == 503 and "event:" not in response.text
             assert app.state.runtime.slots._value == 0
         finally:
             app.state.runtime.slots.release()

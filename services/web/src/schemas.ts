@@ -282,6 +282,22 @@ export const answerSchema = z
   })
   .superRefine(boundedResponse);
 
+// The streaming `error` event: a closed code, never upstream text.
+export const streamErrorSchema = z.object({
+  code: z.enum([
+    "deadline",
+    "rate_limited",
+    "upstream_unavailable",
+    "upstream_error",
+    "retrieval_unavailable",
+    "audit_unavailable",
+    "internal",
+  ]),
+  detail: shortText,
+  request_id: z.string().max(200),
+  retry_after: count.nullable().default(null),
+});
+
 export const activityKindSchema = z.enum([
   "planning",
   "retrieval",

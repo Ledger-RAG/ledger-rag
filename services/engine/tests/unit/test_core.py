@@ -99,7 +99,7 @@ async def test_invalid_citations_abstain(
 ) -> None:
     store = MemoryRetriever()
     await store.upsert(chunk_document(document))
-    service = RagService(settings, store, FakeProvider([{"content": content}]))
+    service = RagService(settings, store, FakeProvider([{"content": content}] * 2))
     query = QueryRequest(question="Revenue")
     hits, elapsed = await service.retrieve(query, principal)
     answer = await service.generate(query, hits, elapsed, "test")

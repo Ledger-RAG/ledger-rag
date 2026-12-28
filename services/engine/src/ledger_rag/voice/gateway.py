@@ -20,13 +20,13 @@ from typing import Any
 import httpx
 import structlog
 from fastapi import HTTPException
-from opentelemetry import trace
 
 from ledger_rag.core.config import Settings
 from ledger_rag.core.models import Answer, Principal, Profile, QueryRequest
 from ledger_rag.core.retry import request_deadline
 from ledger_rag.generation.providers import ProviderError
 from ledger_rag.observability.audit import AuditEventType, AuditLogger
+from ledger_rag.observability.spans import safe_span
 from ledger_rag.observability.telemetry import Metrics
 from ledger_rag.orchestration.service import RagService
 from ledger_rag.security.boundary import audit_query, screen_query
@@ -38,7 +38,6 @@ from ledger_rag.voice.speech import SpeechError, SpeechToText, TextToSpeech
 from ledger_rag.voice.vad import EnergyVad, VadConfig, VadEvent, VadEventKind
 
 logger = structlog.get_logger()
-tracer = trace.get_tracer(__name__)
 
 ABSTENTION_PROMPT = (
     "I'm sorry, I couldn't find that in the documents I'm allowed to use. "
@@ -340,7 +339,7 @@ class VoiceSession:
             capped=capped,
         )
         try:
-            with tracer.start_as_current_span("voice.turn") as span:
+            with safe_span("voice.turn") as span:
                 span.set_attribute("voice.session_id", self.session_id)
                 span.set_attribute("voice.turn_id", turn_id)
                 span.set_attribute("voice.transport", self.transport)
@@ -366,7 +365,7 @@ class VoiceSession:
 
     async def _turn(self, metrics: TurnMetrics, audio: bytes, ended: float) -> None:
         try:
-            with tracer.start_as_current_span("voice.stt") as span:
+            with safe_span("voice.stt") as span:
                 transcript = await self.deps.stt.transcribe(audio, self.input_rate)
                 span.set_attribute("voice.transcript_chars", len(transcript))
             metrics.stt_ms = (time.perf_counter() - ended) * 1000
@@ -478,7 +477,7 @@ class VoiceSession:
         sent = 0
         resampler: Resampler | None = None
         started = time.perf_counter()
-        with tracer.start_as_current_span("voice.tts") as span:
+        with safe_span("voice.tts") as span:
             span.set_attribute("voice.text_chars", len(text))
             stream = self.deps.tts.synthesize(text)
             try:
