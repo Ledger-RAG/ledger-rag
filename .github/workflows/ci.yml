@@ -113,6 +113,13 @@ jobs:
     strategy:
       matrix:
         python: ["3.11", "3.12", "3.13"]
+    # The write-path tests also run against a real server (same pin as compose.yaml).
+    services:
+      qdrant:
+        image: qdrant/qdrant:v1.20.0@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2
+        ports: ["6333:6333"]
+    env:
+      LEDGER_TEST_QDRANT_URL: http://127.0.0.1:6333
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7

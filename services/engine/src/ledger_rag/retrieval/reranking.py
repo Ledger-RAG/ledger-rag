@@ -3,7 +3,6 @@ import time
 from typing import Any
 
 import httpx
-from opentelemetry import trace
 from prometheus_client import Histogram
 
 from ledger_rag.core.config import Settings
@@ -11,6 +10,7 @@ from ledger_rag.core.contracts import Retriever
 from ledger_rag.core.models import Chunk, Hit, Principal, Profile, QueryRequest
 from ledger_rag.core.retry import RetryPolicy, send_with_retries
 from ledger_rag.ingestion.chunking import contextual_text
+from ledger_rag.observability.spans import safe_span
 from ledger_rag.retrieval.memory import authorized
 
 
@@ -50,7 +50,7 @@ class RerankingRetriever:
             return []
         started = time.perf_counter()
         try:
-            with trace.get_tracer(__name__).start_as_current_span("rag.rerank"):
+            with safe_span("rag.rerank"):
                 request = self.client.build_request(
                     "POST",
                     f"{self.url}/rerank",

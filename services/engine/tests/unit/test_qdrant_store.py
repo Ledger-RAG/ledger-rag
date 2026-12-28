@@ -1,6 +1,6 @@
 import asyncio
 import json
-import time
+from collections.abc import Callable
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
@@ -11,12 +11,14 @@ import httpx
 import pytest
 from pydantic import SecretStr
 from qdrant_client import AsyncQdrantClient, models
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from structlog.testing import capture_logs
 
 from ledger_rag.core.config import Settings
 from ledger_rag.core.models import Chunk, Principal, QueryRequest
 from ledger_rag.retrieval.qdrant import (
-    WRITE_LEASE_KEY,
+    PAYLOAD_INDEXES,
+    PENDING_KEY,
     QdrantRetriever,
     RetrievalError,
     _sparse,
@@ -63,8 +65,19 @@ async def store(**overrides: Any) -> tuple[QdrantRetriever, AsyncMock, list[http
             ),
             metadata=dict(retriever._identity),
             quantization_config=None,
-        )
+        ),
+        payload_schema=dict.fromkeys(PAYLOAD_INDEXES),
     )
+
+    # Writes compare what is stored, so these calls reach a real in-memory collection.
+    memory = AsyncQdrantClient(":memory:")
+    await memory.create_collection(
+        settings.qdrant_collection,
+        vectors_config={"dense": models.VectorParams(size=32, distance=models.Distance.COSINE)},
+        sparse_vectors_config={"sparse": models.SparseVectorParams()},
+    )
+    for name in ("upsert", "scroll", "count", "set_payload", "delete_payload", "delete"):
+        getattr(client, name).side_effect = getattr(memory, name)
     client.retrieve.return_value = []
     client.query_points.return_value = SimpleNamespace(points=[])
     retriever._client = client
@@ -90,6 +103,7 @@ async def test_upsert_metadata_uuid_and_tenant_scoped_stale_delete() -> None:
     retriever, client, requests = await store()
     chunks = [chunk(), chunk("tenant/doc/1", ordinal=1)]
     await retriever.upsert(chunks)
+    client.delete.assert_not_called()  # there was nothing to replace
     points = client.upsert.call_args.kwargs["points"]
     assert points[0].id == str(uuid5(NAMESPACE_URL, chunks[0].id))
     assert points[0].payload["published_at"] == "2024-01-01"
@@ -97,17 +111,16 @@ async def test_upsert_metadata_uuid_and_tenant_scoped_stale_delete() -> None:
     assert points[0].payload["parent_text"] == chunks[0].parent_text
     assert points[0].vector["dense"] == [1.0] * 32
     assert points[0].vector["sparse"].indices
-    delete_filter = client.delete.call_args.kwargs["points_selector"].filter
-    assert delete_filter.must[0].match.value == "tenant"
-    assert delete_filter.must[1].match.value == "doc"
-    assert delete_filter.must_not[0].has_id == [point.id for point in points]
     assert client.upsert.call_args.kwargs["wait"] is True
-    assert client.delete.call_args.kwargs["wait"] is True
     assert str(requests[0].url) == "https://embedding.test/v1/embeddings"
     assert requests[0].headers["authorization"] == "Bearer embedding-secret"
-    assert json.loads(requests[0].content)["dimensions"] == 32
+    assert "dimensions" not in json.loads(requests[0].content)
     await retriever.upsert(chunks)
     assert client.upsert.call_args.kwargs["points"][0].id == points[0].id
+    document, replaced = client.delete.call_args.kwargs["points_selector"].filter.must
+    assert [condition.match.value for condition in document.must] == ["tenant", "doc"]
+    assert replaced.key == PENDING_KEY and replaced.match.value.endswith(":0")
+    assert client.delete.call_args.kwargs["wait"] is True
     await retriever.close()
     client.close.assert_awaited_once()
     assert retriever._embedding_client.is_closed
@@ -128,15 +141,22 @@ async def test_bounded_uploads_delete_stale_chunks_only_after_all_batches() -> N
     chunks = [chunk(), chunk("tenant/doc/1", ordinal=1)]
     await retriever.upsert(chunks)
     assert [len(call.kwargs["points"]) for call in client.upsert.await_args_list] == [1, 1]
-    current_ids = client.delete.call_args.kwargs["points_selector"].filter.must_not[0].has_id
-    assert current_ids == [str(uuid5(NAMESPACE_URL, c.id)) for c in chunks]
-    client.delete.reset_mock()
-    client.upsert.side_effect = [None, RuntimeError("second batch failed")]
+    client.delete.assert_not_called()
+    upsert, batches = client.upsert.side_effect, iter([True, False])
+
+    async def second_batch_fails(*args: Any, **kwargs: Any) -> Any:
+        if not next(batches):
+            raise RuntimeError("second batch failed")
+        return await upsert(*args, **kwargs)
+
+    client.upsert.side_effect = second_batch_fails
     with pytest.raises(RuntimeError, match="second batch"):
         await retriever.upsert(chunks)
     client.delete.assert_not_called()
-    with pytest.raises(RetrievalError, match="uncertain"):
-        await retriever.count()
+    client.delete_payload.reset_mock()
+    client.upsert.side_effect = upsert
+    await retriever.upsert(chunks)
+    client.delete_payload.assert_awaited_once()
     await retriever.close()
 
 
@@ -156,7 +176,13 @@ async def test_new_collection_refuses_existing_destination_before_embedding() ->
         call.kwargs["field_name"]: call.kwargs["field_schema"]
         for call in client.create_payload_index.await_args_list
     }
-    assert set(indexes) == {"tenant_id", "document_id", "allowed_groups", "published_day"}
+    assert set(indexes) == {
+        "tenant_id",
+        "document_id",
+        "allowed_groups",
+        "published_day",
+        "pending_write",
+    }
     assert indexes["tenant_id"].is_tenant is True
     assert indexes["published_day"] == models.PayloadSchemaType.INTEGER
     assert all(call.kwargs["wait"] for call in client.create_payload_index.await_args_list)
@@ -197,7 +223,7 @@ async def test_explicit_embedding_space_is_transport_independent_and_opt_in() ->
         assert "embedding_endpoint" not in first._identity
         assert different._identity != first._identity
         assert legacy._identity["ledger_schema"] == 2
-        assert "embedding_endpoint" in legacy._identity
+        assert "embedding_endpoint" not in legacy._identity
         assert legacy._identity != first._identity
     finally:
         for retriever in [first, second, different, legacy]:
@@ -240,6 +266,7 @@ async def test_readiness_is_read_only_and_bootstrap_provisions_explicitly() -> N
         "document_id",
         "allowed_groups",
         "published_day",
+        "pending_write",
     }
     assert await retriever.ready()
     client.create_collection.reset_mock()
@@ -269,10 +296,12 @@ async def test_bootstrap_tolerates_concurrent_provisioning() -> None:
 async def test_readiness_does_not_wait_for_writers() -> None:
     retriever, client, _ = await store()
     entered, release = asyncio.Event(), asyncio.Event()
+    upsert = client.upsert.side_effect
 
     async def blocked_upsert(*args: Any, **kwargs: Any) -> None:
         entered.set()
         await release.wait()
+        await upsert(*args, **kwargs)
 
     client.upsert.side_effect = blocked_upsert
     writer = asyncio.create_task(retriever.upsert([chunk()]))
@@ -497,37 +526,148 @@ async def test_embedding_http_errors_are_sanitized_and_only_transient_ones_retri
     await retriever.close()
 
 
+async def embedding_server(
+    respond: Callable[[dict[str, Any]], httpx.Response], **overrides: Any
+) -> tuple[QdrantRetriever, list[dict[str, Any]]]:
+    retriever, _, _ = await store(**overrides)
+    await retriever._embedding_client.aclose()
+    bodies: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return respond(bodies[-1])
+
+    retriever._embedding_client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    return retriever, bodies
+
+
+def vectors(body: dict[str, Any], size: int, **extra: Any) -> httpx.Response:
+    rows = [{"index": i, "embedding": [1.0] * size} for i in range(len(body["input"]))]
+    return httpx.Response(200, json={"data": rows, **extra})
+
+
 async def test_embedding_reorders_indices_and_rejects_model_mismatch() -> None:
-    retriever, _, _ = await store()
-    await retriever._embedding_client.aclose()
-    retriever._embedding_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(
-                200,
-                json={
-                    "data": [
-                        {"index": 1, "embedding": [2.0] * 32},
-                        {"index": 0, "embedding": [1.0] * 32},
-                    ]
-                },
-            )
-        )
-    )
+    rows = [{"index": 1, "embedding": [2.0] * 32}, {"index": 0, "embedding": [1.0] * 32}]
+    retriever, _ = await embedding_server(lambda _: httpx.Response(200, json={"data": rows}))
     assert await retriever._embed(["one", "two"]) == [[1.0] * 32, [2.0] * 32]
-    await retriever._embedding_client.aclose()
-    retriever._embedding_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(
-                200,
-                json={
-                    "model": "different",
-                    "data": [{"index": 0, "embedding": [1.0] * 32}],
-                },
-            )
-        )
-    )
-    with pytest.raises(RetrievalError, match="Invalid embedding"):
+    await retriever.close()
+    retriever, _ = await embedding_server(lambda body: vectors(body, 32, model="different"))
+    with pytest.raises(RetrievalError, match="'different'.*'test-embedding'") as error:
         await retriever._embed(["one"])
+    assert error.value.reason == "embedding_invalid"
+    await retriever.close()
+
+
+@pytest.mark.parametrize(
+    "served", ["test-embedding", "org/test-embedding", "/models/Test-Embedding/", None]
+)
+async def test_other_spellings_of_the_served_model_are_accepted(served: str | None) -> None:
+    retriever, _ = await embedding_server(lambda body: vectors(body, 32, model=served))
+    assert await retriever._embed(["one"]) == [[1.0] * 32]
+    await retriever.close()
+
+
+async def test_declared_embedding_space_accepts_a_gateway_alias_with_one_warning() -> None:
+    retriever, _ = await embedding_server(
+        lambda body: vectors(body, 32, model="prod-embedder"), embedding_space_id="bge-m3@rev"
+    )
+    with capture_logs() as logs:
+        await retriever._embed(["one"])
+        await retriever._embed(["two"])
+    assert [log["event"] for log in logs] == ["embedding_model_name_differs"]
+    assert (logs[0]["configured"], logs[0]["served"]) == ("test-embedding", "prod-embedder")
+    await retriever.close()
+
+
+async def test_servers_that_refuse_dimensions_work_at_their_native_size() -> None:
+    """vLLM rejects the field for every model that is not a Matryoshka model."""
+
+    def vllm(body: dict[str, Any], native: int) -> httpx.Response:
+        return httpx.Response(400) if "dimensions" in body else vectors(body, native)
+
+    retriever, bodies = await embedding_server(lambda body: vllm(body, 32))
+    assert await retriever._embed(["one"]) == [[1.0] * 32]
+    assert bodies == [{"model": "test-embedding", "input": ["one"]}]
+    await retriever.close()
+
+    retriever, _ = await embedding_server(lambda body: vllm(body, 64))
+    with pytest.raises(RetrievalError, match="LEDGER_EMBEDDING_DIMENSIONS=64") as error:
+        await retriever._embed(["one"])
+    assert error.value.reason == "embedding_rejected"
+    await retriever.close()
+
+
+async def test_matryoshka_vectors_are_shortened_by_the_server_on_request() -> None:
+    retriever, bodies = await embedding_server(
+        lambda body: vectors(body, body.get("dimensions", 64)), embedding_batch_size=1
+    )
+    assert await retriever._embed(["one", "two"]) == [[1.0] * 32] * 2
+    assert [body.get("dimensions") for body in bodies] == [None, 32, 32], "learned once"
+    await retriever.close()
+
+
+@pytest.mark.parametrize("size", [16, 64])
+async def test_vectors_of_the_wrong_size_are_never_accepted(size: int) -> None:
+    retriever, _ = await embedding_server(lambda body: vectors(body, size))
+    with pytest.raises(RetrievalError, match=f"expected 32 dimensions .* got {size}") as error:
+        await retriever._embed(["one"])
+    assert error.value.reason == "embedding_invalid"
+    await retriever.close()
+
+
+async def test_no_authorization_header_without_an_embedding_key() -> None:
+    retriever, _, requests = await store()
+    retriever._settings = retriever._settings.model_copy(update={"embedding_api_key": None})
+    await retriever._embed(["one"])
+    assert "authorization" not in requests[0].headers
+    await retriever.close()
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason", "text"),
+    [
+        (UnexpectedResponse(404, "", b"", httpx.Headers()), "index_missing", "does not exist"),
+        (UnexpectedResponse(401, "", b"", httpx.Headers()), "index_rejected", "HTTP 401"),
+        (UnexpectedResponse(503, "", b"", httpx.Headers()), "index_unavailable", "HTTP 503"),
+        (
+            ResponseHandlingException(httpx.ConnectError("secret-host")),
+            "index_unavailable",
+            "unreachable",
+        ),
+        ("model", "index_incompatible", "embedding_model is 'other' in the collection"),
+        ("dimensions", "index_incompatible", "64 dimensions"),
+    ],
+)
+async def test_unready_reason_is_logged_once_and_names_the_cause(
+    fault: Exception | str, reason: str, text: str
+) -> None:
+    retriever, client, _ = await store()
+    config = client.get_collection.return_value.config
+    if isinstance(fault, Exception):
+        client.get_collection.side_effect = fault
+    elif fault == "model":
+        config.metadata["embedding_model"] = "other"
+    else:
+        config.params.vectors["dense"].size = 64
+    with capture_logs() as logs:
+        assert not await retriever.ready()
+        assert not await retriever.ready()
+        with pytest.raises(RetrievalError) as error:
+            await retriever.search(
+                QueryRequest(question="revenue"), Principal(subject="u", tenant_id="tenant")
+            )
+    assert [(log["event"], log["reason"]) for log in logs] == [("retrieval_not_ready", reason)]
+    assert text in logs[0]["detail"] and "secret-host" not in str(logs)
+    assert error.value.reason == reason and str(error.value) == logs[0]["detail"]
+    await retriever.close()
+
+
+async def test_moving_the_embedding_server_keeps_the_index() -> None:
+    retriever, client, _ = await store()
+    client.get_collection.return_value.config.metadata["embedding_endpoint"] = (
+        "http://localhost:8080/v1"  # stored by earlier builds
+    )
+    assert await retriever.ready()
     await retriever.close()
 
 
@@ -595,50 +735,6 @@ async def test_local_sdk_acl_asof_inclusive_and_tenant_scoped_replacement() -> N
     await retriever.close()
 
 
-@pytest.mark.parametrize("operation", ["upsert", "delete"])
-async def test_uncertain_mutation_quarantines_instance(operation: str) -> None:
-    retriever, client, _ = await store()
-    getattr(client, operation).side_effect = RuntimeError("uncertain write")
-    with pytest.raises(RuntimeError, match="uncertain write"):
-        await retriever.upsert([chunk()])
-    assert not await retriever.ready()
-    with pytest.raises(RetrievalError, match="reconciliation required"):
-        await retriever.search(
-            QueryRequest(question="revenue"), Principal(subject="public", tenant_id="tenant")
-        )
-    with pytest.raises(RetrievalError, match="reconciliation required"):
-        await retriever.upsert([chunk()])
-    client.query_points.assert_not_called()
-    await retriever.close()
-
-
-async def test_concurrent_updates_and_search_are_serialized() -> None:
-    retriever, client, _ = await store()
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def blocked_upsert(*args: Any, **kwargs: Any) -> None:
-        entered.set()
-        await release.wait()
-
-    client.upsert.side_effect = blocked_upsert
-    first = asyncio.create_task(retriever.upsert([chunk("first")]))
-    await entered.wait()
-    second = asyncio.create_task(retriever.upsert([chunk("second")]))
-    search = asyncio.create_task(
-        retriever.search(
-            QueryRequest(question="revenue"), Principal(subject="public", tenant_id="tenant")
-        )
-    )
-    await asyncio.sleep(0)
-    assert client.upsert.await_count == 1
-    client.query_points.assert_not_called()
-    release.set()
-    await asyncio.gather(first, second, search)
-    assert client.upsert.await_count == 2
-    assert client.delete.await_count == 2
-    await retriever.close()
-
-
 async def test_concurrent_searches_run_in_parallel() -> None:
     retriever, client, _ = await store()
     started, release = 0, asyncio.Event()
@@ -659,65 +755,38 @@ async def test_concurrent_searches_run_in_parallel() -> None:
         for _ in range(3)
     ]
     await asyncio.wait_for(all_started.wait(), timeout=2)
-    writer = asyncio.create_task(retriever.upsert([chunk()]))
-    await asyncio.sleep(0.01)
-    client.upsert.assert_not_called()
-    late = asyncio.create_task(retriever.search(QueryRequest(question="revenue"), principal))
-    await asyncio.sleep(0.01)
-    assert started == 3, "a waiting writer must block new readers"
-    release.set()
-    await asyncio.wait_for(asyncio.gather(*searches, writer, late), timeout=2)
+    # Neither side waits for the other: a write completes beside open searches.
+    await asyncio.wait_for(retriever.upsert([chunk()]), timeout=2)
     client.upsert.assert_awaited_once()
-    assert started == 4
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*searches), timeout=2)
     await retriever.close()
 
 
-async def test_cancelled_waiters_do_not_wedge_the_gate() -> None:
+async def test_writes_run_one_at_a_time_and_a_cancelled_waiter_writes_nothing() -> None:
     retriever, client, _ = await store()
     entered, release = asyncio.Event(), asyncio.Event()
+    upsert = client.upsert.side_effect
 
-    async def blocked_query(*args: Any, **kwargs: Any) -> SimpleNamespace:
+    async def blocked_upsert(*args: Any, **kwargs: Any) -> None:
         entered.set()
         await release.wait()
-        return SimpleNamespace(points=[])
+        await upsert(*args, **kwargs)
 
-    client.query_points.side_effect = blocked_query
-    principal = Principal(subject="public", tenant_id="tenant")
-    reader = asyncio.create_task(retriever.search(QueryRequest(question="revenue"), principal))
+    client.upsert.side_effect = blocked_upsert
+    first = asyncio.create_task(retriever.upsert([chunk("first")]))
     await entered.wait()
-    writer = asyncio.create_task(retriever.upsert([chunk()]))
-    await asyncio.sleep(0.01)
-    writer.cancel()
+    second = asyncio.create_task(retriever.upsert([chunk("second")]))
+    cancelled = asyncio.create_task(retriever.delete_document("tenant", "doc"))
+    await asyncio.sleep(0.05)
+    assert client.upsert.await_count == 1
+    cancelled.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await writer
-    client.query_points.side_effect = None
-    await asyncio.wait_for(retriever.search(QueryRequest(question="revenue"), principal), 2)
+        await cancelled
     release.set()
-    await reader
-    await asyncio.wait_for(retriever.upsert([chunk()]), timeout=2)
-    await retriever.close()
-
-
-async def test_cancelled_remote_write_quarantines_instance() -> None:
-    retriever, client, _ = await store()
-    entered, blocked = asyncio.Event(), asyncio.Event()
-
-    async def remote_write(*args: Any, **kwargs: Any) -> None:
-        entered.set()
-        await blocked.wait()
-
-    client.upsert.side_effect = remote_write
-    task = asyncio.create_task(retriever.upsert([chunk()]))
-    await entered.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert not await retriever.ready()
-    with pytest.raises(RetrievalError, match="reconciliation required"):
-        await retriever.search(
-            QueryRequest(question="revenue"), Principal(subject="public", tenant_id="tenant")
-        )
-    client.delete.assert_not_called()
+    await asyncio.wait_for(asyncio.gather(first, second), timeout=2)
+    assert client.upsert.await_count == 2
+    assert client.delete.await_count == 1, "the second upload's stale delete, none for the waiter"
     await retriever.close()
 
 
@@ -776,6 +845,7 @@ def test_contextual_profiles_extend_the_collection_identity() -> None:
     base = {
         "demo_token": SecretStr("demo-test-token"),
         "retrieval_backend": "qdrant",
+        "embedding_base_url": "https://embedding.test/v1",
         "embedding_api_key": SecretStr("embedding-secret"),
     }
     v2 = QdrantRetriever(Settings(**base, chunk_profile="v2"))
@@ -858,19 +928,6 @@ async def test_profile_label_alone_cannot_relabel_legacy_index_text() -> None:
     await retriever.close()
 
 
-async def test_matching_contextual_profile_still_checks_abandoned_write_lease() -> None:
-    retriever, client, _ = await store(chunk_profile="v2")
-    client.get_collection.return_value.config.metadata[WRITE_LEASE_KEY] = {
-        "writer": "abandoned",
-        "expires_at": 0,
-    }
-    assert not await retriever.ready()
-    with pytest.raises(RetrievalError, match="abandoned write lease"):
-        await retriever._ensure_collection(create=False)
-    client.update_collection.assert_not_called()
-    await retriever.close()
-
-
 def test_summary_version_is_required_exactly_for_v3() -> None:
     base = {"demo_token": SecretStr("demo-test-token")}
     with pytest.raises(ValueError, match="requires LEDGER_CHUNK_SUMMARY_VERSION"):
@@ -879,115 +936,43 @@ def test_summary_version_is_required_exactly_for_v3() -> None:
         Settings(**base, chunk_profile="v2", chunk_summary_version="s1/model")
 
 
-async def test_write_lease_brackets_mutations_and_survives_failures() -> None:
+async def test_replacement_order_hides_confirms_publishes_counts_then_deletes() -> None:
     retriever, client, _ = await store()
-    calls: list[str] = []
-    client.update_collection.side_effect = lambda *a, **k: calls.append(
-        "lease" if k["metadata"][WRITE_LEASE_KEY] else "release"
-    )
-    client.upsert.side_effect = lambda *a, **k: calls.append("upsert")
-    client.delete.side_effect = lambda *a, **k: calls.append("delete")
-    await retriever.upsert([chunk()])
-    assert calls == ["lease", "upsert", "delete", "release"]
-    lease = client.update_collection.await_args_list[0].kwargs["metadata"][WRITE_LEASE_KEY]
-    assert lease["writer"] == retriever._writer_id
-    assert lease["expires_at"] > time.time() + 100
-    calls.clear()
-
-    def fail_delete(*args: Any, **kwargs: Any) -> None:
-        raise RuntimeError("delete failed")
-
-    client.delete.side_effect = fail_delete
-    with pytest.raises(RuntimeError, match="delete failed"):
-        await retriever.upsert([chunk()])
-    assert calls == ["lease", "upsert"], "a failed write must leave the durable lease in place"
-    await retriever.close()
-
-
-async def test_long_writes_refresh_their_lease() -> None:
-    retriever, client, _ = await store()
-    retriever._settings = retriever._settings.model_copy(
-        update={"qdrant_upsert_batch_size": 1, "qdrant_write_lease_seconds": 10}
-    )
-    clock = [1000.0]
-
-    def advance(*args: Any, **kwargs: Any) -> None:
-        clock[0] += 6
-
-    client.upsert.side_effect = advance
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("ledger_rag.retrieval.qdrant.time.time", lambda: clock[0])
-        await retriever.upsert([chunk(), chunk("tenant/doc/1"), chunk("tenant/doc/2")])
-    leases = [
-        call.kwargs["metadata"][WRITE_LEASE_KEY]
-        for call in client.update_collection.await_args_list
+    shared = str(uuid5(NAMESPACE_URL, "shared"))
+    await retriever.upsert([chunk("shared"), chunk("old", ordinal=1)])
+    client.reset_mock()
+    await retriever.upsert([chunk("fresh"), chunk("shared", ordinal=1)])
+    writes = ["upsert", "set_payload", "count", "delete_payload", "delete"]
+    calls = [call for call in client.mock_calls if call[0] in [*writes, "scroll"]]
+    assert [call[0] for call in calls] == [
+        "scroll",  # what the upload is going to replace
+        "scroll",  # unchanged since then
+        "upsert",
+        "scroll",  # still unchanged beside the new chunks
+        "set_payload",
+        "upsert",
+        "scroll",  # every chunk in place
+        "delete_payload",
+        "count",
+        "delete",
     ]
-    assert [lease["expires_at"] for lease in leases[:-1]] == [1010.0, 1016.0, 1022.0]
-    assert leases[-1] is None
+    fresh, hide, rewrite, publish, _, delete = [
+        call.kwargs for call in calls if call[0] != "scroll"
+    ]
+    marker = fresh["points"][0].payload["pending_write"]
+    write_id, _, size = marker.partition(":")
+    assert size == "2"
+    assert [point.id for point in rewrite["points"]] == [shared]
+    assert rewrite["points"][0].payload["pending_write"] == marker
+    assert hide["payload"] == {"pending_write": f"{write_id}:0"}
+    assert hide["points"].must_not[0].match.value == marker
+    assert publish["points"].must[1].match.value == marker
+    leftovers = delete["points_selector"].filter
+    assert leftovers.must[1].match.value == f"{write_id}:0"
+    for selector in (hide["points"], publish["points"], leftovers):
+        assert [c.match.value for c in selector.must[0].must] == ["tenant", "doc"]
+    client.update_collection.assert_not_called()
     await retriever.close()
-
-
-@pytest.mark.parametrize("lease", ["corrupt", {"writer": "other"}, {"expires_at": "soon"}])
-async def test_malformed_write_lease_fails_closed(lease: Any) -> None:
-    retriever, client, _ = await store()
-    client.get_collection.return_value.config.metadata[WRITE_LEASE_KEY] = lease
-    assert not await retriever.ready()
-    with pytest.raises(RetrievalError, match="abandoned write lease"):
-        await retriever.search(
-            QueryRequest(question="revenue"), Principal(subject="user", tenant_id="tenant")
-        )
-    with pytest.raises(RetrievalError, match="abandoned write lease"):
-        await retriever.upsert([chunk()])
-    client.query_points.assert_not_called()
-    client.upsert.assert_not_called()
-    await retriever.close()
-
-
-async def test_abandoned_write_is_visible_to_other_and_restarted_instances() -> None:
-    writer, first_mock, _ = await store()
-    reader, second_mock, _ = await store()
-    await first_mock.close()
-    await second_mock.close()
-    shared = AsyncQdrantClient(":memory:")
-    writer._client = reader._client = shared
-    await writer.bootstrap()
-    await writer.upsert([chunk()])
-    query, principal = QueryRequest(question="revenue"), Principal(subject="u", tenant_id="tenant")
-    assert [hit.chunk.id for hit in await reader.search(query, principal)] == ["tenant/doc/0"]
-
-    original_delete = shared.delete
-
-    async def crash(*args: Any, **kwargs: Any) -> None:
-        raise RuntimeError("process died mid-replacement")
-
-    shared.delete = crash  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError, match="mid-replacement"):
-        await writer.upsert([chunk("replacement")])
-    shared.delete = original_delete  # type: ignore[method-assign]
-
-    # In flight from the reader's point of view: reads continue, other writers refuse.
-    assert await reader.ready()
-    assert await reader.search(query, principal)
-    with pytest.raises(RetrievalError, match="Another writer"):
-        await reader.upsert([chunk("third")])
-
-    # After expiry every instance, including a freshly started one, fails closed.
-    with pytest.MonkeyPatch.context() as patch:
-        later = time.time() + 10**6
-        patch.setattr("ledger_rag.retrieval.qdrant.time.time", lambda: later)
-        restarted, restarted_mock, _ = await store()
-        await restarted_mock.close()
-        restarted._client = shared
-        for instance in [reader, restarted]:
-            assert not await instance.ready()
-            with pytest.raises(RetrievalError, match="abandoned write lease"):
-                await instance.search(query, principal)
-        await restarted.release_write_lease()
-        assert await reader.ready()
-        assert await restarted.search(query, principal)
-        await restarted._embedding_client.aclose()
-    await writer._embedding_client.aclose()
-    await reader.close()
 
 
 async def test_corrupt_points_are_counted_logged_without_content_and_refilled() -> None:

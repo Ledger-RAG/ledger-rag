@@ -17,13 +17,13 @@ import time
 from typing import Any
 
 import httpx
-from opentelemetry import trace
 from prometheus_client import Histogram
 
 from ledger_rag.core.config import Settings, validate_service_url
 from ledger_rag.core.contracts import Retriever
 from ledger_rag.core.models import Chunk, Hit, Principal, Profile, QueryRequest
 from ledger_rag.ingestion.chunking import contextual_text
+from ledger_rag.observability.spans import safe_span
 from ledger_rag.retrieval.memory import authorized
 
 DEFAULT_INSTRUCTION = (
@@ -91,7 +91,7 @@ class VllmRerankingRetriever:
             return []
         started = time.perf_counter()
         try:
-            with trace.get_tracer(__name__).start_as_current_span("rag.rerank") as span:
+            with safe_span("rag.rerank") as span:
                 span.set_attribute("rag.rerank.candidates", len(candidates))
                 span.set_attribute("rag.rerank.profile", query.profile.value)
                 response = await self.client.post(
