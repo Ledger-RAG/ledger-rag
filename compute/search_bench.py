@@ -93,12 +93,14 @@ def _resume_optimizer() -> None:
 
 def _settle(seconds: float = 600) -> dict[str, Any]:
     """Wait until the index is built: searching earlier measures the build, not the index."""
-    deadline, quiet = time.monotonic() + seconds, 0
+    deadline, quiet, resumed = time.monotonic() + seconds, 0, float("-inf")
     while quiet < 5:
         info = _collection()
         quiet = quiet + 1 if info["status"] == "green" else 0
-        if info["status"] == "grey":
+        # Each update restarts the optimizer, so give it time to finish before another.
+        if info["status"] == "grey" and time.monotonic() - resumed > 60:
             _resume_optimizer()
+            resumed = time.monotonic()
         if time.monotonic() > deadline:
             raise TimeoutError(f"Qdrant is still {info['status']} after {seconds:.0f} s")
         time.sleep(1)
