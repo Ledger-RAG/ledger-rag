@@ -616,18 +616,7 @@ class QdrantRetriever:
             await self._create_payload_indexes(() if created else (info.payload_schema or ()))
 
     def _quantization(self) -> models.QuantizationConfig | None:
-        mode = self._settings.qdrant_quantization
-        if mode == "scalar":
-            return models.ScalarQuantization(
-                scalar=models.ScalarQuantizationConfig(
-                    type=models.ScalarType.INT8, quantile=0.99, always_ram=True
-                )
-            )
-        if mode == "binary":
-            return models.BinaryQuantization(
-                binary=models.BinaryQuantizationConfig(always_ram=True)
-            )
-        return None
+        return ann.quantization_config(self._settings.qdrant_quantization)
 
     async def _embed(self, texts: list[str]) -> list[list[float]]:
         size = self._settings.embedding_batch_size

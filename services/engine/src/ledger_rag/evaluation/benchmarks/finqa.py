@@ -32,11 +32,11 @@ import time
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import SecretStr
 
-from ledger_rag.core.config import Settings
+from ledger_rag.core.config import Quantization, Settings
 from ledger_rag.core.contracts import Retriever
 from ledger_rag.core.models import Chunk, Document, Hit, Principal, QueryRequest
 from ledger_rag.evaluation.evidence import DocumentEvidence, evidence_metrics, map_units
@@ -568,7 +568,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--query-prefix", default="")
     parser.add_argument(
         "--quantization",
-        choices=["none", "scalar", "binary"],
+        choices=get_args(Quantization),
         default="none",
         help="Must match the collection's effective dense-vector configuration",
     )

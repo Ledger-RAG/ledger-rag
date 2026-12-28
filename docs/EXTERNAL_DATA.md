@@ -107,7 +107,7 @@ This verifies one tightly bounded historical observation, not every series,
 ongoing availability or real voice latency. Live SEC verification and broader
 provider coverage remain release checks. No paid jobs or deployments ran.
 
-Implementation: [default limits](../services/engine/src/ledger_rag/core/config.py#L195-L212),
+Implementation: [default limits](../services/engine/src/ledger_rag/core/config.py#L200-L217),
 [tool schemas](../services/engine/src/ledger_rag/external/tools.py#L29-L47),
 [evidence identity limit](../services/engine/src/ledger_rag/core/provenance.py#L21-L25).
 

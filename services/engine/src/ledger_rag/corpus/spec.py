@@ -15,6 +15,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ledger_rag.core.config import Quantization
 from ledger_rag.ingestion.chunking import ChunkProfile
 
 Classification = Literal["public", "internal", "confidential", "restricted"]
@@ -82,7 +83,7 @@ class EmbeddingSpec(_Strict):
     model: str = Field(pattern=r"^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$", max_length=180)
     revision: str = Field(pattern=r"^[a-f0-9]{40}$")
     dimensions: int = Field(ge=32, le=8192)
-    quantization: Literal["none", "scalar", "binary"] = "none"
+    quantization: Quantization = "none"
 
     @property
     def space_id(self) -> str:

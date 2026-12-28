@@ -10,6 +10,7 @@ from typing import Literal
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from ledger_rag.core.config import Quantization
 from ledger_rag.core.models import Chunk, Document
 from ledger_rag.ingestion.chunking import ChunkProfile, chunk_document
 from ledger_rag.ingestion.context import document_hash
@@ -33,7 +34,7 @@ class IngestSpec(BaseModel):
     tenant_id: str = Field(default="finqa", min_length=1, max_length=200)
     source: Literal["finqa", "jsonl"] = "finqa"
     input_path: str = ""
-    quantization: Literal["none", "scalar", "binary"] = "none"
+    quantization: Quantization = "none"
     chunk_profile: ChunkProfile = "v1"
 
     @model_validator(mode="after")

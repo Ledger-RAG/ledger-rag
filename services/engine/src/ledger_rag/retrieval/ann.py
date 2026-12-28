@@ -11,6 +11,7 @@ Profiles (``PROFILES``) pick the recall/latency/memory trade-off of the dense in
 * ``hnsw_high_recall``: ``m=32``, ``ef_construct=256``, search ``hnsw_ef=256``.
 * ``scalar_int8_oversample``: INT8 scalar quantization held in RAM, full vectors on
   disk, oversampling plus dense rescoring against the original vectors.
+* ``turbo4_oversample``: the same with 4-bit TurboQuant, half the RAM of INT8.
 * ``binary_oversample_rescore``: 1-bit quantization (needs high dimensions), larger
   oversampling, rescoring against the original vectors.
 
@@ -33,6 +34,7 @@ from typing import Literal
 
 from qdrant_client import models
 
+from ledger_rag.core.config import Quantization
 from ledger_rag.core.models import Chunk, Hit, Principal, QueryRequest
 from ledger_rag.retrieval.memory import authorized, tokenize
 
@@ -41,9 +43,9 @@ AnnStrategy = Literal[
     "hnsw_balanced",
     "hnsw_high_recall",
     "scalar_int8_oversample",
+    "turbo4_oversample",
     "binary_oversample_rescore",
 ]
-Quantization = Literal["none", "scalar", "binary"]
 Normalization = Literal["dbsf", "minmax"]
 Similarity = Callable[[Chunk, Chunk], float]
 RRF_K = 60
@@ -108,6 +110,16 @@ PROFILES: Mapping[AnnStrategy, AnnProfile] = {
         oversampling=2.0,
         on_disk_vectors=True,
     ),
+    "turbo4_oversample": AnnProfile(
+        "turbo4_oversample",
+        16,
+        128,
+        128,
+        16,
+        quantization="turbo4",
+        oversampling=2.0,
+        on_disk_vectors=True,
+    ),
     "binary_oversample_rescore": AnnProfile(
         "binary_oversample_rescore",
         16,
@@ -127,24 +139,6 @@ def get_profile(strategy: AnnStrategy) -> AnnProfile:
         return PROFILES[strategy]
     except KeyError:
         raise AnnConfigError(f"Unknown ANN strategy {strategy!r}") from None
-
-
-def select_profile(
-    points_per_tenant: int,
-    dimensions: int,
-    *,
-    memory_constrained: bool = False,
-    high_recall: bool = False,
-) -> AnnProfile:
-    """Deterministic default: small tenants scan exactly, large ones use an index."""
-    if points_per_tenant < 0 or dimensions < 1:
-        raise AnnConfigError("Invalid corpus size or dimensions")
-    if points_per_tenant <= 20_000:
-        return PROFILES["exact_small"]
-    if memory_constrained:
-        binary = PROFILES["binary_oversample_rescore"]
-        return binary if dimensions >= binary.min_dimensions else PROFILES["scalar_int8_oversample"]
-    return PROFILES["hnsw_high_recall" if high_recall else "hnsw_balanced"]
 
 
 # --- Dimensions ---------------------------------------------------------------------
@@ -204,15 +198,33 @@ def hnsw_config(
     )
 
 
-def quantization_config(profile: AnnProfile) -> models.QuantizationConfig | None:
-    if profile.quantization == "scalar":
+_TURBO_BITS: Mapping[Quantization, models.TurboQuantBitSize] = {
+    "turbo8": models.TurboQuantBitSize.BITS8,
+    "turbo4": models.TurboQuantBitSize.BITS4,
+    "turbo2": models.TurboQuantBitSize.BITS2,
+    "turbo1": models.TurboQuantBitSize.BITS1,
+}
+
+
+def quantization_config(
+    mode: Quantization, *, quantile: float = 0.99
+) -> models.QuantizationConfig | None:
+    """The Qdrant setting of a mode, with the compressed vectors held in RAM.
+
+    TurboQuant needs Qdrant 1.18, its 8-bit form 1.20.
+    """
+    if mode == "scalar":
         return models.ScalarQuantization(
             scalar=models.ScalarQuantizationConfig(
-                type=models.ScalarType.INT8, quantile=profile.quantile, always_ram=True
+                type=models.ScalarType.INT8, quantile=quantile, always_ram=True
             )
         )
-    if profile.quantization == "binary":
+    if mode == "binary":
         return models.BinaryQuantization(binary=models.BinaryQuantizationConfig(always_ram=True))
+    if mode in _TURBO_BITS:
+        return models.TurboQuantization(
+            turbo=models.TurboQuantQuantizationConfig(bits=_TURBO_BITS[mode], always_ram=True)
+        )
     return None
 
 
@@ -240,7 +252,7 @@ def vector_params(
             tenant_partitioned=tenant_partitioned,
             disable_global_graph=disable_global_graph,
         ),
-        quantization_config=quantization_config(profile),
+        quantization_config=quantization_config(profile.quantization, quantile=profile.quantile),
         on_disk=True if profile.on_disk_vectors else None,
     )
 

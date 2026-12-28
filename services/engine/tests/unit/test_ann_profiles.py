@@ -27,7 +27,6 @@ from ledger_rag.retrieval.ann import (
     mmr_select,
     prefetch_limit,
     search_params,
-    select_profile,
     tenant_index_schema,
     truncate_matryoshka,
     validate_dimensions,
@@ -68,12 +67,13 @@ def access() -> AccessContext:
 # --- Profiles and Qdrant config ----------------------------------------------------
 
 
-def test_all_five_profiles_exist_with_expected_hnsw_values() -> None:
+def test_all_profiles_exist_with_expected_hnsw_values() -> None:
     assert set(PROFILES) == {
         "exact_small",
         "hnsw_balanced",
         "hnsw_high_recall",
         "scalar_int8_oversample",
+        "turbo4_oversample",
         "binary_oversample_rescore",
     }
     balanced, high = PROFILES["hnsw_balanced"], PROFILES["hnsw_high_recall"]
@@ -109,6 +109,10 @@ def test_quantized_profiles_build_vector_params_and_search_params() -> None:
     assert params.quantization is not None
     assert (params.quantization.ignore, params.quantization.rescore) == (False, True)
     assert params.quantization.oversampling == 2.0
+    turbo = vector_params(PROFILES["turbo4_oversample"], 384)
+    assert isinstance(turbo.quantization_config, models.TurboQuantization)
+    assert turbo.quantization_config.turbo.bits == models.TurboQuantBitSize.BITS4
+    assert turbo.on_disk is True
     binary = vector_params(PROFILES["binary_oversample_rescore"], 1536)
     assert isinstance(binary.quantization_config, models.BinaryQuantization)
     assert search_params(PROFILES["binary_oversample_rescore"]).quantization.oversampling == 4.0  # type: ignore[union-attr]
@@ -127,19 +131,6 @@ def test_profile_validation() -> None:
         AnnProfile(
             "scalar_int8_oversample", 16, 128, 96, 16, quantization="scalar", oversampling=99
         )
-
-
-def test_select_profile_is_deterministic() -> None:
-    assert select_profile(1_000, 1536).strategy == "exact_small"
-    assert select_profile(1_000_000, 1536).strategy == "hnsw_balanced"
-    assert select_profile(1_000_000, 1536, high_recall=True).strategy == "hnsw_high_recall"
-    assert (
-        select_profile(1_000_000, 1536, memory_constrained=True).strategy
-        == "binary_oversample_rescore"
-    )
-    assert (
-        select_profile(1_000_000, 512, memory_constrained=True).strategy == "scalar_int8_oversample"
-    )
 
 
 def test_dimension_validation_and_matryoshka() -> None:

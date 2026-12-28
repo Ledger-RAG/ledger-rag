@@ -3,7 +3,7 @@ import json
 from collections.abc import Callable
 from datetime import date
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_args
 from unittest.mock import AsyncMock
 from uuid import NAMESPACE_URL, uuid5
 
@@ -14,7 +14,7 @@ from qdrant_client import AsyncQdrantClient, models
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from structlog.testing import capture_logs
 
-from ledger_rag.core.config import Settings
+from ledger_rag.core.config import Quantization, Settings
 from ledger_rag.core.models import Chunk, Principal, QueryRequest
 from ledger_rag.retrieval.qdrant import (
     PAYLOAD_INDEXES,
@@ -312,7 +312,7 @@ async def test_readiness_does_not_wait_for_writers() -> None:
     await retriever.close()
 
 
-@pytest.mark.parametrize("mode", ["none", "scalar", "binary"])
+@pytest.mark.parametrize("mode", get_args(Quantization))
 async def test_quantization_creation_and_dense_only_rescoring(mode: str) -> None:
     retriever, client, _ = await store()
     retriever._settings = retriever._settings.model_copy(
@@ -335,6 +335,10 @@ async def test_quantization_creation_and_dense_only_rescoring(mode: str) -> None
         elif mode == "binary":
             assert isinstance(expected, models.BinaryQuantization)
             assert expected.binary.always_ram
+        elif mode != "none":
+            assert isinstance(expected, models.TurboQuantization)
+            assert expected.turbo.bits == models.TurboQuantBitSize(mode.replace("turbo", "bits"))
+            assert expected.turbo.always_ram
         else:
             assert expected is None
         await retriever.search(

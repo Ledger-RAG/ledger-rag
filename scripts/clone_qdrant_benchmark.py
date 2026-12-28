@@ -8,15 +8,13 @@ payloads, and IDs are copied without re-embedding or exposing document contents.
 import argparse
 import asyncio
 import os
-from typing import Any, Literal
+from typing import Any, get_args
 
 from pydantic import SecretStr
 from qdrant_client import models
 
-from ledger_rag.core.config import Settings
+from ledger_rag.core.config import Quantization, Settings
 from ledger_rag.retrieval.qdrant import QdrantRetriever
-
-Quantization = Literal["none", "scalar", "binary"]
 
 
 def settings(
@@ -143,7 +141,11 @@ def main() -> None:
     parser.add_argument(
         "--embedding-space-id", default=os.environ.get("LEDGER_EMBEDDING_SPACE_ID", "")
     )
-    parser.add_argument("--quantization", choices=["scalar", "binary"], required=True)
+    parser.add_argument(
+        "--quantization",
+        choices=[mode for mode in get_args(Quantization) if mode != "none"],
+        required=True,
+    )
     parser.add_argument("--batch-size", type=int, default=128)
     args = parser.parse_args()
     if args.source == args.destination:

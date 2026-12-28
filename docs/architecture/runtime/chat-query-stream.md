@@ -23,7 +23,7 @@ When enabled, a PII screen and a hash-chained audit record gate every text that 
 | Permission, then quota | The principal must hold the `reader` role. Only then does it spend one token from the bucket of the request's profile (chat here), so a caller without the role never drains the role's buckets. | [`identity`](../../../services/engine/src/ledger_rag/api/app.py#L304-L345) |
 | Input bounds | The question has 1 to 4,000 characters. `top_k` is 1 to 10. History has at most 12 messages and 32,000 characters. Unknown fields are rejected. | [`QueryRequest`](../../../services/engine/src/ledger_rag/core/models.py#L217-L233) |
 | Optional controls | `LEDGER_PII_MODE` is `off` by default. `LEDGER_AUDIT_LOG_PATH` is unset by default, which turns auditing off. | [settings](../../../services/engine/src/ledger_rag/core/config.py#L244-L263) |
-| Startup gate | `LEDGER_ENVIRONMENT=production` refuses to start without OIDC, Qdrant, an explicit LLM, HTTPS endpoints and model API keys. It does not require PII screening or auditing. | [`validate_deployment`](../../../services/engine/src/ledger_rag/core/config.py#L469-L528) |
+| Startup gate | `LEDGER_ENVIRONMENT=production` refuses to start without OIDC, Qdrant, an explicit LLM, HTTPS endpoints and model API keys. It does not require PII screening or auditing. | [`validate_deployment`](../../../services/engine/src/ledger_rag/core/config.py#L475-L534) |
 | Outcome | The client accepts an answer only after `done`. It rejects unknown shapes, duplicate answers and events after completion. | [`streamAnswer`](../../../services/web/src/api.ts#L71-L174) |
 
 ## Sequence

@@ -47,7 +47,7 @@ incident response, and [ADR 0005](adr/0005-sops-age-secrets.md) for the decision
 The API reads `LEDGER_*` environment variables only. A name that no setting reads
 is logged as `Unknown setting ... is ignored`; with `LEDGER_ENVIRONMENT=production`,
 one that closely resembles a real setting stops startup
-([get_settings](../services/engine/src/ledger_rag/core/config.py#L582-L604)).
+([get_settings](../services/engine/src/ledger_rag/core/config.py#L588-L610)).
 
 ```bash
 ledgerctl status                  # what is set, missing and synced

@@ -47,6 +47,11 @@ def validate_service_url(endpoint: str, *, https: bool = False) -> None:
         raise ValueError("Production service endpoints must use HTTPS")
 
 
+# Compression of the searched copy of the dense vectors; the originals stay on disk for
+# rescoring. The digit of a TurboQuant mode is its bits per dimension (float32 has 32).
+Quantization = Literal["none", "scalar", "binary", "turbo8", "turbo4", "turbo2", "turbo1"]
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="LEDGER_",
@@ -110,7 +115,7 @@ class Settings(BaseSettings):
     # Summary cache version (``<prompt>/<model>``) a v3 collection was built from.
     chunk_summary_version: str = Field(default="", max_length=128, pattern=r"^[a-zA-Z0-9._:/@+-]*$")
     embedding_batch_size: int = Field(default=32, ge=1, le=2048)
-    qdrant_quantization: Literal["none", "scalar", "binary"] = "none"
+    qdrant_quantization: Quantization = "none"
     qdrant_oversampling: float = Field(default=2.0, ge=1.0, le=16.0)
     reranker_url: str = ""
     # Optional voice-profile endpoint for VllmRerankingRetriever; receives the same key.
@@ -275,6 +280,7 @@ class Settings(BaseSettings):
         "hnsw_balanced",
         "hnsw_high_recall",
         "scalar_int8_oversample",
+        "turbo4_oversample",
         "binary_oversample_rescore",
     ] = "legacy"
     qdrant_tenant_partitioned: bool = True

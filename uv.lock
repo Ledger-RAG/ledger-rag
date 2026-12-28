@@ -1874,7 +1874,7 @@ requires-dist = [
     { name = "prometheus-client", specifier = ">=0.21,<1" },
     { name = "pydantic-settings", specifier = ">=2.7,<3" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10,<3" },
-    { name = "qdrant-client", specifier = ">=1.13,<2" },
+    { name = "qdrant-client", specifier = ">=1.20,<2" },
     { name = "structlog", specifier = ">=25,<27" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.34,<1" },
 ]
