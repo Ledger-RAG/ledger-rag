@@ -150,6 +150,7 @@ async def test_modal_job_writes_database_directly_and_commits_only_verified_repo
     pytest.importorskip("modal", reason="Modal orchestration tests require the compute group")
     from compute import ingestion
     from ledger_rag.evaluation.benchmarks import finqa
+    from ledger_rag.evaluation.datasets import fetch
     from ledger_rag.ingestion import tei
     from ledger_rag.observability import telemetry
     from ledger_rag.retrieval import qdrant
@@ -171,6 +172,7 @@ async def test_modal_job_writes_database_directly_and_commits_only_verified_repo
         "create_subprocess_exec",
         AsyncMock(return_value=SimpleNamespace(wait=AsyncMock(return_value=0))),
     )
+    monkeypatch.setattr(fetch, "fetch_verified", lambda name, directory: None)
     monkeypatch.setattr(
         finqa, "load", lambda path: (finqa.Corpus(documents={"doc": document()}), [])
     )
@@ -268,8 +270,9 @@ def test_jsonl_snapshot_accepts_symlinked_volume_mount_but_not_escapes(
         ingestion._snapshot_jsonl(str(mount / "datasets" / "escape.jsonl"), target)
 
 
+@pytest.mark.parametrize("kind", ["jsonl", "files"])
 async def test_modal_corpus_build_runs_the_shared_pipeline_and_promotes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
 ) -> None:
     import json
 
@@ -285,7 +288,15 @@ async def test_modal_corpus_build_runs_the_shared_pipeline_and_promotes(
     monkeypatch.setenv("LEDGER_QDRANT_URL", "https://database.example.test")
     monkeypatch.setenv("LEDGER_QDRANT_API_KEY", "database-private-key")
     monkeypatch.setattr(ingestion, "DATA", tmp_path)
-    (tmp_path / "filings.jsonl").write_text(document().model_dump_json() + "\n")
+    if kind == "jsonl":
+        source = {"kind": "jsonl", "path": "filings.jsonl"}
+        (tmp_path / "filings.jsonl").write_text(document().model_dump_json() + "\n")
+    else:
+        source = {"kind": "files", "path": "filings"}
+        (tmp_path / "filings").mkdir()
+        (tmp_path / "filings" / "report.md").write_text("# Annual report\n\nRevenue was 123.\n")
+        entry = {"file": "report.md", "id": "doc", "published_at": "2025-01-01"}
+        (tmp_path / "filings" / "manifest.jsonl").write_text(json.dumps(entry) + "\n")
     commit = AsyncMock()
     monkeypatch.setattr(
         ingestion,
@@ -326,7 +337,7 @@ async def test_modal_corpus_build_runs_the_shared_pipeline_and_promotes(
             "id": "filings",
             "description": "test",
             "tenant": document().tenant_id,
-            "source": {"kind": "jsonl", "path": "filings.jsonl"},
+            "source": source,
             "embedding": {"model": "test/model", "revision": "a" * 40, "dimensions": 32},
             "index": {"alias": "filings_idx"},
         }

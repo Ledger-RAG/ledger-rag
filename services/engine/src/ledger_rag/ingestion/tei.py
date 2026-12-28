@@ -11,7 +11,8 @@ from typing import Protocol, TextIO
 import httpx
 
 TEI_IMAGE = "ghcr.io/huggingface/text-embeddings-inference:89-1.8"
-TEI_URL = "http://127.0.0.1:8000"
+TEI_PORT = 8000
+TEI_URL = f"http://127.0.0.1:{TEI_PORT}"
 REDACTED = "[REDACTED]"
 _LINE_LIMIT = 1 << 20
 
@@ -57,17 +58,14 @@ async def _forward_redacted(stream: asyncio.StreamReader | None, sink: TextIO, s
 
 @asynccontextmanager
 async def embedding_server(
-    spec: EmbeddingModel, api_key: str, *, startup_timeout: float = 600
+    spec: EmbeddingModel, api_key: str, *, port: int = TEI_PORT, startup_timeout: float = 600
 ) -> AsyncIterator[None]:
     if startup_timeout <= 0:
         raise ValueError("TEI startup timeout must be positive")
     if not api_key:
         raise ValueError("TEI requires a nonempty per-job key")
-    environment = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in {"LEDGER_QDRANT_URL", "LEDGER_QDRANT_API_KEY"}
-    }
+    # The router needs none of Ledger's settings or credentials.
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("LEDGER_")}
     environment.update(API_KEY=api_key, AUTO_TRUNCATE="false")
     process = await asyncio.create_subprocess_exec(
         "text-embeddings-router",
@@ -80,7 +78,7 @@ async def embedding_server(
         "--hostname",
         "127.0.0.1",
         "--port",
-        "8000",
+        str(port),
         "--max-client-batch-size",
         str(spec.batch_size),
         "--max-batch-tokens",
@@ -106,7 +104,7 @@ async def embedding_server(
                 if asyncio.get_running_loop().time() >= deadline:
                     raise TimeoutError("TEI startup deadline exceeded")
                 try:
-                    response = await client.get(f"{TEI_URL}/health")
+                    response = await client.get(f"http://127.0.0.1:{port}/health")
                 except httpx.TransportError:
                     # The socket is unavailable while the pinned model loads.
                     await asyncio.sleep(0.25)

@@ -80,6 +80,12 @@ def plan(
 
 def store_settings(base: Settings, spec: CorpusSpec, collection: str) -> Settings:
     """Engine settings for writing one build collection of ``spec``."""
+    if not base.embedding_base_url:
+        # model_copy skips validation, so an unset endpoint would only fail mid-build.
+        raise ValueError(
+            "Set LEDGER_EMBEDDING_BASE_URL to the server that hosts "
+            f"{spec.embedding.model}; documents are never sent to a default endpoint"
+        )
     return base.model_copy(
         update={
             "retrieval_backend": "qdrant",

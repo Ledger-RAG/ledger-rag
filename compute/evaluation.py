@@ -22,14 +22,13 @@ import math
 import os
 import re
 import subprocess
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
 import modal
 
-from ledger_rag.ingestion.tei import TEI_IMAGE
+from ledger_rag.ingestion.tei import TEI_IMAGE, TeiModel, embedding_server
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path("/data")
@@ -48,13 +47,6 @@ EMBED_PORT, RERANK_PORT = 8000, 8001
 GPU = ["L4", "L40S"]
 GPU_COMMANDS = ("retrieval", "contexts")
 COMMANDS = (*GPU_COMMANDS, "answers")
-SECRET_ENV = {
-    "LEDGER_QDRANT_URL",
-    "LEDGER_QDRANT_API_KEY",
-    "LEDGER_LLM_BASE_URL",
-    "LEDGER_LLM_API_KEY",
-    "LEDGER_LLM_SERVE_API_KEY",
-}
 # Deployed by compute/llm.py; its URL is resolved when no base URL is given.
 LLM_SERVE_APP, LLM_SERVE_FUNCTION = "ledger-llm-serve", "serve"
 ENDPOINT_KINDS = ("hosted", "self-hosted")
@@ -186,66 +178,6 @@ def benchmark_argv(
     return argv
 
 
-@asynccontextmanager
-async def tei_server(
-    model: str, revision: str, port: int, key: str, *, startup_timeout: float = 900
-) -> AsyncIterator[None]:
-    """Loopback TEI router; secrets are stripped from its environment."""
-    import httpx
-
-    environment = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
-    environment.update(API_KEY=key, AUTO_TRUNCATE="false")
-    process = await asyncio.create_subprocess_exec(
-        "text-embeddings-router",
-        "--model-id",
-        model,
-        "--revision",
-        revision,
-        "--dtype",
-        "float16",
-        "--hostname",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "--max-client-batch-size",
-        "64",
-        "--max-batch-tokens",
-        "32768",
-        "--json-output",
-        env=environment,
-    )
-    try:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + startup_timeout
-        async with httpx.AsyncClient(
-            timeout=2, trust_env=False, headers={"Authorization": f"Bearer {key}"}
-        ) as client:
-            while True:
-                if process.returncode is not None:
-                    raise RuntimeError(f"TEI {model} exited early (code {process.returncode})")
-                if loop.time() >= deadline:
-                    raise TimeoutError(f"TEI {model} startup deadline exceeded")
-                try:
-                    response = await client.get(f"http://127.0.0.1:{port}/health")
-                except httpx.TransportError:
-                    await asyncio.sleep(0.5)
-                    continue
-                if response.status_code == 200:
-                    break
-                if response.status_code != 503:
-                    raise RuntimeError(f"TEI readiness returned HTTP {response.status_code}")
-                await asyncio.sleep(0.5)
-        yield
-    finally:
-        if process.returncode is None:
-            process.terminate()
-            try:
-                await asyncio.wait_for(process.wait(), timeout=10)
-            except TimeoutError:
-                process.kill()
-                await process.wait()
-
-
 def _gpu_name() -> str:
     try:
         return subprocess.check_output(
@@ -369,10 +301,20 @@ async def evaluate(commands: list[str], options: dict[str, Any]) -> dict[str, An
         async with AsyncExitStack() as stack:
             tei_started = time.perf_counter()
             await stack.enter_async_context(
-                tei_server(EMBEDDING_MODEL, EMBEDDING_REVISION, EMBED_PORT, key)
+                embedding_server(
+                    TeiModel(EMBEDDING_MODEL, EMBEDDING_REVISION, 64),
+                    key,
+                    port=EMBED_PORT,
+                    startup_timeout=900,
+                )
             )
             await stack.enter_async_context(
-                tei_server(RERANKER_MODEL, RERANKER_REVISION, RERANK_PORT, key)
+                embedding_server(
+                    TeiModel(RERANKER_MODEL, RERANKER_REVISION, 64),
+                    key,
+                    port=RERANK_PORT,
+                    startup_timeout=900,
+                )
             )
             report["tei_startup_seconds"] = round(time.perf_counter() - tei_started, 1)
             store = QdrantRetriever(bench_settings(next(iter(parsed.values()))))

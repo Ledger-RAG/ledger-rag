@@ -1,4 +1,6 @@
 import importlib.util
+import io
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock
@@ -16,7 +18,19 @@ def load_inference(name: str) -> ModuleType:
     return module
 
 
-def test_model_and_revision_survive_remote_module_reimport(monkeypatch: pytest.MonkeyPatch) -> None:
+class RunNow:
+    """A thread that runs its target when started, so its output can be asserted."""
+
+    def __init__(self, *, target: Callable[..., None], args: tuple[object, ...], daemon: bool):
+        self.run = lambda: target(*args)
+
+    def start(self) -> None:
+        self.run()
+
+
+def test_model_and_revision_survive_remote_module_reimport(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     modal = pytest.importorskip("modal", reason="Modal configuration tests require compute group")
     captured: dict[str, str] = {}
     original_env = modal.Image.env
@@ -44,12 +58,17 @@ def test_model_and_revision_survive_remote_module_reimport(monkeypatch: pytest.M
     remote = load_inference("remote_inference_config")
     monkeypatch.setenv("TEI_API_KEY", "test-only-serving-key")
     popen = Mock()
+    popen.return_value.stdout = io.StringIO('Args { api_key: Some("test-only-serving-key") }\n')
     monkeypatch.setattr(remote.subprocess, "Popen", popen)
+    monkeypatch.setattr(remote.threading, "Thread", RunNow)
     with pytest.warns(UserWarning, match="executing locally"):
         remote.embed.local()
     argv = popen.call_args.args[0]
     # The serving key never appears in argv; TEI receives it as API_KEY.
     assert "--api-key" not in argv and "test-only-serving-key" not in argv
+    # TEI prints its parsed arguments, key included, at startup.
+    log = capsys.readouterr().out
+    assert "api_key" in log and "test-only-serving-key" not in log
     child_env = popen.call_args.kwargs["env"]
     assert child_env["API_KEY"] == "test-only-serving-key" and "TEI_API_KEY" not in child_env
     assert argv[argv.index("--model-id") + 1] == expected["LEDGER_EMBED_MODEL"]

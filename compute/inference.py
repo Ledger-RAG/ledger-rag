@@ -26,6 +26,9 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
+import threading
+from typing import IO
 
 import modal
 
@@ -88,11 +91,21 @@ cache_volume = modal.Volume.from_name("ledger-hf-cache", create_if_missing=True)
 SECRETS = [modal.Secret.from_name("ledger-tei", required_keys=["TEI_API_KEY"])]
 
 
+def _forward_redacted(stream: IO[str], secret: str) -> None:
+    """Copy router output to the app log without the serving key.
+
+    TEI logs its parsed arguments at startup, including ``api_key: Some(...)``.
+    """
+    for line in stream:
+        sys.stdout.write(line.replace(secret, "[redacted]"))
+        sys.stdout.flush()
+
+
 def _router(model_id: str, max_batch_tokens: int, revision: str) -> None:
     # TEI reads API_KEY from its environment; argv is world-readable in /proc.
     environment = {k: v for k, v in os.environ.items() if k != "TEI_API_KEY"}
-    environment["API_KEY"] = os.environ["TEI_API_KEY"]
-    subprocess.Popen(
+    key = environment["API_KEY"] = os.environ["TEI_API_KEY"]
+    router = subprocess.Popen(
         [
             "text-embeddings-router",
             "--model-id",
@@ -110,7 +123,13 @@ def _router(model_id: str, max_batch_tokens: int, revision: str) -> None:
             "--json-output",
         ],
         env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
     )
+    assert router.stdout is not None
+    threading.Thread(target=_forward_redacted, args=(router.stdout, key), daemon=True).start()
 
 
 COMMON = {
