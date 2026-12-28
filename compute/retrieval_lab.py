@@ -123,8 +123,11 @@ def _save(path: Path, meta: dict[str, Any], **arrays: Any) -> dict[str, Any]:
 
 
 @app.function(**JOB)
-def embed(name: str, model: str) -> dict[str, Any]:
-    """Unit vectors for ``texts/<name>.jsonl.gz`` rows ``{"key", "kind", "text"}``."""
+def embed(name: str, model: str, half: bool = False) -> dict[str, Any]:
+    """Unit vectors for ``texts/<name>.jsonl.gz`` rows ``{"key", "kind", "text"}``.
+
+    ``half`` stores 16-bit floats, which is what makes a million 2048-value vectors portable.
+    """
     import numpy as np
     import torch
     from sentence_transformers import SentenceTransformer
@@ -157,11 +160,14 @@ def embed(name: str, model: str) -> dict[str, Any]:
             **options,
         )
         if vectors is None:
-            vectors = np.zeros((len(rows), found.shape[1]), dtype=np.float32)
-        vectors[index] = found.astype(np.float32)
+            kind_of = np.float16 if half else np.float32
+            vectors = np.zeros((len(rows), found.shape[1]), dtype=kind_of)
+        vectors[index] = found
     seconds = time.perf_counter() - started
-    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
-    if not np.isfinite(vectors).all():
+    lengths = np.sqrt(np.einsum("ij,ij->i", vectors, vectors, dtype=np.float32))
+    if not half:
+        vectors /= lengths[:, None]
+    if not np.isfinite(vectors).all() or np.abs(lengths - 1).max() > 0.02:
         raise RuntimeError(f"{model} produced a zero or non-finite vector")
     meta = {
         "name": name,
@@ -172,6 +178,7 @@ def embed(name: str, model: str) -> dict[str, Any]:
         "document_prompt": encoder.prompts.get("document", ""),
         "max_tokens": encoder.max_seq_length,
         "dimensions": int(vectors.shape[1]),
+        "stored_as": str(vectors.dtype),
         "texts": len(rows),
         "load_seconds": round(started - loaded, 1),
         "encode_seconds": round(seconds, 1),
@@ -264,19 +271,19 @@ def rerank(name: str, model: str) -> dict[str, Any]:
 
 
 @app.local_entrypoint()
-def main(job: str, name: str, models: str, gpu: str = "L4") -> None:
-    known = {"embed": (embed, EMBEDDERS), "rerank": (rerank, RERANKERS)}
-    if job not in known:
-        raise SystemExit("--job must be embed or rerank")
-    function, registry = known[job]
+def main(job: str, name: str, models: str, gpu: str = "L4", half: bool = False) -> None:
+    if job not in {"embed", "rerank"} or (half and job != "embed"):
+        raise SystemExit("--job must be embed or rerank, and --half is for embed")
+    registry = EMBEDDERS if job == "embed" else RERANKERS
     chosen = [model.strip() for model in models.split(",") if model.strip()]
     unknown = sorted(set(chosen) - set(registry))
     if unknown or not chosen:
         raise SystemExit(f"unknown models {unknown}; choose from {sorted(registry)}")
-    sized = function.with_options(gpu=gpu)
+    sized: Any = (embed if job == "embed" else rerank).with_options(gpu=gpu)
+    options = {"half": True} if half else {}
     failed = []
     calls = {
-        f"{texts}/{model}": sized.spawn(texts, model)
+        f"{texts}/{model}": sized.spawn(texts, model, **options)
         for texts in name.split(",")
         for model in chosen
     }

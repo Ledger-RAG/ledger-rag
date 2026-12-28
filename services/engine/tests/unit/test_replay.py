@@ -103,3 +103,14 @@ def test_recordings_of_one_model_are_served_as_one_but_never_of_two(tmp_path: Pa
     other = _save(tmp_path / "c.npz", "org/other", [text_key("beta")], vectors=np.eye(2)[1:])
     with pytest.raises(ValueError, match="not of the same model"):
         Recorded([first, other], "vectors")
+
+
+def test_shortened_vectors_are_cut_and_rescaled(tmp_path: Path) -> None:
+    rows = np.array([[3.0, 4.0, 12.0]], dtype=np.float32) / 13
+    client = TestClient(
+        create_replay([_save(tmp_path / "a.npz", "org/m", [text_key("alpha")], vectors=rows)])
+    )
+    body = {"model": "org/m", "input": ["alpha"], "dimensions": 2}
+    reply = client.post("/v1/embeddings", json=body).json()
+    assert reply["data"][0]["embedding"] == pytest.approx([0.6, 0.8])
+    assert client.post("/v1/embeddings", json=body | {"dimensions": 4}).status_code == 400

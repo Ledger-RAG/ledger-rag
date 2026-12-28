@@ -5,7 +5,9 @@ Each arm gets its own container with the pinned Qdrant release, the vectors reco
 share memory nor compete for a CPU. No GPU, no secrets, only public benchmark text.
 
     ledgerctl modal -- run compute/search_bench.py --vectors finqa_large_v1/gte-modernbert \\
-        --indexes none,scalar,binary,turbo8,turbo4,turbo2,turbo1,turbo4_oversample --large
+        --indexes none,scalar,binary,turbo8,turbo4,turbo2,turbo1 --filings validate
+
+With ``--filings validate,test,train`` the index also holds every 10-K of 2020.
 
 Reports go to ``/lab/search/<vectors>/<index>.json`` on the ``ledger-lab`` volume.
 """
@@ -20,6 +22,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -81,18 +84,22 @@ def _start_qdrant() -> subprocess.Popen[bytes]:
 
 
 def _resume_optimizer() -> None:
-    """After a restart pending optimizations wait ("grey") for a write; an empty update is one."""
-    request = urllib.request.Request(
-        f"{QDRANT}/collections/{COLLECTION}",
-        data=json.dumps({"optimizers_config": {}}).encode(),
-        headers={"Content-Type": "application/json"},
-        method="PATCH",
-    )
-    with urllib.request.urlopen(request, timeout=30):
-        return
+    """After a restart pending optimizations wait ("grey") for a write; these change nothing."""
+    for method, path, body in (
+        ("PATCH", "", {"optimizers_config": {}}),
+        ("POST", "/points/delete?wait=true", {"points": [str(uuid.UUID(int=0))]}),
+    ):
+        request = urllib.request.Request(
+            f"{QDRANT}/collections/{COLLECTION}{path}",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+            method=method,
+        )
+        with urllib.request.urlopen(request, timeout=60):
+            pass
 
 
-def _settle(seconds: float = 600) -> dict[str, Any]:
+def _settle(seconds: float = 1500) -> dict[str, Any]:
     """Wait until the index is built: searching earlier measures the build, not the index."""
     deadline, quiet, resumed = time.monotonic() + seconds, 0, float("-inf")
     while quiet < 5:
@@ -148,6 +155,7 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
     names, _, model = vectors.partition("/")
     recorded_paths = [LAB / "vectors" / name / f"{model}.npz" for name in names.split("+")]
     recorded = Recorded(recorded_paths, "vectors")
+    dimensions = options["dimensions"] or recorded.meta["dimensions"]
     dataset = options["dataset"]
     bench = finqa if dataset == "finqa" else pages
     chosen = (
@@ -162,17 +170,21 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
         "--embedding-url", f"{REPLAY}/v1",
         "--embedding-model", recorded.meta["model"],
         "--embedding-revision", recorded.meta["revision"],
-        "--embedding-dimensions", str(recorded.meta["dimensions"]),
+        "--embedding-dimensions", str(dimensions),
         "--chunk-profile", options["chunk_profile"],
         *chosen,
     ]  # fmt: skip
-    if options["large"]:
-        fetch_artifact(edgar_corpus.FILINGS, data / "edgar")
-        distractors = data / "edgar" / "distractors.jsonl"
+    distractors = data / "edgar" / "distractors.jsonl"
+    if options["filings"]:
+        distractors.parent.mkdir(parents=True)
         with distractors.open("w") as out:
-            filings = data / "edgar" / edgar_corpus.FILINGS.filename
-            for document in edgar_corpus.documents(filings, finqa.TENANT):
-                out.write(document.model_dump_json() + "\n")
+            for part in options["filings"]:
+                filings = edgar_corpus.FILINGS[part]
+                fetch_artifact(filings, distractors.parent)
+                path = distractors.parent / filings.filename
+                for document in edgar_corpus.documents(path, finqa.TENANT):
+                    out.write(document.model_dump_json() + "\n")
+                path.unlink()
         common += ["--distractors", str(distractors)]
 
     def run(*argv: str) -> dict[str, Any]:
@@ -203,7 +215,7 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
     info = _settle()
     corpus, cases = finqa.load(data / "finqa")
     corpus.chunk_profile = options["chunk_profile"]
-    if options["large"]:
+    if options["filings"]:
         finqa.add_distractors(corpus, distractors)
     passages = {
         f"{chunk.document_id}#{chunk.ordinal}": text_key(contextual_text(chunk))
@@ -211,7 +223,8 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
         for chunk in corpus.evidence(document_id).chunks
     }
     questions = {case.id: text_key(case.question) for case in cases}
-    indexed_keys = list(dict.fromkeys(passages.values()))
+    # Every point counts: a passage that repeats verbatim takes several of the nearest places.
+    indexed_keys = list(passages.values())
     searches: dict[str, Any] = {}
     memory: dict[str, float] = {}
     for variant in options["variants"]:  # Search settings need no new index.
@@ -227,7 +240,7 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
         if dense := records.get("dense/global"):
             found = {questions[row["id"]]: [passages[hit] for hit in row["hits"]] for row in dense}
             report["neighbour_recall@10"] = round(
-                neighbour_recall(recorded, indexed_keys, found), 4
+                neighbour_recall(recorded, indexed_keys, found, dimensions=dimensions), 4
             )
         searches[variant] = report
     size = {
@@ -241,12 +254,13 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
     summary = {
         "vectors": vectors,
         "index": index,
+        "dimensions": dimensions,
         "dataset": dataset,
         "memory_mb": memory,
         "files_mb": size,
         "seconds": indexed,
         "collection": {k: info[k] for k in ("points_count", "indexed_vectors_count")},
-        "machine": {"cpus": CPUS, "memory_mb": MEMORY_MB, "qdrant": QDRANT_VERSION},
+        "machine": {"cpus": options["cpus"], "qdrant": QDRANT_VERSION},
     }
     replay.terminate()
     server.terminate()
@@ -279,6 +293,32 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@app.function(cpu=(8, 8), memory=16_384, timeout=45 * 60, volumes={str(LAB): lab})
+def filing_texts(part: str, shards: int) -> dict[str, int]:
+    """What an index of these filings embeds, as input files for ``retrieval_lab.py``."""
+    from concurrent.futures import ProcessPoolExecutor
+
+    from ledger_rag.evaluation.datasets import edgar_corpus
+    from ledger_rag.evaluation.datasets.fetch import fetch_artifact
+
+    fetch_artifact(edgar_corpus.FILINGS[part], Path("/tmp/edgar"))
+    source = Path("/tmp/edgar") / edgar_corpus.FILINGS[part].filename
+    names = [f"edgar_{part}_{shard}" for shard in range(shards)]
+    outputs = [LAB / "texts" / f"{name}.jsonl.gz" for name in names]
+    with ProcessPoolExecutor(8) as pool:
+        counts = pool.map(
+            edgar_corpus.write_texts, [source] * shards, outputs, range(shards), [shards] * shards
+        )
+    result = dict(zip(names, counts, strict=True))
+    lab.commit()
+    return result
+
+
+@app.local_entrypoint()
+def corpus(part: str = "train", shards: int = 8) -> None:
+    print(json.dumps(filing_texts.remote(part, shards)))
+
+
 @app.local_entrypoint()
 def main(
     vectors: str,
@@ -288,7 +328,11 @@ def main(
     scores: str = "",
     chunk_profile: str = "v1",
     concurrency: int = 1,
-    large: bool = False,
+    filings: str = "",
+    dimensions: int = 0,
+    cpus: int = CPUS,
+    memory_gib: int = MEMORY_MB // 1024,
+    hours: float = 0.75,
     suffix: str = "",
     dataset: str = "finqa",
     variants: str = "",
@@ -301,11 +345,14 @@ def main(
         "scores": [name for name in scores.split(",") if name],
         "chunk_profile": chunk_profile,
         "concurrency": concurrency,
-        "large": large,
+        "filings": [part for part in filings.split(",") if part],
+        "dimensions": dimensions,
+        "cpus": cpus,
         "suffix": suffix,
     }
+    sized = arm.with_options(cpu=(cpus, cpus), memory=memory_gib * 1024, timeout=int(hours * 3600))
     calls = [
-        (name, index, arm.spawn(name, index, options))
+        (name, index, sized.spawn(name, index, options))
         for name in vectors.split(",")
         for index in indexes.split(",")
     ]

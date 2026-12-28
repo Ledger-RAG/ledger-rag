@@ -58,27 +58,48 @@ class Recorded:
             raise HTTPException(422, f"{missing} of {len(keys)} inputs were not recorded") from None
 
 
+def shorten(rows: Any, dimensions: int | None) -> Any:
+    """Matryoshka vectors cut to their first ``dimensions`` and scaled back to unit length."""
+    if dimensions is None or dimensions == rows.shape[-1]:
+        return rows
+    if not 0 < dimensions < rows.shape[-1]:
+        raise HTTPException(400, f"dimensions must be at most {rows.shape[-1]}")
+    rows = rows[..., :dimensions].astype(np.float32)
+    return rows / np.linalg.norm(rows, axis=-1, keepdims=True)
+
+
 def neighbour_recall(
-    recorded: Recorded, passages: Sequence[str], found: Mapping[str, Sequence[str]], k: int = 10
+    recorded: Recorded,
+    passages: Sequence[str],
+    found: Mapping[str, Sequence[str]],
+    k: int = 10,
+    dimensions: int | None = None,
 ) -> float:
     """Share of each question's ``k`` exact nearest passages that a search returned.
 
     ``passages`` are the keys of everything indexed and ``found`` maps a question's key to the
     keys its search returned. Equal scores are interchangeable (boilerplate repeats verbatim).
+    Exact scores are computed in blocks, so a corpus may be larger than memory allows twice.
     """
-    indexed = recorded.take(passages)
+    questions = shorten(recorded.take(list(found)), dimensions).astype(np.float32).T
+    best = np.full((k, len(found)), -np.inf, dtype=np.float32)
+    for start in range(0, len(passages), 50_000):
+        block = shorten(recorded.take(passages[start : start + 50_000]), dimensions)
+        scores = np.vstack([best, block.astype(np.float32) @ questions])
+        best = np.partition(scores, -k, axis=0)[-k:]
     total = 0.0
-    for question, returned in found.items():
-        vector = recorded.take([question])[0]
-        nearest = np.partition(indexed @ vector, -k)[-k:]
-        hits = recorded.take(list(returned)[:k]) @ vector if returned else np.zeros(0)
-        total += min(k, int((hits >= nearest.min() - 1e-5).sum())) / k
+    for column, returned in enumerate(found.values()):
+        if returned:
+            hits = shorten(recorded.take(list(returned)[:k]), dimensions).astype(np.float32)
+            near = hits @ questions[:, column] >= best[:, column].min() - 1e-5
+            total += min(k, int(near.sum())) / k
     return total / len(found)
 
 
 class EmbeddingRequest(BaseModel):
     model: str
     input: list[str]
+    dimensions: int | None = None
 
 
 class RerankRequest(BaseModel):
@@ -104,6 +125,7 @@ def create_replay(vectors: Sequence[Path], scores: Sequence[Path] = ()) -> FastA
         if request.model not in encoders:
             raise HTTPException(404, "No vectors are recorded for this model")
         rows = encoders[request.model].take([text_key(text) for text in request.input])
+        rows = shorten(rows, request.dimensions)
         return {
             "model": request.model,
             "data": [{"index": i, "embedding": row.tolist()} for i, row in enumerate(rows)],
