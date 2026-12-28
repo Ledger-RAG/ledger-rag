@@ -151,7 +151,7 @@ def test_program_binds_evidence_and_traces_provenance() -> None:
         ([("table_max", [ev("2,500"), ev("3,100"), ev("2,900")])], "3100"),
         ([("table_min", [ev("2,500"), ev("3,100"), ev("2,900")])], "2500"),
         ([("greater", [ev("3,100"), ev("2,900")])], "1"),
-        ([("add", [ev("$(1,234) thousand"), ev("2,500")])], "-1231500"),
+        ([("add", [ev("$(1,234) thousand"), ev("USD 120 million")])], "118766000"),
         (
             [
                 ("divide", [ev("USD 150 million"), ev("USD 120 million")]),
@@ -178,7 +178,7 @@ def test_program_operations(steps: list[tuple[str, list[dict[str, Any]]]], expec
         (program(("add", [ev("Revenue"), ev("2,500")])), "not an exact span"),
         (program(("add", [ev("2,500", "C9"), ev("2,500")])), "citation_id"),
         (program(("add", [{"ref": "#0"}, ev("2,500")])), "earlier step"),
-        (program(("add", [{"ref": "0"}, ev("2,500")])), "ref must look like"),
+        (program(("add", [{"ref": "first"}, ev("2,500")])), "ref must look like"),
         (program(("add", [ev("2,500")])), "exactly two"),
         (program(("eval", [ev("2,500")])), "unsupported op"),
         (program(("divide", [ev("2,500"), {"ref": "#0"}])), "earlier step"),
@@ -290,6 +290,16 @@ def test_tool_schema_is_portable_to_openai_and_anthropic() -> None:
     for unsupported in ("oneOf", "anyOf", "$ref", "pattern"):
         assert unsupported not in rendered
     assert json.loads(rendered) == parameters
+    operand = parameters["properties"]["steps"]["items"]["properties"]["args"]["items"]
+    assert set(operand["properties"]) == {
+        "citation_id",
+        "quote",
+        "ref",
+        "question_quote",
+        "constant",
+    }
+    # Small models multiply by 1000000 themselves unless told that scales are applied.
+    assert "never multiply" in function["description"]
 
 
 # --- Review regressions: constants cannot seed values; malformed constants -------------
@@ -445,7 +455,7 @@ def test_allowed_constant_roles_keep_lineage_and_kind() -> None:
             ("divide", [ev("USD 150 million"), ev("USD 120 million")]),
             ("subtract", [{"ref": "#0"}, {"constant": 1}]),
             ("multiply", [{"ref": "#1"}, {"constant": 100}]),
-            ("divide", [ev("USD 120 million"), {"constant": 1000}]),
+            ("divide", [ev("USD 120 million"), {"constant": 4}]),
             ("percent_change", [ev("2,900"), ev("3,100")]),
             ("greater", [ev("3,100"), ev("2,900")]),
         ),
@@ -566,7 +576,7 @@ def test_per_share_times_non_share_count_is_rejected() -> None:
             amount("currency", "USD", "million"),
         ),
         (
-            [("add", [ev("$(3) million"), ev("90")])],
+            [("add", [ev("$(3) million"), ev("0")])],
             amount("currency", "USD"),
         ),
         (
@@ -714,3 +724,156 @@ def test_tool_result_reports_units() -> None:
         "scale": "million",
         "display": "amount",
     }
+
+
+# --- Table scale: statements print "391,035" under "(in millions)" ------------------------
+
+STATEMENT = (
+    "Consolidated statements of operations\n(in millions, except per share data)\n"
+    "| Item | 2024 | 2023 | Change |\n|---|---|---|---|\n"
+    "| Net sales | $391,035 | $383,285 | 2% |\n"
+    "| Operating income | 123,216 | 114,301 | 8% |\n"
+    "| Diluted earnings per share | 6.08 | 6.13 | (1)% |\n"
+    "| Number of employees | 164,000 | 161,000 | 2% |"
+)
+
+
+def test_table_scale_reaches_the_result_and_its_unit() -> None:
+    result = run_program(
+        program(("subtract", [ev("$391,035"), ev("$383,285")])), [citation(STATEMENT)]
+    )
+    assert result.result == "7750000000"
+    assert result.unit is not None and result.unit.model_dump() == amount(
+        "currency", "USD", "million"
+    )
+    assert result.steps[0].operands[0].scale == "million"
+
+
+@pytest.mark.parametrize(
+    "steps,expected,kind",
+    [
+        # Per-share, count and percent rows of the same table keep their own magnitude.
+        ([("subtract", [ev("6.13"), ev("6.08")])], "0.05", "per_share"),
+        ([("subtract", [ev("164,000"), ev("161,000")])], "3000", "count"),
+        ([("divide", [ev("123,216"), ev("$391,035")])], "0.3151022287", "ratio"),
+        ([("divide", [ev("$391,035"), ev("164,000")])], "2384359.756097561", "currency"),
+    ],
+)
+def test_unscaled_rows_of_a_scaled_table(
+    steps: list[tuple[str, list[Any]]], expected: str, kind: str
+) -> None:
+    result = run_program(program(*steps), [citation(STATEMENT)])
+    assert result.result == expected
+    assert result.unit is not None and result.unit.kind == kind
+
+
+MIXED = "Operating income was $5.2 billion.\n\nRevenue | 21,000 | 19,000\nCosts | 9,000 | 8,500"
+
+
+@pytest.mark.parametrize("op", ["add", "subtract", "divide", "greater", "percent_change"])
+def test_known_and_unknown_scales_never_mix(op: str) -> None:
+    with pytest.raises(ProgramError) as error:
+        run_program(program((op, [ev("$5.2 billion"), ev("21,000")])), [citation(MIXED)])
+    assert "'$5.2 billion'" in str(error.value) and "'21,000'" in str(error.value)
+    scaled = MIXED.replace("Revenue |", "(in millions)\nRevenue |")
+    assert run_program(program((op, [ev("$5.2 billion"), ev("21,000")])), [citation(scaled)])
+
+
+def test_unknown_scale_is_told_to_the_model() -> None:
+    from ledger_rag.generation.program import execute_program, program_tool_result
+
+    run = execute_program(
+        program(
+            ("subtract", [ev("21,000"), ev("19,000")]), ("divide", [{"ref": "#0"}, ev("19,000")])
+        ),
+        [citation(MIXED)],
+    )
+    payload = program_tool_result(run.calculation, run.unknown_scale)
+    assert payload["steps"][0]["state_as"] == "2,000 (scale not stated in the evidence)"
+    assert payload["state_as"] == "0.11"  # A ratio of two such figures is still exact.
+    assert "scale is not stated" in payload["note"] and "base units" in payload["note"]
+    known = execute_program(
+        program(("subtract", [ev("$391,035"), ev("$383,285")])), [citation(STATEMENT)]
+    )
+    payload = program_tool_result(known.calculation, known.unknown_scale)
+    assert payload["state_as"] == "USD 7,750 million"
+    assert "not stated" not in payload["note"]
+
+
+@pytest.mark.parametrize("quote,text", [("$391,035", STATEMENT), ("21,000", MIXED)])
+def test_hand_conversion_of_scaled_amounts_is_rejected(quote: str, text: str) -> None:
+    with pytest.raises(ProgramError, match="convert"):
+        run_program(program(("multiply", [ev(quote), {"constant": 1000000}])), [citation(text)])
+
+
+# --- Notation that small models get wrong, with nothing about provenance relaxed ----------
+
+
+@pytest.mark.parametrize(
+    "arguments,expected",
+    [
+        (
+            {
+                "steps": [
+                    {
+                        "op": "add",
+                        "args": [
+                            {**ev("2,500"), "ref": None, "constant": None},
+                            {**ev("3,100"), "ref": None, "constant": None},
+                        ],
+                    }
+                ],
+                "note": None,
+            },
+            "5600",
+        ),
+        ({"steps": json.dumps(program(("add", [ev("2,500"), ev("3,100")]))["steps"])}, "5600"),
+        ([{"op": "add", "args": [ev("2,500"), ev("3,100")]}], "5600"),
+        ({"op": "add", "args": [ev("2,500"), ev("3,100")]}, "5600"),
+        (program(("add", [ev("2,500", "[C1]"), ev("3,100", "c1")])), "5600"),
+        (program(("add", [ev("2,500"), ev("3,100")]), ("multiply", ["#0", 2])), "11200"),
+        (
+            program(
+                ("add", [ev("2,500"), ev("3,100")]), ("multiply", [{"ref": 0}, {"constant": "2"}])
+            ),
+            "11200",
+        ),
+        (program(("add", [ev("2,500"), ev("3,100"), ev("2,900")])), "8500"),
+        (program(("Average", [ev("2,500"), ev("3,100")])), "2800"),
+        (program(("percentage-change", [ev("2,500"), ev("3,100")])), "24"),
+        (program(("subtract", [ev("usd  150 Million"), ev("USD 120 million")])), "30000000"),
+        (program(("add", [ev("2500"), ev("$3,100")])), "5600"),
+        # A year beside the value does not make the quote ambiguous.
+        (program(("subtract", [ev("USD 150 million in 2025"), ev("USD 120 million")])), "30000000"),
+    ],
+)
+def test_harmless_argument_notation_is_understood(arguments: Any, expected: str) -> None:
+    result = run_program(arguments, [citation()])
+    assert result.result == expected
+    for operand in result.steps[0].operands:
+        assert operand.quote is not None and operand.quote in EVIDENCE  # The real span.
+
+
+def test_rejected_quote_names_the_closest_numbers() -> None:
+    with pytest.raises(ProgramError, match=r"closest line has '\$391,035', '\$383,285'"):
+        run_program(
+            program(("subtract", [ev("Net sales 390,000"), ev("$383,285")])), [citation(STATEMENT)]
+        )
+
+
+def test_question_figures_are_usable_but_never_evidence() -> None:
+    question = "What would revenue be if it grew 10%?"
+    steps = program(
+        ("multiply", [ev("USD 120 million"), {"question_quote": "10%"}]),
+        ("add", [ev("USD 120 million"), {"ref": "#0"}]),
+    )
+    result = run_program(steps, [citation()], question)
+    assert result.result == "132000000" and result.citation_ids == ["C1"]
+    operand = result.steps[0].operands[1]
+    assert operand.kind == "constant" and operand.quote == "10%" and operand.citation_id is None
+    with pytest.raises(ProgramError, match="span of the question"):
+        run_program(steps, [citation()], "What if it grew 12%?")
+    with pytest.raises(ProgramError, match="evidence-bound"):
+        run_program(
+            program(("add", [{"question_quote": "10%"}, {"constant": 1}])), [citation()], question
+        )

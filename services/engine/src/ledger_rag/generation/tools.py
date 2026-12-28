@@ -4,13 +4,16 @@ _OPERAND = {
     "type": "object",
     "description": (
         "Exactly one of: {citation_id, quote} where quote is an exact span of that evidence "
-        "text containing one number; {ref: '#n'} for the result of earlier step n (0-based); "
-        "or {constant} limited to 1, 2, 4, 12, 100, 1000 or 1000000."
+        "text containing one number, with its row label if the number occurs more than once; "
+        "{ref: '#n'} for the result of earlier step n (0-based); {question_quote} for an "
+        "assumption stated in the user's question; or {constant} limited to 1, 2, 4, 12 or 100 "
+        "(1000 and 1000000 only for numbers without a scale)."
     ),
     "properties": {
         "citation_id": {"type": "string", "maxLength": 8},
         "quote": {"type": "string", "minLength": 1, "maxLength": MAX_QUOTE_CHARS},
         "ref": {"type": "string", "maxLength": 3},
+        "question_quote": {"type": "string", "minLength": 1, "maxLength": MAX_QUOTE_CHARS},
         "constant": {"type": "number"},
     },
     "additionalProperties": False,
@@ -23,9 +26,11 @@ CALCULATOR = {
         "description": (
             "Execute a short FinQA-style program over cited evidence with exact decimal "
             "arithmetic. Numbers must be bound to evidence by quoting the exact span; free "
-            "numeric literals are rejected. Scale words (thousand/million/billion) are applied "
-            "and percentages become fractions. percent_change(old, new) returns a percentage; "
-            "greater returns 1 or 0. Returns the result and a step trace with provenance."
+            "numeric literals are rejected. Scales are applied for you, both scale words "
+            "(thousand/million/billion) and the scale a table declares, so never multiply or "
+            "divide by 1000 or 1000000 to convert units. Percentages become fractions. "
+            "percent_change(old, new) returns a percentage; greater returns 1 or 0. Returns each "
+            "step with state_as, the wording to use in the answer."
         ),
         "parameters": {
             "type": "object",

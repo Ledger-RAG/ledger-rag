@@ -155,7 +155,7 @@ async def llm_rewrite(
     }
     messages = [
         {"role": "system", "content": REWRITE_SYSTEM},
-        {"role": "user", "content": json.dumps(payload)},
+        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
     async with asyncio.timeout(deadline_seconds):
         response = await provider.complete(messages, tools=None)

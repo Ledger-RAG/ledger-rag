@@ -22,30 +22,30 @@ from ledger_rag.core.models import (
 from ledger_rag.core.retry import time_remaining
 from ledger_rag.external.service import ExternalData, ExternalSession
 from ledger_rag.generation.abstention import AbstentionPolicy
+from ledger_rag.generation.citations import citation_coverage, label_names
 from ledger_rag.generation.evidence import (
     ABSTENTION,
-    citations_from_hits,
     generation_messages,
+    read_answer,
     validate_citations,
 )
-from ledger_rag.generation.router import RouterProvider
 from ledger_rag.generation.verification import (
     AnswerVerifier,
     GroundednessVerifier,
-    citation_coverage,
     make_groundedness_verifier,
 )
 from ledger_rag.observability.audit import AuditLogger
 from ledger_rag.observability.spans import safe_span
 from ledger_rag.orchestration.activity import ActivityCallback, activity
-from ledger_rag.orchestration.chat import ChatContext, ChatState, run_chat
+from ledger_rag.orchestration.chat import ChatState, run_chat
+from ledger_rag.orchestration.chat import initial_state as chat_state
 from ledger_rag.orchestration.crag import (
     CragConfig,
     CragContext,
     ProviderEvidenceGrader,
-    initial_state,
     run_crag,
 )
+from ledger_rag.orchestration.crag import initial_state as crag_state
 from ledger_rag.planning.decomposition import reciprocal_rank_fusion
 from ledger_rag.planning.planner import Planner, make_planner, recall, remember
 from ledger_rag.retrieval.memory import authorized
@@ -53,6 +53,8 @@ from ledger_rag.security.boundary import OutboundScreen, record_pii, screens_res
 from ledger_rag.security.pii import PiiRedactor
 
 logger = structlog.get_logger()
+# Kept back from the request deadline to validate and send an answer or an abstention.
+FINISH_SECONDS = 0.25
 
 
 class RagService:
@@ -169,132 +171,19 @@ class RagService:
             not authorized(hit.chunk, principal, query) for hit in hits
         ):
             raise RuntimeError("Unauthorized generation evidence")
-        if isinstance(self.provider, RouterProvider):
-            self.provider.begin_request()  # abstained turns must not report a stale failover
-        citations = citations_from_hits(hits)
-        messages = generation_messages(query, citations)
         start = time.perf_counter()
-        tool_count = tool_errors = 0
-        calculations: list[Calculation] = []
-        verification: Verification | None = None
-        refused = False
         with safe_span("rag.generate") as span:
             span.set_attribute("gen_ai.request.model", self.provider.model)
             span.set_attribute("rag.profile", query.profile.value)
-            if query.profile == Profile.CHAT:
-                _, recorded = recall(query)
-                external = (
-                    ExternalSession(
-                        self.external,
-                        principal.model_copy(deep=True),
-                        self.external.as_of(query.as_of),
-                        self.external.providers(principal),
-                    )
-                    if self.external is not None and principal is not None
-                    else None
-                )
-                # Voice never enters CRAG; chat does only when enabled, and only for plans that
-                # retrieve (refusals and clarifications keep the chat graph's own handling).
-                if self.settings.crag_enabled and not (recorded and recorded.skip_retrieval):
-                    if recorded is not None:
-                        async with activity(
-                            on_activity,
-                            "planning",
-                            span_name="rag.crag.plan",
-                            plan=recorded.client_summary(),
-                        ):
-                            pass
-                    remaining = time_remaining()
-                    crag = await run_crag(
-                        initial_state(query, hits),
-                        CragContext(
-                            query=query.model_copy(deep=True),
-                            principal=principal.model_copy(deep=True) if principal else None,
-                            provider=self.provider,
-                            retrieve=partial(self.retrieve, on_activity=on_activity),
-                            max_tool_calls=self.settings.max_tool_rounds,
-                            on_activity=on_activity,
-                            verifier=self.verifier,
-                            config=CragConfig(
-                                max_retrieval_refinements=self.settings.crag_max_refinements,
-                                max_generation_repairs=self.settings.crag_max_repairs,
-                                min_coverage=self.settings.crag_min_coverage,
-                                min_step_seconds=self.settings.crag_min_step_seconds,
-                                abstain_on_insufficient=self.settings.crag_abstain_on_insufficient,
-                            ),
-                            grader=(
-                                ProviderEvidenceGrader(self.provider)
-                                if self.settings.crag_llm_grader
-                                else None
-                            ),
-                            gazetteer=self.planner.gazetteer,
-                            external=external,
-                            deadline=None if remaining is None else time.monotonic() + remaining,
-                        ),
-                    )
-                    content, citations, tool_count = (
-                        crag["content"],
-                        crag["citations"],
-                        crag["tool_count"],
-                    )
-                    calculations = crag.get("calculations", [])
-                    tool_errors = crag.get("tool_errors", 0)
-                    verification = crag.get("verification")
-                else:
-                    state = await run_chat(
-                        ChatState(
-                            messages=messages,
-                            citations=citations,
-                            evidence_ids={hit.chunk.id for hit in hits},
-                            tool_count=0,
-                            pending_calls=[],
-                            content="",
-                            calculations=[],
-                            tool_errors=0,
-                            verification=None,
-                        ),
-                        ChatContext(
-                            query=query.model_copy(deep=True),
-                            principal=principal.model_copy(deep=True) if principal else None,
-                            provider=self.provider,
-                            retrieve=partial(self.retrieve, on_activity=on_activity),
-                            max_tool_calls=self.settings.max_tool_rounds,
-                            on_activity=on_activity,
-                            verifier=self.verifier,
-                            external=external,
-                        ),
-                    )
-                    content, citations, tool_count = (
-                        state["content"],
-                        state["citations"],
-                        state["tool_count"],
-                    )
-                    calculations, tool_errors = state["calculations"], state["tool_errors"]
-                    verification = state["verification"]
-                    refused = state.get("refused", False)
-            else:
-                content = ""
-                if citations:
-                    async with activity(on_activity, "generation"):
-                        response = await self.provider.complete(messages, tools=None)
-                        calls = response.get("tool_calls") or []
-                        if not isinstance(calls, list):
-                            raise ValueError("Provider returned invalid tool calls")
-                        if not calls:
-                            content = response.get("content") or ""
-                            if not isinstance(content, str):
-                                raise ValueError("Provider returned invalid content")
-                async with activity(on_activity, "validation"):
-                    content, citations = validate_citations(content, citations)
-                    # Voice stays on the deterministic path: no model verifier, no extra calls.
-                    verification = self.verifier.check(content, citations, [])
-                _, plan = recall(query)
-                refused = bool(
-                    plan is not None
-                    and plan.decision.route == "refuse_out_of_scope"
-                    and plan.skip_retrieval
-                    and not hits
-                )
+            state = (
+                await self._chat(query, hits, principal, on_activity)
+                if query.profile == Profile.CHAT
+                else await self._voice(query, hits, on_activity)
+            )
+            content, citations = state["content"], state["citations"]
+            calculations, verification = state["calculations"], state["verification"]
+            tool_count = state["tool_count"]
+            served = state["model"] or self.provider.model
             content, citations, verification = await self._screen_response(
                 content, citations, calculations, verification, principal, request_id
             )
@@ -302,10 +191,12 @@ class RagService:
                 content=content,
                 hits=hits,
                 verification=verification,
-                citation_coverage=citation_coverage(content) if content else None,
+                citation_coverage=citation_coverage(
+                    content, label_names(citation.title for citation in citations)
+                ),
                 tool_calls=tool_count,
-                tool_errors=tool_errors,
-                out_of_scope=refused,
+                tool_errors=state["tool_errors"],
+                out_of_scope=state["refused"],
             )
             if decision.abstained:
                 # Nothing that points at evidence or echoes the rejected draft is emitted;
@@ -331,7 +222,7 @@ class RagService:
                 "retrieval_ms": round(retrieval_ms, 3),
                 "generation_ms": round(generation_ms, 3),
                 "request_id": request_id,
-                "model": self.provider.model,
+                "model": served,
                 "tool_calls": tool_count,
                 "calculation": calculations[-1].model_dump() if calculations else None,
                 "calculations": [calculation.model_dump() for calculation in calculations],
@@ -339,6 +230,92 @@ class RagService:
                 "abstention": decision.model_dump(),
             }
         )
+
+    async def _chat(
+        self,
+        query: QueryRequest,
+        hits: list[Hit],
+        principal: Principal | None,
+        on_activity: ActivityCallback | None,
+    ) -> ChatState:
+        """Run the answer graph, with corrective retrieval in front of it when enabled."""
+        settings = self.settings
+        remaining = time_remaining()
+        context = CragContext(
+            query=query.model_copy(deep=True),
+            principal=principal.model_copy(deep=True) if principal else None,
+            provider=self.provider,
+            retrieve=partial(self.retrieve, on_activity=on_activity),
+            max_tool_rounds=settings.max_tool_rounds,
+            on_activity=on_activity,
+            verifier=self.verifier,
+            external=(
+                ExternalSession(
+                    self.external,
+                    principal.model_copy(deep=True),
+                    self.external.as_of(query.as_of),
+                    self.external.providers(principal),
+                )
+                if self.external is not None and principal is not None
+                else None
+            ),
+            max_repairs=settings.chat_max_repairs,
+            min_step_seconds=settings.chat_min_step_seconds,
+            # Slightly before the request deadline, so that an optional step that runs out of
+            # time ends in an abstention the client still receives.
+            deadline=(
+                None
+                if remaining is None
+                else time.monotonic() + remaining - min(FINISH_SECONDS, remaining * 0.05)
+            ),
+            config=CragConfig(
+                max_retrieval_refinements=settings.crag_max_refinements,
+                min_coverage=settings.crag_min_coverage,
+                abstain_on_insufficient=settings.crag_abstain_on_insufficient,
+            ),
+            grader=ProviderEvidenceGrader(self.provider) if settings.crag_llm_grader else None,
+            gazetteer=self.planner.gazetteer,
+        )
+        _, plan = recall(query)
+        # A plan that retrieves nothing on purpose has no evidence to grade or to correct.
+        if settings.crag_enabled and not (plan is not None and plan.skip_retrieval):
+            return await run_crag(crag_state(query, hits), context)
+        return await run_chat(chat_state(hits), context)
+
+    async def _voice(
+        self, query: QueryRequest, hits: list[Hit], on_activity: ActivityCallback | None
+    ) -> ChatState:
+        """The bounded fast path: one completion, no tools, no repair, no model verifier."""
+        state = chat_state(hits)
+        citations = state["citations"]
+        content = ""
+        if citations:
+            async with activity(on_activity, "generation"):
+                response = await self.provider.complete(
+                    generation_messages(query, citations), tools=None
+                )
+                state["model"] = response.get("model") or self.provider.model
+                calls = response.get("tool_calls") or []
+                if not isinstance(calls, list):
+                    raise ValueError("Provider returned invalid tool calls")
+                if response.get("truncated"):
+                    logger.warning("truncated_answer", profile="voice")
+                elif not calls:
+                    content = read_answer(response.get("content"), citations)
+        async with activity(on_activity, "validation"):
+            content, citations = validate_citations(content, citations)
+            state["verification"] = self.verifier.check(
+                content, citations, [], question=query.question
+            )
+        _, plan = recall(query)
+        state["refused"] = bool(
+            plan is not None
+            and plan.decision.route == "refuse_out_of_scope"
+            and plan.skip_retrieval
+            and not hits
+        )
+        state["content"], state["citations"] = content, citations
+        return state
 
     async def _screen_response(
         self,
