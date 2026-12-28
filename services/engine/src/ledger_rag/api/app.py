@@ -10,7 +10,6 @@ import structlog
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from pydantic import ValidationError
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
@@ -60,6 +59,7 @@ from ledger_rag.security.boundary import (
     make_redactor,
     record_failure,
     record_pii,
+    screen_document,
     screen_evidence,
     screen_query,
     screens_responses,
@@ -515,41 +515,25 @@ def create_app(
         pii = state.pii
         if pii is None or pii.policy.mode is PiiMode.OFF:
             return documents
-        screens = [
-            (pii.process(doc.title), pii.process(doc.text), pii.process(doc.source))
-            for doc in documents
-        ]
         totals: dict[str, int] = {}
         flagged: list[str] = []
-        blocked = False
-        for doc, results in zip(documents, screens, strict=True):
-            if not any(result.total for result in results):
-                continue
-            flagged.append(doc.id)
-            for result in results:
-                blocked = blocked or result.blocked
-                for kind, count in result.counts.items():
-                    totals[kind] = totals.get(kind, 0) + count
+        redacted: list[Document] = []
+        blocked = oversized = False
+        for doc in documents:
+            screened_doc, counts, refused = screen_document(pii, doc)
+            if counts or refused:
+                flagged.append(doc.id)
+            for kind, count in counts.items():
+                totals[kind] = totals.get(kind, 0) + count
+            blocked = blocked or refused
+            if screened_doc is None:
+                oversized = True
+            else:
+                redacted.append(screened_doc)
         if not flagged:
             return documents
-        redacted: list[Document] = []
-        if not blocked:
-            try:
-                redacted = [
-                    Document.model_validate(
-                        {
-                            **doc.model_dump(),
-                            "title": title.text,
-                            "text": text.text,
-                            "source": source.text,
-                        }
-                    )
-                    if title.total or text.total or source.total
-                    else doc
-                    for doc, (title, text, source) in zip(documents, screens, strict=True)
-                ]
-            except ValidationError:
-                redacted = []
+        if blocked or oversized:
+            redacted = []
         await record_pii(
             state.audit,
             pii,

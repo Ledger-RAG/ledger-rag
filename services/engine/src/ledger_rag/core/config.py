@@ -448,9 +448,9 @@ class Settings(BaseSettings):
             raise ValueError("LEDGER_LLM_EXTRA_BODY is limited to 4 KiB of JSON")
         return value
 
-    @field_validator("planner_gazetteer_path", mode="before")
+    @field_validator("planner_gazetteer_path", "seed_path", mode="before")
     @classmethod
-    def empty_gazetteer_path(cls, value: object) -> object:
+    def empty_path(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value
 
     @model_validator(mode="after")

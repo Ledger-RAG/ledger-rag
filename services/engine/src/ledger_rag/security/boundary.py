@@ -27,6 +27,7 @@ from ledger_rag.core.models import (
     Answer,
     Calculation,
     Citation,
+    Document,
     Evidence,
     Principal,
     QueryRequest,
@@ -43,7 +44,7 @@ from ledger_rag.security.auth import Authenticator
 from ledger_rag.security.pii import PiiKind, PiiMode, PiiPolicy, PiiRedactor, PiiResult
 
 Boundary = Literal["query", "ingest", "response"]
-Channel = Literal["rest", "stream", "mcp", "voice"]
+Channel = Literal["rest", "stream", "mcp", "voice", "cli"]
 _REQUEST_ID = re.compile(r"^[0-9a-fA-F][0-9a-fA-F\-]{7,63}$")
 BLOCKED_DETAIL = "Request blocked by PII policy"
 OVERSIZED_DETAIL = "Redacted request exceeds size limits"
@@ -258,6 +259,36 @@ async def authenticate_audited(
                 audit, gate, AuditEventType.AUTH_FAILURE, outcome=code, request_id=request_id
             )
         raise
+
+
+def screen_document(
+    pii: PiiRedactor, document: Document
+) -> tuple[Document | None, dict[str, int], bool]:
+    """Redact title, text and source before chunking and embedding.
+
+    Returns ``(document, counts, blocked)``. The document is None when the policy blocks it
+    or when placeholders outgrow a field bound: it is never silently truncated.
+    """
+    results = [pii.process(value) for value in (document.title, document.text, document.source)]
+    counts: dict[str, int] = {}
+    for result in results:
+        for kind, count in result.counts.items():
+            counts[kind] = counts.get(kind, 0) + count
+    if any(result.blocked for result in results):
+        return None, counts, True
+    if not any(result.total for result in results):
+        return document, counts, False
+    title, text, source = (result.text for result in results)
+    try:
+        return (
+            Document.model_validate(
+                {**document.model_dump(), "title": title, "text": text, "source": source}
+            ),
+            counts,
+            False,
+        )
+    except ValidationError:
+        return None, counts, False
 
 
 async def record_pii(

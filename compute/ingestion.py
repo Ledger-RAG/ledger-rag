@@ -236,6 +236,11 @@ async def build_corpus(
     from ledger_rag.retrieval import qdrant
 
     corpus = CorpusSpec.model_validate(spec_data)
+    if corpus.embedding.runtime:
+        raise ValueError(
+            "This job serves the model with TEI; build a spec that declares `runtime` with "
+            "`python -m ledger_rag.corpus build` against that server"
+        )
     url = os.environ["LEDGER_QDRANT_URL"]
     key = os.environ["LEDGER_QDRANT_API_KEY"]
     if urlsplit(url).scheme != "https" or not key.strip():

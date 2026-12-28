@@ -1,6 +1,8 @@
 import math
 import re
 from collections import Counter
+from collections.abc import Sequence
+from typing import Any
 
 from ledger_rag.core.config import Settings
 from ledger_rag.core.contracts import Retriever
@@ -53,6 +55,32 @@ class MemoryRetriever:
         for key in doomed:
             del self.chunks[key]
         return len(doomed)
+
+    async def document_heads(
+        self, tenant_id: str, groups: Sequence[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """See ``QdrantRetriever.document_heads``."""
+        heads: dict[str, dict[str, Any]] = {}
+        for chunk in self.chunks.values():
+            if chunk.tenant_id == tenant_id and (
+                groups is None
+                or not chunk.allowed_groups
+                or set(chunk.allowed_groups) & set(groups)
+            ):
+                heads.setdefault(
+                    chunk.document_id,
+                    chunk.model_dump(
+                        mode="json",
+                        include={
+                            "document_id",
+                            "title",
+                            "published_at",
+                            "allowed_groups",
+                            "metadata",
+                        },
+                    ),
+                )
+        return list(heads.values())
 
     async def search(self, query: QueryRequest, principal: Principal) -> list[Hit]:
         corpus = [chunk for chunk in self.chunks.values() if authorized(chunk, principal, query)]

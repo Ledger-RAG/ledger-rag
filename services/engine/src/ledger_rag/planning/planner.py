@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 import structlog
 
 from ledger_rag.core.config import Settings
-from ledger_rag.core.contracts import Provider
+from ledger_rag.core.contracts import Provider, Retriever
 from ledger_rag.core.models import (
     MAX_PLAN_ENTITIES,
     MAX_PLAN_ENTITY_CHARS,
@@ -22,6 +22,7 @@ from ledger_rag.core.models import (
     QueryRequest,
 )
 from ledger_rag.planning.analysis import Gazetteer, QueryAnalysis, analyze
+from ledger_rag.planning.catalog import CorpusCompanies
 from ledger_rag.planning.decisions import (
     Decision,
     DecisionEngine,
@@ -138,6 +139,7 @@ class Planner:
         engine: DecisionEngine | None = None,
         provider: Provider | None = None,
         gazetteer: Gazetteer | None = None,
+        corpus: CorpusCompanies | None = None,
     ) -> None:
         self.settings = settings
         self.engine = engine or HeuristicDecisionEngine()
@@ -145,9 +147,21 @@ class Planner:
         # None selects deterministic rewriting/decomposition only.
         self.provider = provider
         self.gazetteer = gazetteer or Gazetteer()
+        # Companies of the indexed documents, when no gazetteer file is configured.
+        self.corpus = corpus
 
-    def _gazetteer(self, principal: Principal | None) -> Gazetteer:
-        return self.gazetteer.with_principal(principal, self.settings.planner_company_group_prefix)
+    async def corpus_gazetteer(
+        self, principal: Principal | None, *, voice: bool = False
+    ) -> Gazetteer:
+        """Company names from what ``principal`` may read, else the configured gazetteer."""
+        if self.corpus is None or principal is None:
+            return self.gazetteer
+        return await self.corpus.gazetteer(principal, wait_seconds=0.05 if voice else 1.0)
+
+    def _gazetteer(self, principal: Principal | None, base: Gazetteer | None = None) -> Gazetteer:
+        return (base or self.gazetteer).with_principal(
+            principal, self.settings.planner_company_group_prefix
+        )
 
     def _routing(self, query: QueryRequest, gazetteer: Gazetteer) -> QueryAnalysis:
         """Current-question analysis plus entities carried from history (never raw text)."""
@@ -190,10 +204,16 @@ class Planner:
             elapsed_ms=(time.perf_counter() - start) * 1000,
         )
 
-    def deterministic(self, query: QueryRequest, principal: Principal | None = None) -> QueryPlan:
+    def deterministic(
+        self,
+        query: QueryRequest,
+        principal: Principal | None = None,
+        *,
+        corpus: Gazetteer | None = None,
+    ) -> QueryPlan:
         """Offline plan with no network or model calls (voice fast path, graph fallback)."""
         start = time.perf_counter()
-        gazetteer = self._gazetteer(principal)
+        gazetteer = self._gazetteer(principal, corpus)
         analysis = analyze(query.question, gazetteer)
         question = query.question
         method: RewriteMethod = "none"
@@ -216,9 +236,10 @@ class Planner:
 
     async def plan(self, query: QueryRequest, principal: Principal | None = None) -> QueryPlan:
         start = time.perf_counter()
-        gazetteer = self._gazetteer(principal)
         voice = query.profile == Profile.VOICE
-        base = self.deterministic(query, principal)
+        corpus = await self.corpus_gazetteer(principal, voice=voice)
+        gazetteer = self._gazetteer(principal, corpus)
+        base = self.deterministic(query, principal, corpus=corpus)
         provider = None if voice else self.provider
         initial = analyze(query.question, gazetteer)
         # Routing sees only the current question plus structured carried entities; the
@@ -289,7 +310,8 @@ class Planner:
         def score(hit: Hit) -> int:
             chunk = hit.chunk
             company = any(
-                chunk.document_id.startswith(f"{c}/")
+                chunk.metadata.get("company") == c
+                or chunk.document_id.startswith(f"{c}/")
                 or chunk.title.startswith(f"{c} ")
                 or f"{prefix}{c}" in chunk.allowed_groups
                 for c in companies
@@ -301,10 +323,14 @@ class Planner:
         return sorted(hits, key=lambda hit: -score(hit))
 
     async def close(self) -> None:
+        if self.corpus is not None:
+            await self.corpus.close()
         await self.engine.close()
 
 
-def make_planner(settings: Settings, provider: Provider | None) -> Planner:
+def make_planner(
+    settings: Settings, provider: Provider | None, retriever: Retriever | None = None
+) -> Planner:
     engine: DecisionEngine
     if settings.decision_backend == "laya" and settings.decision_api_key is not None:
         engine = LayaDecisionEngine(
@@ -326,4 +352,7 @@ def make_planner(settings: Settings, provider: Provider | None) -> Planner:
         if settings.planner_rewrite_mode == "llm" and settings.provider != "extractive"
         else None
     )
-    return Planner(settings, engine=engine, provider=llm, gazetteer=gazetteer)
+    corpus = None
+    if retriever is not None and not settings.planner_gazetteer_path:
+        corpus = CorpusCompanies.from_retriever(retriever)
+    return Planner(settings, engine=engine, provider=llm, gazetteer=gazetteer, corpus=corpus)

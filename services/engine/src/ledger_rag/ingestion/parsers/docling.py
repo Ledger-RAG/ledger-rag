@@ -2,7 +2,7 @@
 
 Docling pulls in PyTorch and downloads layout/table-structure model weights, so it is
 never imported at module load: ``DoclingParser`` imports it on first use and raises
-``ParserUnavailableError`` (install the ``docling`` package) when absent. There is no
+``ParserUnavailableError`` (install the ``docling`` extra) when absent. There is no
 fallback to a lesser parser for formats only Docling can read.
 """
 
@@ -119,7 +119,7 @@ def convert(
 
 
 class DoclingParser:
-    """Layout-aware parsing through IBM Docling (lazy import; needs the ``docling`` package)."""
+    """Layout-aware parsing through IBM Docling (lazy import; needs the ``docling`` extra)."""
 
     name = "docling"
     formats = frozenset({"pdf", "docx", "pptx", "xlsx"})
@@ -144,8 +144,9 @@ class DoclingParser:
                 module = importlib.import_module("docling.document_converter")
             except ImportError:
                 raise ParserUnavailableError(
-                    "Docling is not installed; install it with `uv pip install docling` "
-                    "to parse PDF/DOCX/PPTX/XLSX"
+                    "Docling is not installed; parsing PDF/DOCX/PPTX/XLSX needs the 'docling' "
+                    "extra (`uv sync --package ledger-rag --extra docling` or "
+                    "`pip install 'ledger-rag[docling]'`)"
                 ) from None
             self._converter = module.DocumentConverter()
         return self._converter

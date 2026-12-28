@@ -2,10 +2,10 @@
 
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from ledger_rag.core.models import Chunk, Document, Principal
 
@@ -122,6 +122,11 @@ _OPERATIONS: tuple[tuple[Operation, re.Pattern[str]], ...] = (
 )
 
 
+def _words(text: str) -> str:
+    """The form in which names and questions are compared."""
+    return " ".join(word.rstrip(".") for word in re.findall(r"[a-z0-9&.-]+", text.lower()))
+
+
 class Gazetteer:
     """Company aliases (lowercase surface form -> ticker) built from corpus metadata."""
 
@@ -135,10 +140,21 @@ class Gazetteer:
             return
         self.tickers.add(ticker)
         for alias in aliases:
-            alias = " ".join(alias.lower().split())
-            # Short aliases are matched only as uppercase tickers to avoid common words.
-            if 4 <= len(alias) <= 100:
-                self.aliases[alias] = ticker
+            self._alias(alias, ticker)
+
+    def add_name(self, name: str) -> None:
+        """A company as its documents declare it: a ticker, or a full name."""
+        name = " ".join(name.split())
+        if _TICKER.match(name):
+            self.add(name)
+        else:
+            self._alias(name, name)
+
+    def _alias(self, alias: str, company: str) -> None:
+        alias = _words(alias)
+        # Short aliases are matched only as uppercase tickers to avoid common words.
+        if 4 <= len(alias) <= 100:
+            self.aliases[alias] = company
 
     @classmethod
     def from_file(cls, path: Path) -> "Gazetteer":
@@ -159,16 +175,30 @@ class Gazetteer:
         gazetteer = cls()
         for item in items:
             identifier = item.id if isinstance(item, Document) else item.document_id
-            match = _DOCUMENT_ID.match(identifier) or _TITLE.match(item.title)
-            if match:
-                gazetteer.add(match.group(1))
+            gazetteer._add_identity(identifier, item.title)
         return gazetteer
+
+    @classmethod
+    def from_index(cls, heads: Iterable[Mapping[str, Any]]) -> "Gazetteer":
+        """From stored document metadata (``Retriever.document_heads``)."""
+        gazetteer = cls()
+        for head in heads:
+            gazetteer._add_identity(str(head.get("document_id")), str(head.get("title")))
+            metadata = head.get("metadata")
+            if isinstance(metadata, Mapping) and isinstance(metadata.get("company"), str):
+                gazetteer.add_name(metadata["company"])
+        return gazetteer
+
+    def _add_identity(self, identifier: str, title: str) -> None:
+        match = _DOCUMENT_ID.match(identifier) or _TITLE.match(title)
+        if match:
+            self.add(match.group(1))
 
     def to_dict(self) -> dict[str, list[str]]:
         """``{"TICKER": [aliases]}``, the format read by :meth:`from_file`; sorted, stable."""
         result: dict[str, list[str]] = {ticker: [] for ticker in sorted(self.tickers)}
         for alias, ticker in sorted(self.aliases.items()):
-            result[ticker].append(alias)
+            result.setdefault(ticker, []).append(alias)
         return result
 
     def with_principal(self, principal: Principal | None, prefix: str) -> "Gazetteer":
@@ -194,7 +224,7 @@ class Gazetteer:
             if len(token) >= 2 and token in self.tickers and token not in found:
                 found.append(token)
         if self.aliases:
-            lowered = " " + " ".join(re.findall(r"[a-z0-9&.-]+", text.lower())) + " "
+            lowered = f" {_words(text)} "
             for alias, ticker in self.aliases.items():
                 if f" {alias} " in lowered and ticker not in found:
                     found.append(ticker)

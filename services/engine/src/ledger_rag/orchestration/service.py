@@ -76,7 +76,7 @@ class RagService:
             settings, groundedness or make_groundedness_verifier(settings)
         )
         self.abstention = AbstentionPolicy.from_settings(settings)
-        self.planner = planner or make_planner(settings, provider)
+        self.planner = planner or make_planner(settings, provider, retriever)
         self.external = ExternalData.from_settings(settings)
         self.pii = pii
         self.audit = audit
@@ -274,7 +274,11 @@ class RagService:
                 abstain_on_insufficient=settings.crag_abstain_on_insufficient,
             ),
             grader=ProviderEvidenceGrader(self.provider) if settings.crag_llm_grader else None,
-            gazetteer=self.planner.gazetteer,
+            gazetteer=(
+                await self.planner.corpus_gazetteer(principal)
+                if settings.planner_enabled and settings.crag_enabled
+                else self.planner.gazetteer
+            ),
         )
         _, plan = recall(query)
         # A plan that retrieves nothing on purpose has no evidence to grade or to correct.

@@ -80,15 +80,30 @@ class ProcessingSpec(_Strict):
 
 
 class EmbeddingSpec(_Strict):
-    model: str = Field(pattern=r"^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$", max_length=180)
-    revision: str = Field(pattern=r"^[a-f0-9]{40}$")
+    model: str = Field(pattern=r"^[a-zA-Z0-9._:/-]+$", max_length=180)
+    # Immutable Hugging Face commit; a server other than the pinned job may have none.
+    revision: str = Field(default="", pattern=r"^([a-f0-9]{40})?$")
+    # What serves the model, as declared by the operator (e.g. "vllm-0.9", "ollama").
+    # Empty means the TEI float16 job, which needs a pinned Hugging Face revision.
+    runtime: str = Field(default="", max_length=32, pattern=r"^[a-zA-Z0-9._+-]*$")
     dimensions: int = Field(ge=32, le=8192)
     quantization: Quantization = "none"
 
+    @model_validator(mode="after")
+    def identified(self) -> "EmbeddingSpec":
+        if not self.runtime and (not self.revision or self.model.count("/") != 1):
+            raise ValueError(
+                "An embedding needs either a Hugging Face `model` (org/name) with its "
+                "`revision`, or the `runtime` that serves it"
+            )
+        return self
+
     @property
     def space_id(self) -> str:
-        """Same identity the TEI ingestion job records for its float16 runtime."""
-        return f"tei-1.8-float16:{self.model}@{self.revision}"
+        """Without a runtime, the identity the TEI ingestion job records."""
+        runtime = self.runtime or "tei-1.8-float16"
+        pin = f"@{self.revision}" if self.revision else ""
+        return f"{runtime}:{self.model}{pin}"
 
 
 class IndexSpec(_Strict):

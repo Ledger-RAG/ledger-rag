@@ -18,6 +18,13 @@ dependencies = [
   "mcp>=2.3,<3",
 ]
 
+[project.scripts]
+ledger = "ledger_rag.cli:main"
+
+[project.optional-dependencies]
+# PDF, DOCX, XLSX and PPTX parsing. Pulls in PyTorch, so it is not in the default image.
+docling = ["docling>=2.150,<3"]
+
 [dependency-groups]
 # Embedding fine-tuning (ledger_rag.training); installed only in the Modal training image.
 train = [

@@ -154,6 +154,7 @@ PENDING_KEY = "pending_write"
 WRITE_KEY = "write_id"
 # What tells whether a stored document was changed.
 STATE_KEYS = ["allowed_groups", PENDING_KEY, WRITE_KEY]
+HEAD_KEYS = ["document_id", "title", "published_at", "allowed_groups", "metadata"]
 PUBLISHED = models.IsEmptyCondition(is_empty=models.PayloadField(key=PENDING_KEY))
 PAYLOAD_INDEXES: dict[str, models.PayloadSchemaType | models.KeywordIndexParams] = {
     "tenant_id": ann.tenant_index_schema(),
@@ -164,6 +165,8 @@ PAYLOAD_INDEXES: dict[str, models.PayloadSchemaType | models.KeywordIndexParams]
 }
 # How long one idempotent write operation is repeated while Qdrant is unavailable.
 WRITE_RETRY_SECONDS = 30.0
+# Chunks ``document_heads`` reads at most; beyond it the result is partial and logged.
+MAX_SCANNED_CHUNKS = 200_000
 # Corpus build status and lineage (ledger_rag.corpus), kept beside the index it describes.
 BUILD_RECORD_KEY = "ledger_build"
 # ``chunk_index`` reports this single group for a document whose chunks disagree on
@@ -190,6 +193,15 @@ def _sparse(text: str, *, document: bool) -> models.SparseVector:
 
 # Text formula each chunk profile embeds; v1 keeps its original identity value.
 CHUNK_TEXT = {"v1": "title-header-v1", "v2": "contextual-v2", "v3": "contextual-v3"}
+
+
+def same_model(served: str, configured: str) -> bool:
+    """Whether two spellings name one model: only the last path component counts."""
+
+    def short(name: str) -> str:
+        return name.rstrip("/").rpartition("/")[2].lower()
+
+    return short(served) == short(configured)
 
 
 def _log_id(document: DocumentKey) -> str:
@@ -646,6 +658,10 @@ class QdrantRetriever:
             vectors.extend(await self._embed_batch(texts[start : start + size]))
         return vectors
 
+    async def probe_embeddings(self) -> int:
+        """Embed a fixed word through the configured endpoint; the vector size."""
+        return len((await self._embed(["ledger"]))[0])
+
     async def _embed_batch(self, texts: list[str]) -> list[list[float]]:
         """Vectors of exactly the configured size.
 
@@ -755,10 +771,7 @@ class QdrantRetriever:
         if not isinstance(served, str):
             raise ValueError("the model name is not a string")
 
-        def short(name: str) -> str:
-            return name.rstrip("/").rpartition("/")[2].lower()
-
-        if short(served) != short(configured):
+        if not same_model(served, configured):
             if not self._settings.embedding_space_id:
                 raise RetrievalError(
                     f"Embedding server serves model {served[:200]!r} but LEDGER_EMBEDDING_MODEL "
@@ -841,6 +854,40 @@ class QdrantRetriever:
                 for document in disagreeing:
                     acls[document] = [INCONSISTENT_ACL]
                 return index, acls
+
+    async def document_heads(
+        self, tenant_id: str, groups: Sequence[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """One published chunk's metadata per document of a tenant, without its text.
+
+        ``groups`` restricts the result to what a member of them may read; ``None`` is for
+        the operator who writes the index.
+        """
+        selector = models.Filter(must=[*self._access(tenant_id, groups), PUBLISHED])
+        heads: dict[str, dict[str, Any]] = {}
+        offset: Any = None
+        scanned = 0
+        while True:
+            with self._qdrant_errors():
+                points, offset = await self._client.scroll(
+                    self._collection,
+                    scroll_filter=selector,
+                    limit=1000,
+                    offset=offset,
+                    with_payload=HEAD_KEYS,
+                    with_vectors=False,
+                )
+            for point in points:
+                payload = point.payload or {}
+                if isinstance(document := payload.get("document_id"), str):
+                    heads.setdefault(document, payload)
+            scanned += len(points)
+            if offset is None:
+                break
+            if scanned >= MAX_SCANNED_CHUNKS:
+                logger.warning("document_heads_truncated", documents=len(heads))
+                break
+        return list(heads.values())
 
     async def read_dense(
         self, source: str, chunk_ids: Sequence[str], tenant_id: str
@@ -1230,24 +1277,27 @@ class QdrantRetriever:
     # --- Search -------------------------------------------------------------------------
 
     @staticmethod
-    def _filter(query: QueryRequest, principal: Principal) -> models.Filter:
+    def _access(tenant_id: str, groups: Sequence[str] | None) -> list[models.Condition]:
+        """Tenant isolation and, unless ``groups`` is None, the document ACL."""
+        must: list[models.Condition] = [
+            models.FieldCondition(key="tenant_id", match=models.MatchValue(value=tenant_id))
+        ]
+        if groups is None:
+            return must
         # ``is_empty`` is answered by the index. The equivalent ``values_count`` reads the payload
         # of every point from disk, so a narrow search gets slower as the collection grows.
         acl: list[models.Condition] = [
             models.IsEmptyCondition(is_empty=models.PayloadField(key="allowed_groups"))
         ]
-        if principal.groups:
+        if groups:
             acl.append(
-                models.FieldCondition(
-                    key="allowed_groups", match=models.MatchAny(any=principal.groups)
-                )
+                models.FieldCondition(key="allowed_groups", match=models.MatchAny(any=list(groups)))
             )
-        must: list[models.Condition] = [
-            models.FieldCondition(
-                key="tenant_id", match=models.MatchValue(value=principal.tenant_id)
-            ),
-            models.Filter(should=acl),
-        ]
+        return [*must, models.Filter(should=acl)]
+
+    @staticmethod
+    def _filter(query: QueryRequest, principal: Principal) -> models.Filter:
+        must = QdrantRetriever._access(principal.tenant_id, principal.groups)
         if query.as_of:
             must.append(
                 models.FieldCondition(

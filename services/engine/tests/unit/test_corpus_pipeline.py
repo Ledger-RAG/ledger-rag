@@ -15,7 +15,7 @@ from ledger_rag.core.models import Document
 from ledger_rag.corpus import cli
 from ledger_rag.corpus.index import IndexRegistry, PromotionError
 from ledger_rag.corpus.pipeline import BuildRejected, build, plan, store_settings
-from ledger_rag.corpus.spec import CorpusSpec, load_spec
+from ledger_rag.corpus.spec import CorpusSpec, EmbeddingSpec, load_spec
 from ledger_rag.corpus.validate import validate_readback
 from ledger_rag.retrieval.qdrant import QdrantRetriever
 
@@ -255,3 +255,13 @@ def test_cli_plan_reports_gates_without_network(tmp_path: Path, capsys: Any) -> 
     assert cli.main(["plan", str(spec_file), "--data-root", str(tmp_path)]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["documents"] == 2 and result["passed"] is True
+
+
+def test_a_server_without_a_commit_pin_records_the_declared_runtime() -> None:
+    declared = EmbeddingSpec(model="nomic-embed-text:latest", runtime="ollama", dimensions=768)
+    assert declared.space_id == "ollama:nomic-embed-text:latest"
+    pinned = EmbeddingSpec(model=MODEL, revision="a" * 40, dimensions=DIMS)
+    assert pinned.space_id == f"tei-1.8-float16:{MODEL}@{'a' * 40}"  # existing indexes
+    for incomplete in ({"model": MODEL}, {"model": "bare-name", "revision": "a" * 40}):
+        with pytest.raises(ValueError, match="runtime"):
+            EmbeddingSpec(**incomplete, dimensions=DIMS)
