@@ -108,14 +108,14 @@ def calculation(result: str, **unit: str) -> Calculation:
 
 def test_structured_results_are_read_in_their_unit() -> None:
     money = figures.read_calculation(
-        calculation("533000000", kind="currency", scale="million", display="amount")
+        calculation("533000000", kind="currency", scale="million", display="amount"), ""
     )
     assert (money.value, money.scale) == (533, "million")
-    change = figures.read_calculation(calculation("12.6", kind="percent", display="percent"))
+    change = figures.read_calculation(calculation("12.6", kind="percent", display="percent"), "")
     assert (change.value, change.percent) == (12.6, True)
-    share = figures.read_calculation(calculation("0.126", kind="ratio", display="percent"))
+    share = figures.read_calculation(calculation("0.126", kind="ratio", display="percent"), "")
     assert share.value == pytest.approx(12.6) and share.percent
-    flag = figures.read_calculation(calculation("yes", kind="unitless", display="boolean"))
+    flag = figures.read_calculation(calculation("yes", kind="unitless", display="boolean"), "")
     assert flag.word == "yes"
 
 
@@ -158,3 +158,25 @@ def test_a_perfect_answer_is_correct_in_both_answer_forms(gold: figures.Gold) ->
 )
 def test_number_match_follows_t2_ragbench(value: float | None, gold: float, matches: bool) -> None:
     assert figures.number_match(value, gold) is matches
+
+
+@pytest.mark.parametrize("answer", ["ANSWER: 24% decrease", "Revenue decreased by 24% [C1]."])
+def test_a_fall_in_words_is_the_negative_figure_in_every_arm(answer: str) -> None:
+    figure, _ = figures.read_text(answer, "What was the percentage change in revenue?")
+    fell = figures.Gold(-24, percent=True, raw=-0.24)
+    rose = figures.Gold(24, percent=True, raw=0.24)
+    assert figures.scores(figure, fell)["tolerant"] == 1
+    assert figures.scores(figure, fell)["official"] == 1
+    assert figures.scores(figure, rose)["tolerant"] == 0
+
+
+def test_the_size_of_a_decrease_may_be_stated_without_its_sign() -> None:
+    question = "What was the percentage decrease in revenue?"
+    plain, _ = figures.read_text("ANSWER: 24%", question)
+    fall = calculation("-24", kind="percent", display="percent")
+    computed = figures.read_calculation(fall, question)
+    for gold in (
+        figures.Gold(-24, percent=True, raw=-0.24),
+        figures.Gold(24, percent=True, raw=0.24),
+    ):
+        assert figures.tolerant(plain, gold) and figures.tolerant(computed, gold)

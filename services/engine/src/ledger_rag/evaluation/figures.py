@@ -5,8 +5,9 @@ One reader and one set of comparisons for every arm of a comparison:
 - A figure comes from the shipped ``Answer.calculation`` when there is one, otherwise from
   the text: the last ``ANSWER:`` line if there is one, else the whole answer. The text reader
   is strict: several different figures, after setting aside years and figures the question
-  already states, are no figure at all.
-- ``tolerant`` (ours): within 1% (years exactly). Scale words count when the gold states a
+  already states, are no figure at all. "Decreased by 24%" is read as -24%.
+- ``tolerant`` (ours): within 1% (years exactly). A question about a decrease accepts its
+  size with or without the minus sign. Scale words count when the gold states a
   scale, so 5 million is not 5 billion; a gold without a stated scale also accepts the number
   as written. A percentage gold accepts "12.6%", "12.6" or the ratio 0.126.
 - ``official``, ``pot`` and ``lenient``: the vendored FinQA comparisons on the number as
@@ -20,13 +21,14 @@ gives the highest score each metric can reach on a set of questions.
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 from ledger_rag.core.models import Calculation
 from ledger_rag.evaluation.official import finqa as official
 from ledger_rag.evaluation.scoring import normalize_text, parse_structured
 from ledger_rag.generation.citations import MARKER
+from ledger_rag.generation.polarity import polarity
 from ledger_rag.generation.program import NumberMention, extract_numbers
 from ledger_rag.generation.scale import MULTIPLIERS, ScaleWord, annotate
 
@@ -48,6 +50,8 @@ class Figure:
     percent: bool = False
     word: str | None = None  # "yes" or "no"
     text: str = ""  # Normalized answer, for text golds.
+    either_sign: bool = False
+    """The question asks how large a fall was, which people state with and without a minus."""
 
 
 @dataclass(frozen=True)
@@ -140,6 +144,17 @@ def gold_from(
     return Gold(number, scale, raw=number)  # type: ignore[arg-type]
 
 
+# A question for the size of a fall: "24%" and "-24%" are both right answers to it.
+_ASKS_FOR_FALL = re.compile(
+    r"\b(?:decrease|decline|reduction|drop|fall|fell|loss|lower|shrink|shrank)[a-z]*\b", re.I
+)
+
+
+def _signed(value: float, segment: str, mention: NumberMention) -> float:
+    """``decreased by 24%`` states -24%, exactly as the calculation behind it does."""
+    return -value if value > 0 and polarity(segment, mention) < 0 else value
+
+
 def read_text(answer: str, question: str) -> tuple[Figure, str]:
     """The figure of an answer's text, and where it was read: ``answer_line`` or ``text``."""
     line = parse_structured(answer).raw
@@ -158,18 +173,23 @@ def read_text(answer: str, question: str) -> tuple[Figure, str]:
     bps = mention.unit == "bps"
     return (
         Figure(
-            float(mention.value) / (100 if bps else 1),
+            _signed(float(mention.value) / (100 if bps else 1), segment, mention),
             mention.scale_word,  # type: ignore[arg-type]
             bps or mention.unit in _PERCENT_UNITS,
             figure.word,
             figure.text,
+            bool(_ASKS_FOR_FALL.search(question)),
         ),
         source,
     )
 
 
-def read_calculation(calculation: Calculation) -> Figure:
+def read_calculation(calculation: Calculation, question: str) -> Figure:
     """The structured result: base units, shown in the unit's scale."""
+    return replace(_result(calculation), either_sign=bool(_ASKS_FOR_FALL.search(question)))
+
+
+def _result(calculation: Calculation) -> Figure:
     result = calculation.result.strip()
     unit = calculation.unit
     word = {"yes": "yes", "true": "yes", "no": "no", "false": "no"}.get(result.lower())
@@ -212,6 +232,8 @@ def tolerant(figure: Figure, gold: Gold) -> bool:
         readings.append((value, target * stated))
     elif written:
         readings.append((value * written, target))
+    if figure.either_sign:
+        readings += [(-first, second) for first, second in readings]
     plain = not (gold.scale or gold.percent or figure.scale or figure.percent)
     year = plain and target.is_integer() and 1900 <= target <= 2100
     return any(_close(first, second, exact=year) for first, second in readings)
