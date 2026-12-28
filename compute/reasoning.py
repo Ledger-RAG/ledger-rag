@@ -142,12 +142,12 @@ vllm_volume = modal.Volume.from_name("ledger-llm-vllm-cache", create_if_missing=
 data_volume = modal.Volume.from_name("ledger-data", create_if_missing=True)
 
 
-def _wait_ready(process: subprocess.Popen[bytes], deadline: float) -> None:
+def _wait_ready(process: subprocess.Popen[bytes], deadline: float, port: int = PORT) -> None:
     while time.time() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"vLLM exited during startup with code {process.returncode}")
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=5) as reply:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as reply:
                 if reply.status == 200:
                     return
         except (urllib.error.URLError, OSError):

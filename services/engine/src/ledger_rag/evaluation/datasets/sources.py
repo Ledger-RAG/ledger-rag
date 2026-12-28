@@ -32,6 +32,45 @@ _FINQA_SHA256 = {
 _CONVFINQA_COMMIT = "cf3eed2d5984960bf06bb8145bcea5e80b0222a6"
 _TATQA_COMMIT = "870accc41953dcde885aabeb963d94aabdc0fbc3"
 _FINANCEBENCH_REVISION = "e04404e3a97f69f79c14d42f24981a1c9c3bcd18"
+_T2_REVISION = "adf7fe1541ac37351ce1142544d8e3b43010ed92"
+# (local name, path in the dataset repository, SHA-256). ConvFinQA ships as one file.
+_T2_FILES = (
+    (
+        "finqa-train.jsonl",
+        "data/FinQA/train/metadata.jsonl",
+        "5fcaf279e4e9cc93708e7f775d06f3f20d1bc142d2bb5b98545846eb84ede4e8",
+    ),
+    (
+        "finqa-dev.jsonl",
+        "data/FinQA/dev/metadata.jsonl",
+        "24048e3250d4178c7fb433aea21439dca23f62abbcbd00d415d9798902a544a5",
+    ),
+    (
+        "finqa-test.jsonl",
+        "data/FinQA/test/metadata.jsonl",
+        "c2a7e3e35369836b64d1c521520189317e63b4ccf63c2e176736aff28a7aa95f",
+    ),
+    (
+        "convfinqa-turn_0.jsonl",
+        "data/ConvFinQA/turn_0.jsonl",
+        "31dc9aa01a24eb27d082445c08c976580239311a305be6542b23059763cd9206",
+    ),
+    (
+        "tatdqa-train.jsonl",
+        "data/TAT-DQA/train/metadata.jsonl",
+        "2ea02e3a7ae0961abe02fbeaad7344e611ac2ca312b1d4e9ff45a3e37814b167",
+    ),
+    (
+        "tatdqa-dev.jsonl",
+        "data/TAT-DQA/dev/metadata.jsonl",
+        "ee53ad7b17a423be629394f23f60875c376c7343ed3660cd7ebf7483bdfb0f0b",
+    ),
+    (
+        "tatdqa-test.jsonl",
+        "data/TAT-DQA/test/metadata.jsonl",
+        "eb5e253778c8505b61b0718b1b474fadbf06edb150f98771d75ab688278e115b",
+    ),
+)
 
 SOURCES: dict[str, Source] = {
     # Consumed raw by ledger_rag.evaluation.benchmarks.finqa (no normalization step).
@@ -108,6 +147,26 @@ SOURCES: dict[str, Source] = {
                 f"{_FINANCEBENCH_REVISION}/financebench_merged.jsonl",
                 "7a1c81789e0fd2f1c37057a7ec0097756d726b05e7228e68e57db8e18c54fd0b",
             ),
+        ),
+    ),
+    # Context-independent questions over FinQA, ConvFinQA and TAT-DQA pages (Strich et al.,
+    # EACL 2026), consumed raw by ledger_rag.evaluation.datasets.t2ragbench.
+    "t2-ragbench": Source(
+        name="T2-RAGBench",
+        homepage="https://huggingface.co/datasets/G4KMU/t2-ragbench",
+        revision=_T2_REVISION,
+        license="CC-BY-4.0",
+        license_evidence=(
+            f"https://huggingface.co/datasets/G4KMU/t2-ragbench/blob/{_T2_REVISION}/README.md"
+        ),
+        usage="eval_only",
+        artifacts=tuple(
+            Artifact(
+                name,
+                f"https://huggingface.co/datasets/G4KMU/t2-ragbench/resolve/{_T2_REVISION}/{path}",
+                digest,
+            )
+            for name, path, digest in _T2_FILES
         ),
     ),
 }

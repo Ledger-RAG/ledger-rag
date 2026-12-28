@@ -46,6 +46,7 @@ def test_sources_are_pinned_and_financebench_is_eval_only() -> None:
         "convfinqa": "MIT",
         "tatqa": "CC-BY-4.0",
         "financebench": "CC-BY-NC-4.0",
+        "t2-ragbench": "CC-BY-4.0",
     }
 
 

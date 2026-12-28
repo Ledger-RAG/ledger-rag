@@ -12,13 +12,19 @@ from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 from urllib.parse import urlsplit
 
 import httpx
 from pydantic import ValidationError
 
-from ledger_rag.core.models import Answer, Profile, QueryRequest
+from ledger_rag.core.models import (
+    Activity,
+    Answer,
+    Profile,
+    QueryRequest,
+    StreamErrorCode,
+)
 from ledger_rag.evaluation.harness import latency_summary
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -68,6 +74,7 @@ class LoadConfig:
 class Observation:
     elapsed_ms: float
     success: bool = False
+    first_event_ms: float | None = None
     ttfe_ms: float | None = None
     validated_answer_ms: float | None = None
     error: str | None = None
@@ -161,12 +168,21 @@ async def query_once(client: httpx.AsyncClient, config: LoadConfig) -> Observati
                             continue
                         payload = json.loads("\n".join(data))
                         now_ms = (time.perf_counter() - started) * 1000
+                        if observation.first_event_ms is None:
+                            observation.first_event_ms = now_ms
                         if event == "error":
-                            observation.error = "sse_error"
+                            # Only the API's closed codes are reported, never server text.
+                            code = payload.get("code") if isinstance(payload, dict) else None
+                            known = code in get_args(StreamErrorCode)
+                            observation.error = f"sse_{code}" if known else "sse_error"
                             return observation
                         if done:
                             raise ValueError("Event after done")
-                        if event == "evidence":
+                        if event == "activity":
+                            if answer_seen:
+                                raise ValueError("Activity after the answer")
+                            Activity.model_validate(payload)
+                        elif event == "evidence":
                             if observation.ttfe_ms is not None or answer_seen:
                                 raise ValueError("Out-of-order evidence")
                             if (
@@ -283,6 +299,9 @@ async def benchmark(
             "successful_request_completion": latency_summary(
                 [observation.elapsed_ms for observation in successes]
             ),
+            "first_event_successful_sse": latency_summary(
+                [o.first_event_ms for o in successes if o.first_event_ms is not None]
+            ),
             "ttfe_successful_sse": latency_summary(
                 [
                     observation.ttfe_ms
@@ -301,6 +320,7 @@ async def benchmark(
         "latency_sample_counts": {
             "all_request_completion": len(observations),
             "successful_request_completion": len(successes),
+            "first_event_successful_sse": sum(o.first_event_ms is not None for o in successes),
             "ttfe_successful_sse": sum(o.ttfe_ms is not None for o in successes),
             "validated_answer_successful": sum(
                 o.validated_answer_ms is not None for o in successes

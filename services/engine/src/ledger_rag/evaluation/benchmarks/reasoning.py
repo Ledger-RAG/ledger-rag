@@ -40,7 +40,7 @@ import zipfile
 from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from ledger_rag.evaluation import models
 from ledger_rag.evaluation.datasets.fetch import verify
@@ -71,6 +71,7 @@ from ledger_rag.reasoning.solver import (
     problem_text,
 )
 
+T = TypeVar("T")
 SPLITS = ("train", "dev", "test")
 READERS = ("replay-gold", "endpoint")
 CONVFINQA_FILES = {"train": "data/train.json", "dev": "data/dev.json"}
@@ -552,7 +553,7 @@ def chat_client(spec: models.ModelSpec, args: argparse.Namespace) -> ChatClient:
 # --- Reporting -----------------------------------------------------------------------
 
 
-def select(items: list[Item], limit: int | None, seed: int) -> list[Item]:
+def select(items: list[T], limit: int | None, seed: int) -> list[T]:
     """All items, or a seeded uniform sample of ``limit`` (kept in file order)."""
     if limit is None or limit >= len(items):
         return items

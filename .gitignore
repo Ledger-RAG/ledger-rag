@@ -28,6 +28,7 @@ data/convfinqa/
 data/tatqa/
 data/financebench/
 data/edgar/
+data/t2-ragbench/
 # Never commit decrypted SOPS output or age identities.
 *.dec
 *.dec.*
