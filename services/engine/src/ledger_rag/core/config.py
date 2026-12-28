@@ -145,6 +145,11 @@ class Settings(BaseSettings):
     # time that must remain before chat starts another optional model call.
     chat_max_repairs: int = Field(default=1, ge=0, le=1)
     chat_min_step_seconds: float = Field(default=1.0, ge=0.0, le=10.0)
+    # Numeric questions: sampled programs, executed on cited evidence, answer before the tool
+    # loop (chat) or the single completion (voice, always one sample).
+    solver_enabled: bool = True
+    solver_samples: int = Field(default=3, ge=1, le=8)
+    solver_exemplars_path: Path | None = None
     otlp_endpoint: str = ""
     otlp_headers: dict[str, SecretStr] = Field(default_factory=dict)
     voice_enabled: bool = False
@@ -457,7 +462,7 @@ class Settings(BaseSettings):
             raise ValueError("LEDGER_LLM_EXTRA_BODY is limited to 4 KiB of JSON")
         return value
 
-    @field_validator("planner_gazetteer_path", "seed_path", mode="before")
+    @field_validator("planner_gazetteer_path", "seed_path", "solver_exemplars_path", mode="before")
     @classmethod
     def empty_path(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value

@@ -37,7 +37,7 @@ from ledger_rag.generation.verification import (
 from ledger_rag.observability.audit import AuditLogger
 from ledger_rag.observability.spans import safe_span
 from ledger_rag.orchestration.activity import ActivityCallback, activity
-from ledger_rag.orchestration.chat import ChatState, run_chat
+from ledger_rag.orchestration.chat import ChatState, run_chat, solved_update, sources
 from ledger_rag.orchestration.chat import initial_state as chat_state
 from ledger_rag.orchestration.crag import (
     CragConfig,
@@ -46,6 +46,7 @@ from ledger_rag.orchestration.crag import (
     run_crag,
 )
 from ledger_rag.orchestration.crag import initial_state as crag_state
+from ledger_rag.orchestration.numeric import NumericSolver
 from ledger_rag.planning.decomposition import reciprocal_rank_fusion
 from ledger_rag.planning.planner import Planner, make_planner, recall, remember
 from ledger_rag.retrieval.memory import authorized
@@ -74,6 +75,12 @@ class RagService:
         self.provider = provider
         self.verifier = AnswerVerifier(
             settings, groundedness or make_groundedness_verifier(settings)
+        )
+        # The extractive provider quotes evidence and cannot write a program.
+        self.solver = (
+            NumericSolver(settings, provider, self.verifier.policy)
+            if settings.solver_enabled and settings.provider != "extractive"
+            else None
         )
         self.abstention = AbstentionPolicy.from_settings(settings)
         self.planner = planner or make_planner(settings, provider, retriever)
@@ -249,6 +256,7 @@ class RagService:
             max_tool_rounds=settings.max_tool_rounds,
             on_activity=on_activity,
             verifier=self.verifier,
+            solver=self.solver,
             external=(
                 ExternalSession(
                     self.external,
@@ -289,11 +297,20 @@ class RagService:
     async def _voice(
         self, query: QueryRequest, hits: list[Hit], on_activity: ActivityCallback | None
     ) -> ChatState:
-        """The bounded fast path: one completion, no tools, no repair, no model verifier."""
+        """The bounded fast path: no tools, no repair, no model verifier.
+
+        One completion, after one attempt at a program when the question asks for a calculation.
+        """
         state = chat_state(hits)
+        if self.solver is not None:
+            solved = await self.solver.answer(
+                query, sources(state), remaining=time_remaining(), on_activity=on_activity
+            )
+            if solved is not None:
+                state |= solved_update(state, solved)
         citations = state["citations"]
-        content = ""
-        if citations:
+        content = state["content"]
+        if citations and not content:
             async with activity(on_activity, "generation"):
                 response = await self.provider.complete(
                     generation_messages(query, citations), tools=None
@@ -309,7 +326,7 @@ class RagService:
         async with activity(on_activity, "validation"):
             content, citations = validate_citations(content, citations)
             state["verification"] = self.verifier.check(
-                content, citations, [], question=query.question
+                content, citations, state["calculations"], question=query.question
             )
         _, plan = recall(query)
         state["refused"] = bool(

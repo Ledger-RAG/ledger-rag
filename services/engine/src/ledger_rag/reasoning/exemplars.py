@@ -13,7 +13,16 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated
 
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+
+from ledger_rag.reasoning.dsl import ProgramParseError
+from ledger_rag.reasoning.expression import read_program
+
+MAX_EXAMPLES = 500
+MAX_EXAMPLE_FILE_BYTES = 1_000_000
 _TOKEN = re.compile(r"[a-z]+|\d+(?:\.\d+)?")
 _STOP = frozenset(
     "the a an of in to for and or is was were what how much by as on at from with that this "
@@ -96,3 +105,48 @@ def render(exemplars: Sequence[Exemplar]) -> str:
         facts = "\n".join(f"- {fact}" for fact in exemplar.facts) or "- (see the page)"
         blocks.append(f"Question: {exemplar.question}\nFACTS:\n{facts}\n{exemplar.solution}")
     return "\n\n".join(blocks)
+
+
+def _line(max_length: int) -> StringConstraints:
+    return StringConstraints(min_length=1, max_length=max_length, pattern=r"^[^\r\n]*\S[^\r\n]*$")
+
+
+class _SolvedExample(BaseModel):
+    """One line of a company's example file (documented in docs/OPERATIONS.md)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    question: Annotated[str, _line(500)]
+    facts: list[Annotated[str, _line(200)]] = Field(min_length=1, max_length=8)
+    program: Annotated[str, _line(300)]
+
+
+def load_examples(path: Path) -> list[Exemplar]:
+    """Solved examples from a JSONL file; errors name the line, never its content."""
+    try:
+        with path.open("rb") as file:
+            data = file.read(MAX_EXAMPLE_FILE_BYTES + 1)
+    except OSError:
+        raise ValueError("The solved example file cannot be read") from None
+    if len(data) > MAX_EXAMPLE_FILE_BYTES:
+        raise ValueError(f"The solved example file exceeds {MAX_EXAMPLE_FILE_BYTES} bytes")
+    examples: list[Exemplar] = []
+    for number, line in enumerate(data.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            example = _SolvedExample.model_validate_json(line)
+            read_program(f"PROGRAM: {example.program}")
+        except (ValidationError, ProgramParseError):
+            raise ValueError(f"Invalid solved example on line {number}") from None
+        examples.append(
+            Exemplar(
+                id=f"line-{number}",
+                question=example.question,
+                facts=tuple(example.facts),
+                solution=f"PROGRAM: {example.program}",
+            )
+        )
+    if not 0 < len(examples) <= MAX_EXAMPLES:
+        raise ValueError(f"The solved example file must hold 1 to {MAX_EXAMPLES} examples")
+    return examples

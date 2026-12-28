@@ -73,6 +73,7 @@ from ledger_rag.generation.providers import make_provider
 from ledger_rag.generation.scale import ScaleWord
 from ledger_rag.generation.verification import make_groundedness_verifier
 from ledger_rag.ingestion.chunking import chunk_document
+from ledger_rag.orchestration.numeric import SOLVER_OUTCOMES
 from ledger_rag.orchestration.service import RagService
 from ledger_rag.planning.planner import make_planner
 from ledger_rag.retrieval.memory import MemoryRetriever, make_retriever
@@ -287,13 +288,17 @@ class MeteredProvider:
         return self.inner.model
 
     async def complete(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        temperature: float | None = None,
     ) -> dict[str, Any]:
         meter = _METER.get()
         if meter is not None:
             meter.calls += 1
         try:
-            return await self.inner.complete(messages, tools)
+            return await self.inner.complete(messages, tools, temperature=temperature)
         except Exception:
             if meter is not None:
                 meter.errors += 1
@@ -490,6 +495,16 @@ def _since(started: float) -> float:
 
 
 # --- Report --------------------------------------------------------------------------
+
+
+def solver_outcomes(profile: str) -> dict[str, int]:
+    """How the calculated-answer route ended, for the questions this process ran."""
+    return {
+        sample.labels["outcome"]: int(sample.value)
+        for metric in SOLVER_OUTCOMES.collect()
+        for sample in metric.samples
+        if sample.name.endswith("_total") and sample.labels["profile"] == profile
+    }
 
 
 def _page_metrics(rank: int) -> dict[str, float | None]:
@@ -704,6 +719,9 @@ def build_settings(args: argparse.Namespace) -> Settings:
         values["retrieval_backend"] = "qdrant"
     if not os.environ.get("LEDGER_DEMO_TOKEN"):
         values["demo_token"] = SecretStr("benchmark-only-token")  # No API is served.
+    if args.solver_samples is not None:
+        values |= {"solver_enabled": args.solver_samples > 0}
+        values |= {"solver_samples": args.solver_samples} if args.solver_samples else {}
     values["external_data_enabled"] = False  # A closed corpus, as published results assume.
     return Settings(**values)
 
@@ -722,6 +740,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", choices=[p.value for p in Profile], default="chat")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument(
+        "--solver-samples", type=int, default=None, help="Programs per calculation; 0 is off"
+    )
     parser.add_argument("--llm-base-url", default="")
     parser.add_argument("--llm-model", default="")
     parser.add_argument("--embedding-url", default="")
@@ -840,6 +861,7 @@ async def run(
             "available": len(workload.cases),
             "limit": args.limit,
             "seed": args.seed,
+            "solver_outcomes": solver_outcomes(args.profile),
             **report(cases, [done[case.id] for case in cases], args.seed),
         }
     finally:

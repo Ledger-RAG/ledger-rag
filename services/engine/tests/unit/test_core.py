@@ -17,11 +17,17 @@ class FakeProvider:
     def __init__(self, responses: list[dict[str, Any]]) -> None:
         self.responses = responses
         self.messages: list[list[dict[str, Any]]] = []
+        self.temperatures: list[float | None] = []
 
     async def complete(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        temperature: float | None = None,
     ) -> dict[str, Any]:
         self.messages.append(list(messages))
+        self.temperatures.append(temperature)
         return self.responses.pop(0)
 
     async def close(self) -> None:

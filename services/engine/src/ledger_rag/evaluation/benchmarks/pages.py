@@ -32,6 +32,7 @@ from ledger_rag.generation.providers import make_provider
 from ledger_rag.ingestion.bulk import ingest_documents, jsonl_documents
 from ledger_rag.ingestion.chunking import chunk_document, contextual_text
 from ledger_rag.orchestration.service import RagService
+from ledger_rag.retrieval.memory import MemoryRetriever
 from ledger_rag.retrieval.qdrant import QdrantRetriever
 
 KS = (1, 3, 5, 10)
@@ -62,14 +63,49 @@ def load(args: argparse.Namespace) -> tuple[service.Workload, Principal]:
     return workload, who
 
 
-def write_texts(workload: service.Workload, profile: Any, output: Path) -> dict[str, Any]:
+class _Asked(MemoryRetriever):
+    """Finds nothing and remembers what the planner searched for."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.questions: list[str] = []
+
+    async def search(self, query: QueryRequest, principal: Principal) -> list[Hit]:
+        self.questions.append(query.question)
+        return []
+
+
+async def planned_questions(
+    args: argparse.Namespace, workload: service.Workload, who: Principal
+) -> list[str]:
+    """The questions as the service searches them: rewritten, or split into parts."""
+    settings = finqa.bench_settings(args, provider="extractive")
+    asked, provider = _Asked(), make_provider(settings)
+    for document in workload.documents:
+        # One chunk names the document's company; the rest would only take time.
+        await asked.upsert(chunk_document(document, profile=args.chunk_profile)[:1])
+    rag = RagService(settings, asked, provider)
+    try:
+        if rag.planner.corpus is not None:
+            await rag.planner.corpus.gazetteer(who, wait_seconds=300)
+        for case in workload.cases:
+            await rag.retrieve(QueryRequest(question=case.question, top_k=10), who)
+    finally:
+        await rag.close()
+        await provider.close()
+    return asked.questions
+
+
+def write_texts(
+    workload: service.Workload, profile: Any, output: Path, planned: Sequence[str] = ()
+) -> dict[str, Any]:
     rows = {}
     for document in workload.documents:
         for chunk in chunk_document(document, profile=profile):
             text = contextual_text(chunk)
             rows[text_key(text)] = {"kind": "doc", "text": text}
-    for case in workload.cases:
-        rows[text_key(case.question)] = {"kind": "query", "text": case.question}
+    for question in [*(case.question for case in workload.cases), *planned]:
+        rows[text_key(question)] = {"kind": "query", "text": question}
     with gzip.open(output, "wt") as out:
         for key, row in rows.items():
             out.write(json.dumps({"key": key, **row}) + "\n")
@@ -201,7 +237,8 @@ async def execute(args: argparse.Namespace) -> dict[str, Any]:
         "dense_weight": args.dense_weight,
     }
     if args.command == "texts":
-        result["texts"] = write_texts(workload, args.chunk_profile, args.output)
+        planned = await planned_questions(args, workload, who)
+        result["texts"] = write_texts(workload, args.chunk_profile, args.output, planned)
     elif args.command == "ingest":
         store = QdrantRetriever(finqa.bench_settings(args))
         try:

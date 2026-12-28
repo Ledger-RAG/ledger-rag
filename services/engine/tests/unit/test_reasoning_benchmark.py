@@ -1,5 +1,6 @@
 """Reasoning benchmarks: raw vs Ledger arms, offline replay, sealing, registry, privacy."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -8,7 +9,8 @@ import pytest
 from ledger_rag.evaluation import models
 from ledger_rag.evaluation.benchmarks import reasoning
 from ledger_rag.evaluation.official import finqa as official
-from ledger_rag.reasoning import direct, typed
+from ledger_rag.reasoning import direct, solver, typed
+from ledger_rag.reasoning.exemplars import Exemplar
 from ledger_rag.reasoning.grounding import Evidence
 from ledger_rag.reasoning.solver import Problem
 
@@ -171,3 +173,28 @@ def test_merge_replaces_an_arm_and_recomputes_paired_deltas(
     again["results"] = again["results"][:-1]
     with pytest.raises(ValueError):
         reasoning_merge.merge(report, again)
+
+
+def test_the_benchmarked_prompts_are_frozen() -> None:
+    """The published results name these prompts (docs/EVALUATION.md); serving shares the module."""
+    prompts = {
+        solver.SYSTEM_PROMPT: "7bbfad68faf1616c",
+        typed.SYSTEM_PROMPT: "3a22da8dd75b8978",
+        direct.FINQA_PROMPT: "7e25e2e12d013bd4",
+        direct.TATQA_PROMPT: "cb9cd5d35d65da4f",
+    }
+    for prompt, published in prompts.items():
+        assert hashlib.sha256(prompt.encode()).hexdigest().startswith(published)
+    problem = Problem("p", "How much?", ["Before."], ["After."], [["", "2009"], ["revenue", "5"]])
+    example = Exemplar("e", "Growth?", ("a figure",), "PROGRAM: (5 - 4) / 4")
+    assert solver.messages(problem, [example]) == [
+        {"role": "system", "content": solver.SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                "Solved examples:\n\nQuestion: Growth?\nFACTS:\n- a figure\nPROGRAM: (5 - 4) / 4"
+                "\n\n---\n\nPage:\nBefore.\n\n|  | 2009 |\n|---|---|\n| revenue | 5 |\n\nAfter."
+                "\n\nQuestion: How much?"
+            ),
+        },
+    ]

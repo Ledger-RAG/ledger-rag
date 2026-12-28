@@ -6,9 +6,11 @@ Policy (documented in docs/CHAT_API.md):
   filing identifiers, must match a number in the evidence cited by its own sentence
   (or, for sentences without markers, by its paragraph), or a calculator step whose
   evidence is cited there.
-* Matching is magnitude-based (sign is usually expressed in words, e.g. "a loss of"),
-  scale-aware (``$1.2 billion`` == ``1,200 million``) and tolerates the rounding implied
-  by the answer's displayed precision, capped at ``max_rounding_ratio`` relative error.
+* Matching compares magnitudes, scale-aware (``$1.2 billion`` == ``1,200 million``), and
+  tolerates the rounding implied by the answer's displayed precision, capped at
+  ``max_rounding_ratio`` relative error. The sign is usually expressed in words ("a loss
+  of"): a match is dropped when the wording of the evidence and of the answer put the number
+  on opposite sides of zero (``generation.polarity``).
 * Table values carry the scale their caption, column or row declares ("in millions"), in the
   evidence and in the answer. The answer must state it: ``$391,035`` is not ``$391,035
   million``. If the evidence states no scale, an answer that adds one is unsupported.
@@ -49,6 +51,7 @@ from ledger_rag.generation.citations import (
     label_names,
     segments,
 )
+from ledger_rag.generation.polarity import polarity
 from ledger_rag.generation.program import (
     CONVERSIONS,
     NumberMention,
@@ -148,6 +151,13 @@ class _Reference:
     program_kind: CalculationKind | None = None
     # A small count spelled out in the evidence ("two segments").
     count: Decimal | None = None
+    # The passage of ``mention``, and the sign of a program result where it is certain.
+    text: str = ""
+    program_sign: int = 0
+
+    @property
+    def sign(self) -> int:
+        return polarity(self.text, self.mention) if self.mention else self.program_sign
 
 
 @dataclass
@@ -214,6 +224,22 @@ def matches(answer: NumberMention, reference: _Reference, policy: NumericPolicy)
     return any(
         _close(answer.value * factor, value, ulp * factor, policy) for factor in answer.factors
     )
+
+
+def _signs(calculation: Calculation) -> dict[int, int]:
+    """The sign of each step where it means something.
+
+    ``subtract`` may take its arguments in either order, so neither its sign nor that of a
+    step built on it says which way a figure moved.
+    """
+    signs: dict[int, int] = {}
+    for step in calculation.steps:
+        open_order = step.op == "subtract" or any(
+            operand.step is not None and not signs.get(operand.step) for operand in step.operands
+        )
+        value = Decimal(step.result)
+        signs[step.index] = 0 if open_order else (value > 0) - (value < 0)
+    return signs
 
 
 def _converts_units(step: CalculationStep) -> bool:
@@ -327,7 +353,10 @@ def check_numbers(
     evidence: dict[str, list[_Reference]] = {
         citation.id: [
             # Full dates are masked by extraction; a bare "2012" table cell stays a value.
-            *(_Reference(mention=m) for m in evidence_numbers(citation, loose=True)),
+            *(
+                _Reference(mention=m, text=citation.quote)
+                for m in evidence_numbers(citation, loose=True)
+            ),
             *(
                 _Reference(count=_COUNT_WORDS[word.lower()])
                 for word in set(_COUNT_WORD.findall(citation.quote))
@@ -340,11 +369,15 @@ def check_numbers(
     programs = [
         (
             frozenset(step.citation_ids),
-            _Reference(program_value=Decimal(step.result), program_kind=step.kind),
+            _Reference(
+                program_value=Decimal(step.result),
+                program_kind=step.kind,
+                program_sign=signs[step.index],
+            ),
             step.index in hypothetical,
         )
         for calculation in calculations
-        for hypothetical in [assumed_steps(calculation)]
+        for hypothetical, signs in [(assumed_steps(calculation), _signs(calculation))]
         for step in calculation.steps
         if step.evidence_backed
         and step.citation_ids
@@ -375,7 +408,9 @@ def check_numbers(
             ):
                 continue
             check.checked += 1
-            found = any(matches(mention, reference, policy) for reference in references)
+            matching = [r for r in references if matches(mention, r, policy)]
+            sign = polarity(content, mention) if matching else 0
+            found = any(sign * reference.sign >= 0 for reference in matching)
             (supported if found else missing).append(mention)
         questioned = [
             mention

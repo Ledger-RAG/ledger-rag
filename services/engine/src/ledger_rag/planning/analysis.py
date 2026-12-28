@@ -121,6 +121,40 @@ _OPERATIONS: tuple[tuple[Operation, re.Pattern[str]], ...] = (
     ),
 )
 
+# Questions about causes, policies or people want prose, whatever numbers they mention.
+_NARRATIVE = re.compile(
+    r"\b(?:why|explain|describe|discuss|summari[sz]e|who|cause[ds]?|causes|drove|drivers?|"
+    r"reasons?|commentary|discussion|attribut(?:ed|able) to what)\b"
+    r"|^\W*compare\b|\bhow (?:does|do|is|are|will|has|have)\b"
+    r"|\bwhat(?:'s| has| have)? changed\b",
+    re.I,
+)
+# Usually a question about prose, unless it names a calculation: "market risk" has a percentage.
+_TOPIC = re.compile(
+    r"\b(?:when|factors?|risks?|polic(?:y|ies)|strateg(?:y|ies)|outlook|expects?)\b", re.I
+)
+_CALCULATION = re.compile(
+    r"\bhow (?:much|many)\b"
+    r"|\b(?:what|which) (?:percent(?:age)?|share|portion|proportion|fraction)\b"
+    r"|\bpercent(?:age|ual)? (?:change|increase|decrease|decline|growth|reduction|difference)\b"
+    r"|\b(?:difference|spread|variation|gap) (?:between|in)\b|\b(?:average|ratio)\b"
+    r"|\b(?:increase|decrease|decline|change) (?:between|from)\b|\bbetween years\b"
+    r"|\brates? of return\b|\breturn on (?:an? |the )?investments?\b|\broi\b",
+    re.I,
+)
+_QUANTITY = re.compile(
+    r"\bhow (?:much|many)\b|\bmargins?\b|\btotals?\b|\bpercent(?:age)?\b|\d\s?% of\b"
+    r"|\bcalculate\b|\bcompute\b",
+    re.I,
+)
+_YES_NO = re.compile(r"^\W*(?:did|does|do|was|were|is|are|has|have|had)\b", re.I)
+_COMPARED = re.compile(
+    r"\b(?:higher|lower|greater|more|less|larger|smaller|fewer) than\b|\bexceed(?:s|ed)?\b"
+    r"|\b(?:above|below)\b|\b(?:higher|lower|greater|larger|smaller) in\b"
+    r"|\b(?:rise|risen|rose|fall|fallen|fell|shrink|shrunk|improved?)\b",
+    re.I,
+)
+
 
 def _words(text: str) -> str:
     """The form in which names and questions are compared."""
@@ -317,3 +351,30 @@ def analyze(text: str, gazetteer: Gazetteer | None = None) -> QueryAnalysis:
         follow_up=follow_up,
         confidence=round(min(1.0, 0.3 * signals + (0.1 if operation != "lookup" else 0.0)), 2),
     )
+
+
+def asks_for_calculation(question: str, previous: str = "") -> bool:
+    """Whether the answer is a computed or counted figure, or a yes/no about figures.
+
+    A stated figure ("What was revenue in 2024?") is a lookup and not a calculation.
+    ``previous`` is the user's earlier question: "And in 2024?" repeats what it asked for.
+    """
+    if _NARRATIVE.search(question):
+        return False
+    if _CALCULATION.search(question):
+        return True
+    if _TOPIC.search(question):
+        return False
+    analysis = analyze(question)
+    if analysis.follow_up and previous and analysis.operation == "lookup":
+        if not _QUANTITY.search(question):
+            return asks_for_calculation(previous)
+    if _QUANTITY.search(question):
+        return True
+    measured = bool(analysis.metrics or analysis.years or re.search(r"\d", question))
+    if _YES_NO.match(question):
+        moved = analysis.operation in {"change", "percent_change"}
+        return measured and (moved or bool(_COMPARED.search(question)))
+    if analysis.operation == "change":
+        return measured
+    return analysis.needs_calculation

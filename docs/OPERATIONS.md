@@ -98,6 +98,32 @@ validation is controlled by `LEDGER_CHAT_MAX_REPAIRS` (0 or 1, default 1), and
 `LEDGER_CHAT_MIN_STEP_SECONDS` (default 1) is the least time left before another
 optional model call; both apply to default chat and CRAG.
 
+Numeric questions are answered from a program that runs on the cited evidence
+([calculated answers](CHAT_API.md#calculated-answers)), before the tool loop (chat) or the
+single completion (voice). The settings, also listed in [.env.example](../.env.example):
+
+- `LEDGER_SOLVER_ENABLED` (default `true`) switches the route. It never runs with
+  `LEDGER_PROVIDER=extractive`.
+- `LEDGER_SOLVER_SAMPLES` (default 3, range 1-8) is the number of LLM calls per numeric chat
+  question. They run in parallel, at most `LEDGER_MAX_CONCURRENT_QUERIES` of them per process,
+  so size the model server for the extra load or set 1. Voice always uses 1.
+- `LEDGER_SOLVER_EXEMPLARS_PATH` (default empty) is a JSONL file of your own solved questions.
+  The four most similar ones are shown to the model. One object per line, with exactly these
+  fields, up to 500 lines and 1 MB; a bad line stops the start and is named by its number:
+
+  ```json
+  {"question": "What was the gross margin in 2023?", "facts": ["net sales 2023: 900", "cost of sales 2023: 540"], "program": "(900 - 540) / 900"}
+  ```
+
+  `question` is limited to 500 characters, `facts` to 1-8 entries of 200, `program` to 300 in
+  the language the prompt describes (`+ - * / **`, `>`, `table_sum("ROW")` and its variants).
+  The file is shared by all tenants, so it must hold nothing confidential. Its numbers never
+  support an answer.
+
+Watch `ledger_solver_outcomes_total{profile,outcome}`: a high share of `invalid` means that
+the model does not follow the format, and `provider_rejected` that the server refuses a
+sampling temperature. Both cost calls without an answer; switch the route off for such a model.
+
 For optional BGE reranking, set `LEDGER_RERANKER_URL` to the TEI HTTPS base endpoint
 (the adapter appends `/rerank`), with timeout
 `LEDGER_RERANKER_TIMEOUT_SECONDS=3`. Chat reranks bounded candidates; voice
@@ -225,7 +251,8 @@ external audit sink; request JSON logs alone are not a compliance-grade audit tr
 Available metrics: `ledger_http_requests_total`,
 `ledger_http_duration_seconds`, `ledger_retrieval_seconds`,
 `ledger_generation_seconds`, `ledger_abstentions_total`,
-`ledger_citation_validation_failures_total{reason}`, `ledger_reranker_seconds`
+`ledger_citation_validation_failures_total{reason}`,
+`ledger_solver_outcomes_total{profile,outcome}`, `ledger_reranker_seconds`
 (when a reranker is configured) and (Qdrant backend)
 `ledger_qdrant_rejected_points_total{reason}`. The last counts retrieved points
 dropped as `invalid_payload` (schema corruption), `missing_acl`, `pending_write`

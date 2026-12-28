@@ -28,9 +28,16 @@ class Provider(Protocol):
     def model(self) -> str: ...
 
     async def complete(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        temperature: float | None = None,
     ) -> dict[str, Any]:
-        """Return OpenAI-normalized {content, tool_calls} for either wire protocol."""
+        """Return OpenAI-normalized {content, tool_calls} for either wire protocol.
+
+        ``temperature`` replaces the configured sampling temperature for this call only.
+        """
         ...
 
     async def close(self) -> None: ...

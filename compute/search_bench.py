@@ -212,7 +212,8 @@ def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
     }
     questions = {case.id: text_key(case.question) for case in cases}
     indexed_keys = list(dict.fromkeys(passages.values()))
-    searches, memory = {}, {}
+    searches: dict[str, Any] = {}
+    memory: dict[str, float] = {}
     for variant in options["variants"]:  # Search settings need no new index.
         report = run(
             "retrieval",

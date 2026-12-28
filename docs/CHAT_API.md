@@ -481,7 +481,12 @@ Matching:
   `€1.234,5`, `₹12,34,567`), as unsupported. A group copied verbatim from a cited
   quote is supported as written
   ([unparsed_numbers](../services/engine/src/ledger_rag/generation/program.py#L297-L310));
-- ignores sign, because answers often say "a loss of $1,234" for `(1,234)`.
+- compares magnitudes and then the side of zero. "Net income of $1,234 million" is
+  unsupported when the evidence shows `(1,234)` or a loss; "a net loss of $1,234 million",
+  "decreased by 5%", "a decline of $20 million", "negative $1.2 million" and "an outflow of"
+  are supported. Where the wording settles no sign, the match stands: parentheses around costs
+  and other outlays are layout, and the change of a loss may go either way
+  ([polarity](../services/engine/src/ledger_rag/generation/polarity.py)).
 
 `LEDGER_VERIFICATION_MODE` is `enforce` (default: abstain with status `failed`),
 `flag` (keep the answer with status `unverified`) or `off` (status `skipped`).
@@ -535,18 +540,64 @@ sequenceDiagram
     Validate-->>LLM: Answer + calculation + verification + abstention
 ```
 
+### Calculated answers
+
+A question that asks for a figure, a calculation or a yes/no comparison of figures takes the
+numeric route first, in chat (default and corrective) and in voice
+([numeric.py](../services/engine/src/ledger_rag/orchestration/numeric.py)). A deterministic
+classifier decides; other questions, including "What was revenue in 2024?", keep their path.
+
+1. The authorized chunks become one page: grouped by document and page in rank order, without
+   duplicates, each under its title, company, fiscal year, page and section where known. The
+   wider `parent_text` indexed with a chunk is used while the budget lasts (16,000 characters
+   in chat, 6,000 in voice). The citation then quotes that wider text, so it can be longer
+   than in the earlier `evidence` event.
+2. The model writes one expression over numbers it copied from the page. Chat samples
+   `LEDGER_SOLVER_SAMPLES` (default 3; the first at temperature 0, the others at 0.7) and the
+   executed values vote; ties go to the first sample. Voice takes one sample.
+3. Every number must be found in the evidence, or in the question as an assumption or a
+   threshold. It becomes an exact citation span for the calculator above, which applies table
+   scales once. A number that could be two different figures, rows of two tables under one
+   label, growth over the later period and division by zero make a program invalid.
+4. The sentence is written by code, not by the model: value, unit and scale from the
+   calculator, names and periods from the evidence, then the markers. A small model therefore
+   cannot drop a scale or a sign while it writes, and no further call is needed. The answer
+   passes the same citation and numeric validation, abstention, PII and audit steps as others.
+
+If no program is valid, chat goes on with the tool loop and voice with its single completion.
+That is visible as the span attribute `rag.solver.outcome` and in
+`ledger_solver_outcomes_total{profile,outcome}`: `answered`, `declined` (the model says the
+page lacks the figures), `invalid`, `rejected` (the sentence failed validation),
+`no_evidence`, `no_time`, `timeout`, `provider_rejected` (HTTP 400, for example a model that
+accepts no temperature) and `provider_error`. A provider that fails every sample is an error,
+not a reason to fall back. The route uses at most half of the time that is left and does not
+start with less than `LEDGER_CHAT_MIN_STEP_SECONDS` for itself.
+
+| LLM calls per question | Chat | Voice |
+|---|---|---|
+| Numeric, answered by the route | 3 in parallel (the tool loop needs at least 2 in sequence) | 1, as before |
+| Numeric, no valid program | 3 more than before | 1 more than before |
+| Any other question | unchanged | unchanged |
+
+The counts are asserted by tests with a scripted provider. **Answer quality of this route is
+not measured.** The published FinQA and TAT-QA results used the same instructions and
+expression language, but with other samples, exemplars and executor, and without the rules for
+retrieved passages that serving adds to the prompt.
+
 ## Graph, budgets, and compatibility
 
 Chat uses a typed LangGraph `StateGraph`, shared with corrective RAG
 ([add_answer_nodes](../services/engine/src/ledger_rag/orchestration/chat.py#L541-L552)):
 
 ```text
-START -> plan -> model <-> tools
-           |       |
-           |   self_verify -> model        (repair)
-           |       |
-           +-> validation -> END
+START -> plan -> solve -> model <-> tools
+           |       |        |
+           |       |   self_verify -> model        (repair)
+           |       |        |
+           +-------+-> validation -> END
 ```
+
+`solve` is the numeric route above. `LEDGER_SOLVER_ENABLED=false` turns it off.
 
 After the `plan` node, a conditional edge can skip the model for a confident
 out-of-scope refusal or an evidence-free, search-disabled direct call
@@ -571,8 +622,8 @@ citations.
 
 The compiled graph has no checkpointer, store, cache, or request-specific global
 state. Each invocation owns its messages, citations, counters, query/principal
-snapshot, and async activity callback. Voice invokes the existing provider
-contract directly without entering the chat graph. Existing positional
+snapshot, and async activity callback. Voice runs the numeric route and its single
+completion without entering the chat graph. Existing positional
 `RagService.generate(..., principal=None)` callers remain compatible; `on_activity`
 is an optional keyword-only async callback on `generate` and `retrieve`.
 Callback exceptions propagate; callbacks participate in cancellation/deadlines.

@@ -350,6 +350,17 @@ def _glued_numbers(
     return glued
 
 
+@dataclass(frozen=True)
+class EvidenceSpan:
+    """An evidence argument by position, for callers that already read the passage.
+
+    Tool arguments are JSON, so a model can never write one: it has to quote.
+    """
+
+    citation_id: str
+    start: int
+
+
 _Kind = Literal["currency", "amount", "ratio", "percent", "boolean", "constant"]
 _Dim = Literal[
     "currency", "per_share", "count", "unitless", "ratio", "percent", "boolean", "constant"
@@ -384,6 +395,7 @@ _CURRENCY_CODES = frozenset(
     SRD SSP STN SVC SYP SZL THB TJS TMT TND TRY TTD TWD TZS UAH UGX USD UYU UZS VES VND
     VUV WST XAF XCD XOF XPF YER ZAR ZMW ZWG""".split()
 )
+_DOLLAR_BEFORE = re.compile(r"(?<![A-Za-z])(?:US)?\$[ \t]+$")  # "| $ 391,035 |"
 _CODE_BEFORE = re.compile(r"(?<![A-Za-z])([A-Z]{3})[ \t]?$")
 _CURRENCY_AFTER = re.compile(
     r"[ \t]*(?:(?P<code>[A-Z]{3})\b|(?:(?P<qualifier>[A-Za-z.]+)[ \t]+)?"
@@ -453,6 +465,8 @@ def _nearby_currency(text: str, mention: NumberMention) -> str | None:
     before = _CODE_BEFORE.search(text[max(0, mention.start - 5) : mention.start])
     if before and before.group(1) in _CURRENCY_CODES:
         return before.group(1)
+    if _DOLLAR_BEFORE.search(text[max(0, mention.start - 8) : mention.start]):
+        return "USD"
     after = _CURRENCY_AFTER.match(text, mention.end)
     if after is None:
         return None
@@ -620,12 +634,29 @@ def _bind_evidence(
             f"Step #{step}: quote is ambiguous in {citation_id}; include more surrounding words, "
             "such as the row label"
         )
-    (_, _, unit), (mention, span) = next(iter(distinct.items()))
+    mention, span = next(iter(distinct.values()))
+    return _evidence_value(citations[citation_id], mention, span, atoms)
+
+
+def _bind_span(
+    raw: EvidenceSpan, step: int, citations: Mapping[str, Citation], atoms: "_Atoms"
+) -> _Value:
+    citation = citations.get(raw.citation_id)
+    mentions = atoms.numbers(citation) if citation else []
+    mention = next((m for m in mentions if m.core_start == raw.start), None)
+    if citation is None or mention is None:
+        raise ProgramError(f"Step #{step}: the span does not hold a number of the evidence")
+    return _evidence_value(citation, mention, mention.text[:MAX_QUOTE_CHARS], atoms)
+
+
+def _evidence_value(
+    citation: Citation, mention: NumberMention, span: str, atoms: "_Atoms"
+) -> _Value:
     return _Value(
         value=mention.operand_value,
-        operand=_number_operand(text, mention, "evidence", span, citation_id),
-        citation_ids=frozenset({citation_id}),
-        unit=unit,
+        operand=_number_operand(citation.quote, mention, "evidence", span, citation.id),
+        citation_ids=frozenset({citation.id}),
+        unit=_evidence_unit(citation.quote, mention),
         evidence_backed=True,
         probes=atoms.probe(mention.operand_value),
     )
@@ -659,6 +690,8 @@ def _operand(
     atoms: "_Atoms",
     question: str,
 ) -> _Value:
+    if isinstance(raw, EvidenceSpan):
+        return _bind_span(raw, step, citations, atoms)
     if not isinstance(raw, Mapping):
         raise ProgramError(f"Step #{step}: each argument must be an object")
     keys = set(raw)
@@ -1180,8 +1213,10 @@ def _grouped(value: Decimal) -> str:
     exact = Decimal(format_decimal(value))
     if exact == exact.to_integral_value():
         return f"{exact:,.0f}"
-    places = 2 if abs(exact) >= Decimal("0.1") else 4
-    return f"{exact:,.{places}f}"
+    if abs(exact) >= Decimal("0.1"):
+        return f"{exact:,.2f}"
+    small = f"{exact:,.4f}"
+    return small.rstrip("0") if small.strip("-0.") else small
 
 
 def assumed_steps(calculation: Calculation) -> frozenset[int]:
@@ -1194,6 +1229,9 @@ def assumed_steps(calculation: Calculation) -> frozenset[int]:
         ):
             found.add(step.index)
     return frozenset(found)
+
+
+SCALE_NOT_STATED = " (scale not stated in the evidence)"
 
 
 def state_as(step: CalculationStep, unknown_scale: bool) -> str | None:
@@ -1210,8 +1248,35 @@ def state_as(step: CalculationStep, unknown_scale: bool) -> str | None:
         return f"{prefix}{_grouped(value / _SCALES[unit.scale])} {unit.scale}"
     suffix = " per share" if unit.kind == "per_share" else ""
     if unknown_scale:
-        suffix += " (scale not stated in the evidence)"
+        suffix += SCALE_NOT_STATED
     return f"{prefix}{_grouped(value)}{suffix}"
+
+
+def scale_known(text: str, mention: NumberMention) -> bool:
+    """Whether the passage settles what a number of it is counted in."""
+    return _evidence_unit(text, mention).scale_known
+
+
+def state_number(text: str, mention: NumberMention, *, signed: bool = True) -> str:
+    """How to write a number of ``text`` in the answer: its own digits, unit and scale."""
+    digits = f"{mention.value if signed else abs(mention.value):,.{mention.decimals}f}"
+    if mention.unit == "percent":
+        return f"{digits}%"
+    if mention.unit == "percentage_points":
+        return f"{digits} percentage points"
+    if mention.unit == "bps":
+        return f"{digits} basis points"
+    unit = _evidence_unit(text, mention)
+    public = _public_unit(unit)
+    prefix = f"{public.currency} " if public.currency else ""
+    suffix = f" {public.scale}" if public.scale else ""
+    if public.kind == "per_share":
+        suffix += " per share"
+    elif public.kind == "count" and (noun := _COUNT.match(text, mention.end)):
+        suffix += f" {noun.group('noun').lower()}"
+    if not unit.scale_known:
+        suffix += SCALE_NOT_STATED
+    return f"{prefix}{digits}{suffix}"
 
 
 def program_tool_result(

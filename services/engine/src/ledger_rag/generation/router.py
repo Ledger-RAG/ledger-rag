@@ -326,24 +326,29 @@ class RouterProvider:
         provider: Provider,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
+        temperature: float | None,
         budget: float | None,
     ) -> dict[str, Any]:
         """One route's completion; running out of ``budget`` is a retryable failure."""
         if budget is None:
-            return await provider.complete(messages, tools)
+            return await provider.complete(messages, tools, temperature=temperature)
         scope = asyncio.timeout(budget)
         try:
             # With another provider waiting, failing over beats retrying the same one.
             async with scope:
                 with retry_budget(budget, 0):
-                    return await provider.complete(messages, tools)
+                    return await provider.complete(messages, tools, temperature=temperature)
         except TimeoutError:
             if not scope.expired():
                 raise
             raise _RouteTimeout("LLM provider timed out", kind="unavailable") from None
 
     async def complete(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        temperature: float | None = None,
     ) -> dict[str, Any]:
         wanted = estimate_tokens(messages, tools) + self._output_tokens
         last: _Failure | None = None
@@ -371,7 +376,11 @@ class RouterProvider:
             started = time.monotonic()
             try:
                 result = await self._attempt(
-                    route.provider, messages, tools, self._time_budget(position, remaining)
+                    route.provider,
+                    messages,
+                    tools,
+                    temperature,
+                    self._time_budget(position, remaining),
                 )
             except ProviderError as error:
                 elapsed = time.monotonic() - started

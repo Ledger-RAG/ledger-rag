@@ -18,6 +18,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from ledger_rag.core.config import Settings
 from ledger_rag.generation.evidence import CITATION_VALIDATION_FAILURES
 from ledger_rag.observability.spans import safe_span
+from ledger_rag.orchestration.numeric import SOLVER_OUTCOMES
 
 
 class BodyTooLarge(HTTPException):
@@ -63,6 +64,7 @@ class Metrics:
         # is owned by the reranking retrievers and registered through their ``collectors()``.
         self.citation_failures = CITATION_VALIDATION_FAILURES
         self.registry.register(CITATION_VALIDATION_FAILURES)
+        self.registry.register(SOLVER_OUTCOMES)
 
 
 def configure_telemetry(settings: Settings) -> TracerProvider | None:

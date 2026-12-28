@@ -139,6 +139,12 @@ sequenceDiagram
         API-->>Client: Evidence event, not a final answer
     end
     Note over API,Client: Safe activity events describe actual stages, never private reasoning
+    opt Question asks for a figure or a calculation
+        RAG->>LLM: Page of evidence, 3 samples in chat, 1 in voice
+        LLM-->>RAG: One expression per sample
+        RAG->>RAG: Bind numbers to cited spans, execute, vote, write the sentence
+        Note over RAG: With a valid program, go to validation. Otherwise continue below
+    end
     RAG->>LLM: Instructions plus untrusted evidence
     opt Chat requests tools
         loop Up to LEDGER_MAX_TOOL_ROUNDS rounds, at most 4 calls each
@@ -174,7 +180,9 @@ Citation validation checks references and required citation structure, then
 numeric provenance: each number in a sentence must match that sentence's cited
 evidence or a program result bound to those citations. The calculator is an
 evidence-bound program: operands are exact cited spans, earlier steps or small
-constants, so the model cannot type its own inputs. This still does **not** prove
+constants, so the model cannot type its own inputs. The
+[numeric route](CHAT_API.md#calculated-answers), shared by chat and voice, binds a program the
+model wrote to the same calculator and composes the sentence in code. This still does **not** prove
 semantic entailment or that the model chose the right operands; the optional
 LettuceDetect verifier is an unmeasured, chat-only signal, and the abstention
 thresholds are uncalibrated. See [grounded calculation](CHAT_API.md#grounded-calculation-and-verification).

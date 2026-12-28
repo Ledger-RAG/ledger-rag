@@ -128,7 +128,9 @@ memory $0.008/GiB-h.
    evidence and the same reader.
 5. Production: route chat numeric questions through the solver (sampled programs,
    evidence-bound operands already enforced by `generation.program`); voice keeps
-   one greedy sample within its latency budget.
+   one greedy sample within its latency budget. **Built 2026-12-29**, see
+   [calculated answers](../CHAT_API.md#calculated-answers); the served route has no
+   quality or latency measurement with a real model yet.
 
 ## Rejected or deferred
 

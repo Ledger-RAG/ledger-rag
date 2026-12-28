@@ -2,12 +2,15 @@
 
 ::
 
-    START -> plan -> model <-> tools
-               |       |
-               |   self_verify -> model            (at most ``max_repairs`` rewrites)
-               |       |
-               +-> validation -> END
+    START -> plan -> solve -> model <-> tools
+               |       |        |
+               |       |   self_verify -> model    (at most ``max_repairs`` rewrites)
+               |       |        |
+               +-------+-> validation -> END
 
+* ``solve`` answers questions for a figure or a calculation from sampled programs
+  (``orchestration.numeric``). Other questions, and those it finds no answer for, go on to
+  ``model``.
 * ``model`` may call tools for ``max_tool_rounds`` rounds. Rounds in which the calculator only
   reported unusable arguments are free, up to ``MAX_CORRECTIONS``. When the rounds are used up
   the model is asked once more without tools, so work already done always ends in an answer or
@@ -39,6 +42,7 @@ from ledger_rag.core.contracts import Provider
 from ledger_rag.core.models import (
     MAX_CALCULATIONS,
     Calculation,
+    Chunk,
     Citation,
     Hit,
     Principal,
@@ -57,10 +61,12 @@ from ledger_rag.generation.evidence import (
     read_answer,
     validate_citations,
 )
+from ledger_rag.generation.passages import Source
 from ledger_rag.generation.tools import CALCULATOR, SEARCH_EVIDENCE
 from ledger_rag.generation.verification import AnswerVerifier
 from ledger_rag.observability.spans import safe_span
 from ledger_rag.orchestration.activity import ActivityCallback, activity
+from ledger_rag.orchestration.numeric import NumericSolver, Solved
 from ledger_rag.planning.planner import Planner, QueryPlan, recall
 
 logger = structlog.get_logger()
@@ -86,6 +92,8 @@ class ChatState(TypedDict, total=False):
 
     messages: list[dict[str, Any]]
     citations: list[Citation]
+    # The retrieved chunk behind each citation id; tool results have none.
+    chunks: dict[str, Chunk]
     evidence_ids: set[str]
     pending_calls: list[dict[str, Any]]
     tool_count: int
@@ -120,6 +128,7 @@ class ChatContext:
     # Optional explicit plan; otherwise the plan recorded by RagService.retrieve is reused.
     plan: QueryPlan | None = None
     planner: Planner | None = None
+    solver: NumericSolver | None = None
     external: ExternalSession | None = None
     max_repairs: int = 1
     # An optional step (a repair, a model check, a refinement) starts only with more time left.
@@ -154,9 +163,12 @@ class ChatContext:
 
 def initial_state(hits: Sequence[Hit]) -> ChatState:
     """Entry state from the first authorized retrieval; ``model`` builds the prompt."""
+    citations = citations_from_hits(list(hits))
+    chunks = {hit.chunk.id: hit.chunk for hit in hits}  # in the order of the citations
     return ChatState(
         messages=[],
-        citations=citations_from_hits(list(hits)),
+        citations=citations,
+        chunks={c.id: chunk for c, chunk in zip(citations, chunks.values(), strict=False)},
         evidence_ids={hit.chunk.id for hit in hits},
         pending_calls=[],
         tool_count=0,
@@ -209,10 +221,41 @@ async def plan(state: ChatState, runtime: Runtime[ChatContext]) -> ChatState:
     return {"plan": summary, "refused": refused}
 
 
-def after_plan(state: ChatState, runtime: Runtime[ChatContext]) -> Literal["model", "validation"]:
+def after_plan(state: ChatState, runtime: Runtime[ChatContext]) -> Literal["solve", "validation"]:
     if state["refused"] or not (state["citations"] or runtime.context.principal is not None):
         return "validation"
-    return "model"
+    return "solve"
+
+
+def sources(state: ChatState) -> list[Source]:
+    chunks = state["chunks"]
+    return [Source(c, chunks[c.id]) for c in state["citations"] if c.id in chunks]
+
+
+def solved_update(state: ChatState, solved: Solved) -> ChatState:
+    return {
+        "content": solved.content,
+        "citations": [solved.citations.get(c.id, c) for c in state["citations"]],
+        "calculations": solved.calculations,
+        "model": solved.model,
+    }
+
+
+async def solve(state: ChatState, runtime: Runtime[ChatContext]) -> ChatState:
+    context = runtime.context
+    if context.solver is None:
+        return {}
+    solved = await context.solver.answer(
+        context.query,
+        sources(state),
+        remaining=context.remaining(),
+        on_activity=context.on_activity,
+    )
+    return solved_update(state, solved) if solved else {}
+
+
+def after_solve(state: ChatState) -> Literal["model", "validation"]:
+    return "validation" if state["content"] else "model"
 
 
 async def model(state: ChatState, runtime: Runtime[ChatContext]) -> ChatState:
@@ -387,8 +430,8 @@ _INSTRUCTIONS = {
     ),
     "unsupported_numbers": (
         "The unsupported_numbers are not in the evidence that their sentence cites, or have "
-        "another scale there. Copy each number as the evidence states it, with its table_scale, "
-        "cite the evidence that contains it, and leave out numbers without evidence."
+        "another scale or sign there. Copy each number as the evidence states it, with its "
+        "table_scale, cite the evidence that contains it, and leave out numbers without evidence."
     ),
 }
 
@@ -541,11 +584,13 @@ async def validation(state: ChatState, runtime: Runtime[ChatContext]) -> ChatSta
 def add_answer_nodes(builder: Any) -> None:
     """The nodes and edges both graphs share; the caller decides where ``plan`` leads."""
     builder.add_node("plan", plan)
+    builder.add_node("solve", solve)
     builder.add_node("model", model)
     builder.add_node("tools", tools)
     builder.add_node("self_verify", self_verify)
     builder.add_node("validation", validation)
     builder.add_edge(START, "plan")
+    builder.add_conditional_edges("solve", after_solve)
     builder.add_conditional_edges("model", after_model)
     builder.add_edge("tools", "model")
     builder.add_conditional_edges("self_verify", after_self_verify)
@@ -563,9 +608,9 @@ CHAT_GRAPH = _build_graph()
 
 
 def recursion_limit(context: ChatContext) -> int:
-    """Static bound on supersteps: plan, tool rounds, every attempt with its check, validation."""
+    """Static bound on supersteps: plan and solve, tool rounds, attempts with checks, validation."""
     rounds = context.max_tool_rounds + MAX_CORRECTIONS
-    return 2 * rounds + 2 * (context.max_repairs + 1) + 4
+    return 2 * rounds + 2 * (context.max_repairs + 1) + 5
 
 
 async def run_chat(state: ChatState, context: ChatContext) -> ChatState:

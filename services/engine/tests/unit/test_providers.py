@@ -1103,3 +1103,24 @@ async def test_extractive_states_the_scale_of_a_quoted_table_row() -> None:
     }
     result = await ExtractiveProvider().complete([message])
     assert result["content"] == "Net sales | $391,035 (in millions) [C1]"
+
+
+async def test_a_call_can_replace_the_configured_temperature() -> None:
+    configured = settings().model_copy(update={"llm_temperature": 0.2, "llm_seed": 7})
+    provider = OpenAIProvider(configured)
+    requests = await transport(provider, {"choices": [{"message": {"content": "ok"}}]})
+    question = [{"role": "user", "content": "q"}]
+    for temperature in (None, 0.0, 0.7):
+        await provider.complete(question, temperature=temperature)
+    bodies = [json.loads(request.content) for request in requests]
+    assert [body["temperature"] for body in bodies] == [0.2, 0.0, 0.7]
+    # A fixed seed would return the same text for every stochastic sample.
+    assert [body.get("seed") for body in bodies] == [7, 7, None]
+    await provider.close()
+
+    messages_api = AnthropicProvider(settings("anthropic"))
+    requests = await transport(messages_api, {"content": [{"type": "text", "text": "ok"}]})
+    for temperature in (None, 0.7):
+        await messages_api.complete(question, temperature=temperature)
+    assert [json.loads(r.content).get("temperature") for r in requests] == [None, 0.7]
+    await messages_api.close()

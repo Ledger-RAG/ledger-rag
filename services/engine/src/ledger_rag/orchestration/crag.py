@@ -4,7 +4,7 @@
 
     plan -> grade_evidence -> refine_query -> grade_evidence      (<= 2 refinements)
                    |
-                   +-> model <-> tools -> self_verify -> validation   (see ``chat``)
+                   +-> solve -> model <-> tools -> self_verify -> validation   (see ``chat``)
 
 * ``grade_evidence`` scores coverage of the question's entities, fiscal periods and
   numeric spans over the authorized evidence, deterministically. An optional
@@ -386,11 +386,11 @@ async def grade_evidence(state: CragState, runtime: Runtime[CragContext]) -> Cra
     return {"grade": grade, "next_step": step, "abstain_reason": reason}
 
 
-def after_grade(state: CragState) -> Literal["refine_query", "model", "validation"]:
+def after_grade(state: CragState) -> Literal["refine_query", "solve", "validation"]:
     step = state["next_step"]
     if step == "refine":
         return "refine_query"
-    return "validation" if step == "abstain" else "model"
+    return "validation" if step == "abstain" else "solve"
 
 
 async def refine_query(state: CragState, runtime: Runtime[CragContext]) -> CragState:
@@ -401,7 +401,7 @@ async def refine_query(state: CragState, runtime: Runtime[CragContext]) -> CragS
         raise CragError("Query refinement requires an authenticated principal and a grade")
     tried = list(state["queries_tried"])
     rounds = state["retrieval_rounds"] + 1
-    citations = list(state["citations"])
+    citations, chunks = list(state["citations"]), dict(state["chunks"])
     known_chunks = set(state["evidence_ids"])
     added = 0
     async with activity(context.on_activity, "planning", span_name="rag.crag.refine") as span:
@@ -431,7 +431,9 @@ async def refine_query(state: CragState, runtime: Runtime[CragContext]) -> CragS
                 if hit.chunk.id in known_chunks or len(citations) >= MAX_CITATIONS:
                     continue
                 known_chunks.add(hit.chunk.id)
-                citations.append(citation_from_hit(hit, len(citations) + 1))
+                citation = citation_from_hit(hit, len(citations) + 1)
+                citations.append(citation)
+                chunks[citation.id] = hit.chunk
                 added += 1
             exhausted = added == 0
         span.set_attribute("rag.crag.round", rounds)
@@ -439,6 +441,7 @@ async def refine_query(state: CragState, runtime: Runtime[CragContext]) -> CragS
         span.set_attribute("rag.crag.exhausted", exhausted)
     return {
         "citations": citations,
+        "chunks": chunks,
         "evidence_ids": known_chunks,
         "retrieval_rounds": rounds,
         "queries_tried": tried,

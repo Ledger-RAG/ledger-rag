@@ -13,6 +13,7 @@ from ledger_rag.core.models import Document
 from ledger_rag.evaluation.benchmarks import service
 from ledger_rag.generation.providers import OpenAIProvider, ProviderError, make_provider
 from ledger_rag.ingestion.chunking import chunk_document
+from ledger_rag.orchestration.numeric import SERVED_PROMPT
 from ledger_rag.retrieval.qdrant import QdrantRetriever
 
 TABLES = {
@@ -78,16 +79,25 @@ class Replay:
 
     model = "replay"
 
-    def __init__(self, *, failing: str = "", ledger_failing: str = "") -> None:
+    def __init__(self, *, failing: str = "", ledger_failing: str = "", solves: bool = True) -> None:
+        self.solves = solves
         self.failing, self.ledger_failing = failing, ledger_failing
         self.raw_evidence: dict[str, str] = {}
         self.calls = 0
 
     async def complete(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        temperature: float | None = None,
     ) -> dict[str, Any]:
         self.calls += 1
         system, user = messages[0]["content"], messages[1]["content"]
+        if system == SERVED_PROMPT:
+            if self.solves and CHANGE in user:
+                return {"content": "FACTS:\n- net sales\nPROGRAM: 4820 - 4310"}
+            return {"content": "NO_ANSWER"}
         if system == service.RAW_PROMPT:
             evidence, question = user.rsplit("\n\nQuestion: ", 1)
             self.raw_evidence[question] = evidence
@@ -371,3 +381,21 @@ def test_page_metrics_follow_the_first_gold_page(
 ) -> None:
     metrics = service._page_metrics(rank)
     assert metrics == {"page_hit": hit, "page_recall@3": recall, "page_mrr@3": mrr}
+
+
+async def test_the_calculated_answer_route_is_measured_and_can_be_switched_off(
+    tmp_path: Path, workload: service.Workload
+) -> None:
+    model = ("--llm-base-url", "http://127.0.0.1:9/v1", "--llm-model", "replay")
+    before = service.solver_outcomes("chat").get("answered", 0)
+    result = await service.run(arguments(tmp_path, *model), workload, provider=Replay())
+    ledger = result["arms"]["ledger"]
+    assert ledger["metrics"]["accuracy"]["mean"] == 1.0
+    assert result["solver_outcomes"]["answered"] > before
+    assert ledger["figure_sources"] == {"calculation": 1, "text": 3}
+
+    off = arguments(tmp_path / "off", *model, "--solver-samples", "0")
+    assert service.build_settings(off).solver_enabled is False
+    seen = service.solver_outcomes("chat")
+    await service.run(off, workload, provider=Replay())
+    assert service.solver_outcomes("chat") == seen

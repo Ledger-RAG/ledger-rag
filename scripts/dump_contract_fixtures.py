@@ -102,7 +102,11 @@ class ScriptedProvider:
         self.calls = 0
 
     async def complete(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        temperature: float | None = None,
     ) -> dict[str, Any]:
         self.calls += 1
         current, prior = self.ids["aurora-2025"], self.ids["aurora-2024"]
@@ -239,7 +243,11 @@ async def external_scenario() -> tuple[Answer, list[Activity], Evidence]:
             self.calls = 0
 
         async def complete(
-            self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            *,
+            temperature: float | None = None,
         ) -> dict[str, Any]:
             self.calls += 1
             if self.calls == 1:

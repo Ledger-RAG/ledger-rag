@@ -184,9 +184,13 @@ class ExtractiveProvider:
     model = "extractive-demo"
 
     async def complete(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        temperature: float | None = None,
     ) -> dict[str, Any]:
-        del tools
+        del tools, temperature
         content = ""
         for message in reversed(messages):
             if message.get("role") != "user":
@@ -344,7 +348,11 @@ class OpenAIProvider(_HTTPProvider):
         self._extra_body = dict(settings.llm_extra_body)
 
     async def complete(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        temperature: float | None = None,
     ) -> dict[str, Any]:
         if self._tool_mode == "off":
             tools = None
@@ -362,6 +370,10 @@ class OpenAIProvider(_HTTPProvider):
             "messages": wire_messages,
             **self._generation,
         }
+        if temperature is not None:
+            body["temperature"] = temperature
+            if temperature > 0:
+                body.pop("seed", None)  # One fixed seed would make every sample the same.
         hint = ""
         if tools and self._tool_mode == "native":
             body["tools"] = tools
@@ -443,7 +455,11 @@ class AnthropicProvider(_HTTPProvider):
         super().__init__(settings)
 
     async def complete(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        temperature: float | None = None,
     ) -> dict[str, Any]:
         system: list[str] = []
         wire_messages: list[dict[str, Any]] = []
@@ -492,8 +508,10 @@ class AnthropicProvider(_HTTPProvider):
                 "max_tokens": self._max_tokens or self.DEFAULT_MAX_TOKENS,
                 "messages": wire_messages,
             }
-            if self._temperature is not None:
-                body["temperature"] = self._temperature
+            if temperature is None:
+                temperature = self._temperature
+            if temperature is not None:
+                body["temperature"] = temperature
             if system:
                 body["system"] = "\n\n".join(system)
             if tools:

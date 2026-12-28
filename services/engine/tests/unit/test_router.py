@@ -39,12 +39,18 @@ class Fake:
         self.model = model
         self.outcomes = list(outcomes)
         self.calls = 0
+        self.temperatures: list[float | None] = []
         self.closed = False
 
     async def complete(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        temperature: float | None = None,
     ) -> dict[str, Any]:
         self.calls += 1
+        self.temperatures.append(temperature)
         outcome = (
             self.outcomes.pop(0) if self.outcomes else {"content": self.model, "tool_calls": []}
         )
@@ -297,7 +303,9 @@ async def test_deadline_is_propagated() -> None:
 
 async def test_deadline_expiring_between_providers_reports_last_failure() -> None:
     class SlowFailure(Fake):
-        async def complete(self, messages: Any, tools: Any = None) -> dict[str, Any]:
+        async def complete(
+            self, messages: Any, tools: Any = None, *, temperature: Any = None
+        ) -> dict[str, Any]:
             await asyncio.sleep(0.2)
             raise UNAVAILABLE
 
@@ -313,7 +321,9 @@ async def test_cancellation_releases_probe_and_quota() -> None:
     clock = Clock()
 
     class Hang(Fake):
-        async def complete(self, messages: Any, tools: Any = None) -> dict[str, Any]:
+        async def complete(
+            self, messages: Any, tools: Any = None, *, temperature: Any = None
+        ) -> dict[str, Any]:
             await asyncio.sleep(10)
             return {}
 
@@ -346,7 +356,9 @@ async def test_rejected_call_refunds_rpm_rpd_and_tpm(kind: str) -> None:
 
 async def test_cancelled_call_refunds_rpm_and_rpd() -> None:
     class Hang(Fake):
-        async def complete(self, messages: Any, tools: Any = None) -> dict[str, Any]:
+        async def complete(
+            self, messages: Any, tools: Any = None, *, temperature: Any = None
+        ) -> dict[str, Any]:
             await asyncio.sleep(10)
             return {}
 
@@ -375,7 +387,9 @@ async def test_concurrent_cancellation_cannot_admit_a_second_probe() -> None:
     clock = Clock()
 
     class Hang(Fake):
-        async def complete(self, messages: Any, tools: Any = None) -> dict[str, Any]:
+        async def complete(
+            self, messages: Any, tools: Any = None, *, temperature: Any = None
+        ) -> dict[str, Any]:
             await asyncio.sleep(10)
             return {}
 
@@ -406,7 +420,9 @@ async def test_every_completion_names_the_model_that_answered_it() -> None:
 
 
 class Hang(Fake):
-    async def complete(self, messages: Any, tools: Any = None) -> dict[str, Any]:
+    async def complete(
+        self, messages: Any, tools: Any = None, *, temperature: Any = None
+    ) -> dict[str, Any]:
         self.calls += 1
         await asyncio.sleep(30)
         return {}
@@ -625,3 +641,11 @@ async def test_transport_failure_is_retryable() -> None:
 
 def test_no_fallback_returns_plain_provider() -> None:
     assert isinstance(make_provider(llm_settings()), OpenAIProvider)
+
+
+async def test_the_temperature_of_a_call_reaches_the_primary_and_the_fallback() -> None:
+    primary = Fake("primary", ProviderError("down", kind="unavailable"))
+    fallback = Fake("fallback")
+    routed, _ = router(primary, fallback, Clock())
+    await routed.complete(MESSAGES, temperature=0.7)
+    assert primary.temperatures == fallback.temperatures == [0.7]

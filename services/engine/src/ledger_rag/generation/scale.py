@@ -476,7 +476,12 @@ class _Reader:
         local = row or column
         declaration = local or self.caption
         if mention.scale != 1 or mention.unit not in {None, "currency"}:
-            self.mentions[index] = replace(mention, cell=True)
+            # "(4.8%)" is a remark in a sentence, but alone in a cell it is a negative.
+            pipe = self.text.rfind("|", 0, mention.start)
+            alone = pipe >= 0 and not self.text[pipe + 1 : mention.start].strip(" ")
+            negative = alone and mention.text.startswith("(")
+            value = -abs(mention.value) if negative else mention.value
+            self.mentions[index] = replace(mention, cell=True, value=value)
             return
         if declaration and declaration.currency and kind in {None, "per_share", "per_unit"}:
             currency = currency or declaration.currency

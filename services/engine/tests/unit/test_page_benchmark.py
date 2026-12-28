@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from ledger_rag.core.models import Chunk, Document, Hit
+from ledger_rag.core.models import Chunk, Document, Hit, Principal
 from ledger_rag.evaluation import figures
 from ledger_rag.evaluation.benchmarks import pages, service
 from ledger_rag.evaluation.evidence import text_key
@@ -78,8 +78,45 @@ def test_recorded_texts_are_exactly_what_ingestion_embeds(tmp_path: Path) -> Non
         documents=[page],
     )
     out = tmp_path / "texts.jsonl.gz"
-    assert pages.write_texts(workload, "v1", out) == {"texts": 2}
+    planned = ["Quillon net sales 2023", "What were net sales?"]
+    assert pages.write_texts(workload, "v1", out, planned) == {"texts": 3}
     with gzip.open(out, "rt") as lines:
         rows = [json.loads(line) for line in lines]
     assert {row["kind"] for row in rows} == {"doc", "query"}
     assert all(row["key"] == text_key(row["text"]) for row in rows)
+
+
+async def test_the_parts_the_planner_searches_for_are_recorded() -> None:
+    def page(company: str) -> Document:
+        return Document(
+            id=company,
+            tenant_id=service.TENANT,
+            title=f"{company} 10-K 2023",
+            text="Net sales were 4,820 million.",
+            source=f"test://{company}",
+            published_at=date(2023, 12, 31),
+            metadata={"company": company},
+        )
+
+    question = "Compare net sales of Quillon Foods and Marrow Freight in 2023"
+    workload = service.Workload(
+        name="t",
+        split="dev",
+        sha256="0",
+        cases=[
+            service.Case(
+                id="q",
+                question=question,
+                gold=figures.Gold(value=1),
+                gold_documents=(),
+                cluster="q",
+            )
+        ],
+        documents=[page("Quillon Foods"), page("Marrow Freight")],
+    )
+    who = Principal(subject="b", tenant_id=service.TENANT, groups=[])
+    asked = await pages.planned_questions(
+        _parse("retrieval", "--dataset", "financebench"), workload, who
+    )
+    assert len(asked) >= 2
+    assert any("Quillon" in q and "Marrow" not in q for q in asked)

@@ -1,4 +1,5 @@
 from datetime import date
+from decimal import Decimal
 
 import pytest
 
@@ -136,3 +137,11 @@ def test_notes_and_questions() -> None:
     assert not is_scale_note("Revenue was 5 (in millions)")
     assert question_scale("What is net AR (in USD millions)?") == "million"
     assert question_scale("How many homes, and by how many millions did it grow?") is None
+
+
+def test_a_bracketed_percentage_is_negative_only_alone_in_a_table_cell() -> None:
+    table = "| | 2024 | 2023 |\n|---|---|---|\n| Growth | (4.8%) | 7.5% |\n| Tax | 31 (5.2%) | 30 |"
+    values = [mention.value for mention in evidence_numbers(citation(table)) if mention.unit]
+    assert values == [Decimal("-4.8"), Decimal("7.5"), Decimal("5.2")]
+    prose = evidence_numbers(citation("Revenue fell $20 million (4.8%)."))
+    assert prose[-1].value == Decimal("4.8")
