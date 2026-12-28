@@ -458,7 +458,7 @@ async def test_hybrid_filters_before_retrieval_and_defense_in_depth() -> None:
     assert kwargs["query"].fusion == models.Fusion.RRF
     query_filter = kwargs["query_filter"]
     assert query_filter.must[0].match.value == "tenant"
-    assert query_filter.must[1].should[0].values_count.lte == 0
+    assert query_filter.must[1].should[0].is_empty.key == "allowed_groups"
     assert query_filter.must[1].should[1].match.any == ["finance"]
     assert query.as_of is not None
     assert query_filter.must[2].range.lte == query.as_of.toordinal()
@@ -660,6 +660,7 @@ async def test_unready_reason_is_logged_once_and_names_the_cause(
             await retriever.search(
                 QueryRequest(question="revenue"), Principal(subject="u", tenant_id="tenant")
             )
+    logs = [log for log in logs if log["event"] != "upstream_retry"]
     assert [(log["event"], log["reason"]) for log in logs] == [("retrieval_not_ready", reason)]
     assert text in logs[0]["detail"] and "secret-host" not in str(logs)
     assert error.value.reason == reason and str(error.value) == logs[0]["detail"]
@@ -1051,3 +1052,61 @@ async def test_ann_readiness_rejects_partitioning_drift_in_both_directions() -> 
         assert not await retriever.ready()
         await retriever._embedding_client.aclose()
         await other._embedding_client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("url", "reused"),
+    [("http://qdrant:6333", 0), ("http://10.0.0.5:6333", 0), ("https://x.cloud.test:6333", 20)],
+)
+async def test_only_tls_connections_to_qdrant_are_reused(url: str, reused: int) -> None:
+    retriever = QdrantRetriever(
+        Settings(
+            demo_token=SecretStr("demo-test-token"),
+            qdrant_url=url,
+            retrieval_backend="qdrant",
+            embedding_base_url="http://embedding.test/v1",
+        )
+    )
+    try:
+        limits = retriever._client._client._rest_args["limits"]
+        assert limits.max_keepalive_connections == reused
+    finally:
+        await retriever.close()
+
+
+LOST = ResponseHandlingException(httpx.RemoteProtocolError("server disconnected"))
+
+
+@pytest.mark.parametrize("step", ["get_collection", "query_points"])
+async def test_a_search_survives_a_dropped_connection(
+    step: str, no_retry_sleep: list[float]
+) -> None:
+    retriever, client, requests = await store()
+    reply = {
+        "get_collection": client.get_collection.return_value,
+        "query_points": SimpleNamespace(points=[]),
+    }[step]
+    client.query_points.return_value = SimpleNamespace(points=[])
+    getattr(client, step).side_effect = [LOST, reply]
+    who = Principal(subject="u", tenant_id="tenant")
+    assert await retriever.search(QueryRequest(question="revenue"), who) == []
+    assert getattr(client, step).await_count == 2
+    assert len(requests) == 1, "the question is embedded once"
+    await retriever.close()
+
+
+async def test_a_search_gives_up_when_the_server_stays_away_or_refuses(
+    no_retry_sleep: list[float],
+) -> None:
+    retriever, client, _ = await store()
+    who = Principal(subject="u", tenant_id="tenant")
+    client.query_points.side_effect = LOST
+    with pytest.raises(RetrievalError, match="unreachable"):
+        await retriever.search(QueryRequest(question="revenue"), who)
+    assert client.query_points.await_count == 1 + retriever._retry.max_retries
+    client.query_points.reset_mock()
+    client.query_points.side_effect = UnexpectedResponse(400, "", b"", httpx.Headers())
+    with pytest.raises(RetrievalError, match="HTTP 400"):
+        await retriever.search(QueryRequest(question="revenue"), who)
+    assert client.query_points.await_count == 1
+    await retriever.close()

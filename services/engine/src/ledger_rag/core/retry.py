@@ -1,9 +1,9 @@
 """Deadline-aware retries with full jitter for idempotent upstream HTTP calls.
 
-Only the provider, embedding and reranker requests use this. They are pure
-computations, so repeating them is safe; a retried LLM call can still be billed
-twice. Qdrant writes are not retried here: ``retrieval.qdrant`` retries each
-idempotent step itself and keeps an unfinished document hidden.
+Provider, embedding and reranker requests and Qdrant searches use this. They change
+nothing, so repeating them is safe; a retried LLM call can still be billed twice.
+Qdrant writes are not retried here: ``retrieval.qdrant`` retries each idempotent
+step itself and keeps an unfinished document hidden.
 
 Request handlers open a :func:`retry_budget` scope holding the request deadline and
 an optional retry cap (voice allows at most one retry). A retry happens only when
@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+from typing import TypeVar
 
 import httpx
 import structlog
@@ -27,6 +28,7 @@ import structlog
 from ledger_rag.core.config import Settings
 
 logger = structlog.get_logger(__name__)
+T = TypeVar("T")
 
 RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504, 529})
 MIN_ATTEMPT_SECONDS = 0.25
@@ -107,9 +109,7 @@ async def send_with_retries(
     the last transport error.
     """
     budget = _budget.get()
-    retries = policy.max_retries
-    if budget is not None and budget.max_retries is not None:
-        retries = min(retries, budget.max_retries)
+    retries = _retries(policy, budget)
     attempt = 0
     while True:
         status: int | None = None
@@ -143,6 +143,41 @@ async def send_with_retries(
             delay_ms=round(delay * 1000),
         )
         await _sleep(delay)
+
+
+async def call_with_retries(
+    call: Callable[[], Awaitable[T]],
+    policy: RetryPolicy,
+    *,
+    operation: str,
+    retryable: Callable[[Exception], bool],
+) -> T:
+    """Repeat a call that failed with an error ``retryable`` accepts, within budget."""
+    budget = _budget.get()
+    retries = _retries(policy, budget)
+    attempt = 0
+    while True:
+        try:
+            return await call()
+        except Exception as exc:
+            delay = _backoff(policy, attempt)
+            if attempt >= retries or not retryable(exc) or not _fits(budget, delay):
+                raise
+        attempt += 1
+        logger.info(
+            "upstream_retry",
+            operation=operation,
+            attempt=attempt,
+            status=None,
+            delay_ms=round(delay * 1000),
+        )
+        await _sleep(delay)
+
+
+def _retries(policy: RetryPolicy, budget: _Budget | None) -> int:
+    if budget is None or budget.max_retries is None:
+        return policy.max_retries
+    return min(policy.max_retries, budget.max_retries)
 
 
 def _backoff(policy: RetryPolicy, attempt: int) -> float:

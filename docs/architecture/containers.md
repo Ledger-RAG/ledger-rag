@@ -74,7 +74,7 @@ No owner is recorded for any unit.
 - The token-bucket rate limiter, admission slots, failure-audit bounds, LLM router state and write coordination are per process.
   More engine replicas need shared quotas and durable coordination ([release gates](../ARCHITECTURE.md#6-release-and-scaling-constraints)).
 - `POST /v1/documents` takes a slot from the capacity that chat queries use; voice queries of a principal with the `voice` role have reserved slots ([app.py](../../services/engine/src/ledger_rag/api/app.py#L356-L374), [app.py](../../services/engine/src/ledger_rag/api/app.py#L430-L452)).
-- A started index write runs to its end even if the request is cancelled, so an ingest 504 does not mean nothing was written ([qdrant.py](../../services/engine/src/ledger_rag/retrieval/qdrant.py#L346-L384)).
+- A started index write runs to its end even if the request is cancelled, so an ingest 504 does not mean nothing was written ([qdrant.py](../../services/engine/src/ledger_rag/retrieval/qdrant.py#L364-L402)).
 
 ## Evidence and gaps
 

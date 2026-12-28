@@ -66,6 +66,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Literal, TypeVar, cast
+from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import httpx
@@ -78,7 +79,12 @@ from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedR
 
 from ledger_rag.core.config import Settings
 from ledger_rag.core.models import Chunk, Hit, Principal, QueryRequest
-from ledger_rag.core.retry import RETRYABLE_STATUS, RetryPolicy, send_with_retries
+from ledger_rag.core.retry import (
+    RETRYABLE_STATUS,
+    RetryPolicy,
+    call_with_retries,
+    send_with_retries,
+)
 from ledger_rag.generation.providers import _endpoint
 from ledger_rag.ingestion.chunking import contextual_text
 from ledger_rag.retrieval import ann
@@ -221,6 +227,17 @@ async def _both(first: Coroutine[Any, Any, object], second: Coroutine[Any, Any, 
     return result.result()
 
 
+def _connection_limits(url: str) -> httpx.Limits:
+    """Reuse connections only where opening one is expensive (TLS).
+
+    On a reused connection Qdrant holds back the end of a reply until the client has
+    acknowledged the start, which took 45 ms per search measured between two containers; a new
+    plain connection took under 1 ms. qdrant-client makes this exception for localhost only.
+    """
+    reuse = 0 if urlsplit(url).scheme == "http" else 20
+    return httpx.Limits(max_connections=100, max_keepalive_connections=reuse)
+
+
 class QdrantRetriever:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -230,6 +247,7 @@ class QdrantRetriever:
             url=settings.qdrant_url,
             api_key=settings.qdrant_api_key.get_secret_value() if settings.qdrant_api_key else None,
             timeout=math.ceil(min(settings.query_deadline_seconds, 120)),
+            limits=_connection_limits(settings.qdrant_url),
         )
         self._embedding_client = httpx.AsyncClient(
             timeout=httpx.Timeout(settings.llm_timeout_seconds, connect=5),
@@ -551,6 +569,9 @@ class QdrantRetriever:
         """Validate the collection; ``create`` is only legal inside ``_exclusive``."""
         with self._qdrant_errors():
             await self._validate_collection(create=create)
+
+    async def _compatible(self) -> None:
+        await self._ensure_collection(create=False)
 
     async def _validate_collection(self, *, create: bool) -> None:
         created = False
@@ -1210,8 +1231,10 @@ class QdrantRetriever:
 
     @staticmethod
     def _filter(query: QueryRequest, principal: Principal) -> models.Filter:
+        # ``is_empty`` is answered by the index. The equivalent ``values_count`` reads the payload
+        # of every point from disk, so a narrow search gets slower as the collection grows.
         acl: list[models.Condition] = [
-            models.FieldCondition(key="allowed_groups", values_count=models.ValuesCount(lte=0))
+            models.IsEmptyCondition(is_empty=models.PayloadField(key="allowed_groups"))
         ]
         if principal.groups:
             acl.append(
@@ -1244,6 +1267,22 @@ class QdrantRetriever:
         self._validated = True
         return hits
 
+    async def _read(self, call: Callable[[], Awaitable[T]]) -> T:
+        """One step of a search, repeated within the deadline if Qdrant is briefly unavailable."""
+
+        async def attempt() -> T:
+            with self._qdrant_errors():
+                return await call()
+
+        return await call_with_retries(
+            attempt,
+            self._retry,
+            operation="qdrant_search",
+            retryable=lambda exc: (
+                isinstance(exc, RetrievalError) and exc.reason == "index_unavailable"
+            ),
+        )
+
     async def _query_vector(self, question: str) -> list[float]:
         """Validate the collection and embed the question.
 
@@ -1252,8 +1291,8 @@ class QdrantRetriever:
         """
         text = [self._settings.embedding_query_prefix + question]
         if self._validated:
-            return (await _both(self._ensure_collection(create=False), self._embed(text)))[0]
-        await self._ensure_collection(create=False)
+            return (await _both(self._read(self._compatible), self._embed(text)))[0]
+        await self._read(self._compatible)
         return (await self._embed(text))[0]
 
     async def _search(self, query: QueryRequest, principal: Principal) -> list[Hit]:
@@ -1287,7 +1326,7 @@ class QdrantRetriever:
                     )
                 )
         else:
-            await self._ensure_collection(create=False)
+            await self._read(self._compatible)
         if fusion in {"hybrid", "sparse"}:
             sparse = _sparse(query.question, document=False)
             if self._ann_profile is not None:
@@ -1315,15 +1354,18 @@ class QdrantRetriever:
         # prefetch pool); the common, clean case still costs a single top_k request.
         while len(hits) < query.top_k and offset < limit:
             page = min(query.top_k - len(hits), limit - offset)
-            result = await self._client.query_points(
-                self._collection,
-                prefetch=prefetch,
-                query=fusion_query,
-                query_filter=query_filter,
-                limit=page,
-                offset=offset,
-                with_payload=True,
-                with_vectors=False,
+            result = await self._read(
+                partial(
+                    self._client.query_points,
+                    self._collection,
+                    prefetch=prefetch,
+                    query=fusion_query,
+                    query_filter=query_filter,
+                    limit=page,
+                    offset=offset,
+                    with_payload=True,
+                    with_vectors=False,
+                )
             )
             offset += len(result.points)
             for point in result.points:

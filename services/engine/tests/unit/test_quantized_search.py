@@ -127,3 +127,39 @@ async def test_another_compression_mode_is_refused_until_migrated(collection: st
     finally:
         await built.close()
         await other.close()
+
+
+@pytest.mark.parametrize("strategy", ["legacy", "turbo4_oversample"])
+async def test_a_search_returns_only_what_the_reader_may_see(
+    collection: str, strategy: str
+) -> None:
+    public, finance, legal, foreign, later = _chunks(5)
+    chunks = [
+        public,
+        finance.model_copy(update={"allowed_groups": ["finance", "board"]}),
+        legal.model_copy(update={"allowed_groups": ["legal"]}),
+        foreign.model_copy(update={"tenant_id": "other"}),
+        later.model_copy(update={"published_at": date(2025, 1, 1)}),
+    ]
+    store = await _store(collection, "none", strategy)
+    query = QueryRequest(question="find item 0", top_k=10, as_of=date(2024, 12, 31))
+
+    async def seen(tenant: str, *groups: str) -> set[str]:
+        reader = Principal(subject="reader", tenant_id=tenant, groups=list(groups))
+        return {hit.chunk.id for hit in await store.search(query, reader)}
+
+    try:
+        await store.bootstrap()
+        await store.upsert(chunks)
+        assert await seen("acme") == {"c0"}
+        assert await seen("acme", "finance") == {"c0", "c1"}
+        assert await seen("acme", "board", "legal") == {"c0", "c1", "c2"}
+        assert await seen("other", "finance") == {"c3"}
+        assert await store.update_document_acl("acme", "d0", ["legal"]) == 1
+        assert await seen("acme") == set()
+        assert await store.update_document_acl("acme", "d1", []) == 1
+        assert await seen("acme") == {"c1"}
+        # Nothing had to be dropped after the search: the filter itself is right.
+        assert not store._rejected_points.collect()[0].samples
+    finally:
+        await store.close()
