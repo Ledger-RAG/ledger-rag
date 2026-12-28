@@ -653,10 +653,20 @@ class QdrantRetriever:
 
     async def _embed(self, texts: list[str]) -> list[list[float]]:
         size = self._settings.embedding_batch_size
-        vectors: list[list[float]] = []
-        for start in range(0, len(texts), size):
-            vectors.extend(await self._embed_batch(texts[start : start + size]))
-        return vectors
+        # The first batch shows whether the server shortens its vectors; see ``_embed_batch``.
+        first = await self._embed_batch(texts[:size])
+        limit = asyncio.Semaphore(self._settings.embedding_concurrency)
+
+        async def embed(start: int) -> list[list[float]]:
+            async with limit:
+                return await self._embed_batch(texts[start : start + size])
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                rest = [group.create_task(embed(start)) for start in range(size, len(texts), size)]
+        except BaseExceptionGroup as errors:
+            raise errors.exceptions[0] from None
+        return first + [vector for batch in rest for vector in batch.result()]
 
     async def probe_embeddings(self) -> int:
         """Embed a fixed word through the configured endpoint; the vector size."""
@@ -879,6 +889,8 @@ class QdrantRetriever:
                 )
             for point in points:
                 payload = point.payload or {}
+                if not isinstance(payload.get("allowed_groups"), list):
+                    continue  # Search refuses such a chunk, so its title is not shown either.
                 if isinstance(document := payload.get("document_id"), str):
                     heads.setdefault(document, payload)
             scanned += len(points)

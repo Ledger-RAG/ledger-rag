@@ -740,6 +740,28 @@ async def test_local_sdk_acl_asof_inclusive_and_tenant_scoped_replacement() -> N
     await retriever.close()
 
 
+async def test_document_heads_leave_out_what_search_refuses() -> None:
+    retriever, mock, _ = await store()
+    await mock.close()
+    retriever._client = AsyncQdrantClient(":memory:")
+    await retriever.upsert(
+        [
+            chunk(),
+            chunk("finance", document_id="finance", allowed_groups=["finance"]),
+            chunk("broken", document_id="broken"),
+        ]
+    )
+    # Written by something else: no ACL at all, which must not read as "public".
+    await retriever._client.delete_payload(
+        retriever._collection, keys=["allowed_groups"], points=[str(uuid5(NAMESPACE_URL, "broken"))]
+    )
+    seen = {head["document_id"] for head in await retriever.document_heads("tenant", [])}
+    assert seen == {"doc"}
+    everything = {head["document_id"] for head in await retriever.document_heads("tenant")}
+    assert everything == {"doc", "finance"}
+    await retriever.close()
+
+
 async def test_concurrent_searches_run_in_parallel() -> None:
     retriever, client, _ = await store()
     started, release = 0, asyncio.Event()

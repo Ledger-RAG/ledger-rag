@@ -115,6 +115,8 @@ class Settings(BaseSettings):
     # Summary cache version (``<prompt>/<model>``) a v3 collection was built from.
     chunk_summary_version: str = Field(default="", max_length=128, pattern=r"^[a-zA-Z0-9._:/@+-]*$")
     embedding_batch_size: int = Field(default=32, ge=1, le=2048)
+    # Batches of one document upload that are embedded at the same time.
+    embedding_concurrency: int = Field(default=4, ge=1, le=64)
     qdrant_quantization: Quantization = "none"
     qdrant_oversampling: float = Field(default=2.0, ge=1.0, le=16.0)
     # How many graph candidates a dense search visits: more finds more of the true nearest
