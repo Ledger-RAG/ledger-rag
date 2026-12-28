@@ -631,7 +631,7 @@ def _bind_evidence(
     )
 
 
-def _bind_question(raw: Any, step: int, question: str) -> _Value:
+def _bind_question(raw: Any, step: int, question: str, atoms: "_Atoms") -> _Value:
     """A figure the user supplied ("if revenue grew 10%"): usable, but never evidence."""
     quote = _quoted(raw, step, "question_quote")
     found = _candidates(question, quote, annotate(question, extract_numbers(question)), step)
@@ -647,7 +647,7 @@ def _bind_question(raw: Any, step: int, question: str) -> _Value:
         citation_ids=frozenset(),
         unit=_evidence_unit(question, mention),
         evidence_backed=False,
-        probes=(float(mention.operand_value),) * PROBES,
+        probes=atoms.fixed(mention.operand_value),
     )
 
 
@@ -665,7 +665,7 @@ def _operand(
     if keys == {"citation_id", "quote"}:
         return _bind_evidence(raw, step, citations, atoms)
     if keys == {"question_quote"}:
-        return _bind_question(raw["question_quote"], step, question)
+        return _bind_question(raw["question_quote"], step, question, atoms)
     if keys == {"ref"}:
         ref = raw["ref"]
         if not isinstance(ref, str) or not re.fullmatch(r"#\d{1,2}", ref):
@@ -927,6 +927,7 @@ class _Atoms:
     def __init__(self) -> None:
         self._random = random.SystemRandom()
         self._values: dict[Decimal, Probes] = {}
+        self._fixed: dict[Decimal, Probes] = {}
         self._numbers: dict[str, list[NumberMention]] = {}
 
     def numbers(self, citation: Citation) -> list[NumberMention]:
@@ -940,6 +941,18 @@ class _Atoms:
         if key not in self._values:
             self._values[key] = tuple(self._random.uniform(0.5, 4.0) for _ in range(PROBES))
         return self._values[key]
+
+    def fixed(self, value: Decimal) -> Probes:
+        """The same stand-in at every probe point, for a figure that is not evidence.
+
+        It has the size of the evidence stand-ins: next to a real "$5 billion" they would
+        vanish in the tolerance, and a step that does use evidence would look constant.
+        """
+        key = value.normalize()
+        if key not in self._fixed:
+            stand_in = self._random.uniform(0.5, 4.0) if value else 0.0
+            self._fixed[key] = (stand_in,) * PROBES
+        return self._fixed[key]
 
 
 def _probe_step(op: str, operands: Sequence[_Value], values: Sequence[Decimal]) -> Probes:

@@ -418,7 +418,7 @@ operation cannot mix it with an amount whose scale is stated
 ([annotate](../services/engine/src/ledger_rag/generation/scale.py#L565-L569)).
 The model's evidence carries a `table_scale` note, and each tool result carries
 `state_as`, the wording to use in the answer
-([state_as](../services/engine/src/ledger_rag/generation/program.py#L1186-L1201)).
+([state_as](../services/engine/src/ledger_rag/generation/program.py#L1199-L1214)).
 
 The calculator also probes each step for evidence dependence. It recomputes the
 step at 4 random substitutions of the distinct evidence values. A step whose
@@ -426,8 +426,8 @@ probes all agree, such as `x / x`, `x - x` or `percent_change(a, a)`, does not
 depend on the evidence. It is recorded with `evidence_backed: false`, counts as a
 constant for later steps, and supports no answer number. A probe that leaves the
 real numbers also marks the step as not evidence-backed
-([_probe_step](../services/engine/src/ledger_rag/generation/program.py#L945-L976),
-[execute_program](../services/engine/src/ledger_rag/generation/program.py#L1042-L1132)).
+([_probe_step](../services/engine/src/ledger_rag/generation/program.py#L958-L989),
+[execute_program](../services/engine/src/ledger_rag/generation/program.py#L1055-L1145)).
 
 Each step records its own citation lineage and a result kind: evidence
 percentages become ratios (fractions), `percent_change` and `ratio x 100` are

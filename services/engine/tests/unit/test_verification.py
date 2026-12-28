@@ -21,7 +21,7 @@ from ledger_rag.core.models import (
 )
 from ledger_rag.generation.abstention import AbstentionPolicy
 from ledger_rag.generation.evidence import ABSTENTION
-from ledger_rag.generation.program import run_program
+from ledger_rag.generation.program import ProgramError, run_program
 from ledger_rag.generation.verification import (
     AnswerVerifier,
     GroundednessResult,
@@ -841,6 +841,21 @@ def test_a_calculation_with_a_question_figure_supports_only_conditional_sentence
     assert rejected("Revenue fell by $109 million [C1].") == ["$109 million"]
     assert rejected("Half of the fall is $54.5 million [C1].")  # through an earlier step
     assert rejected("If revenue had been $500 million, the decline would be 21.8% [C1].") == []
+
+
+@pytest.mark.parametrize("amount", ["$500 million", "$5 billion", "$900 trillion", "$2"])
+def test_the_size_of_a_question_figure_does_not_hide_the_evidence(amount: str) -> None:
+    cites = [citation("Revenue was $391 million in fiscal 2024.")]
+    question = f"How far is revenue from {amount}?"
+    asked, revenue = {"question_quote": amount}, {"citation_id": "C1", "quote": "$391 million"}
+    half = {"op": "divide", "args": [{"ref": "#0"}, {"constant": 2}]}
+    for args in ([asked, revenue], [revenue, asked]):
+        run_program({"steps": [{"op": "subtract", "args": args}, half]}, cites, question)
+    # Without evidence in the result it is still refused, whatever the size.
+    nothing = {"op": "subtract", "args": [revenue, revenue]}
+    only_asked = {"op": "add", "args": [{"ref": "#0"}, asked]}
+    with pytest.raises(ProgramError, match="evidence-bound"):
+        run_program({"steps": [nothing, only_asked]}, cites, question)
 
 
 def test_a_scale_note_of_the_answer_covers_its_sentences() -> None:
