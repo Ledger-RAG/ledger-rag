@@ -16,11 +16,16 @@ Chunk profiles version the text that is embedded, sparse-indexed and reranked:
   already contains it) and ``Column:`` lines for headers no row line carries in full.
   ``text`` keeps the Markdown table for display and citation.
 - ``v3``: ``v2`` plus a cached per-document LLM summary line in the header.
+
+Documents from a parser (``metadata.parser``) are additionally never cut inside a word or
+number: every table piece repeats its header rows, a table too wide for one chunk is split
+by column, and long prose breaks at whitespace.
 """
 
 import bisect
 import hashlib
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, get_args
 
@@ -37,6 +42,7 @@ CHUNK_PROFILES: tuple[ChunkProfile, ...] = get_args(ChunkProfile)
 LABEL_CHARS = 160
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")
 _SEPARATOR = re.compile(r"\s*\|[\s:|-]+\|\s*")
+_GAP = re.compile(r"\s+")
 _CELL_SPLIT = re.compile(r"(?<!\\)\|")
 _UNITS = re.compile(r"\b(?:millions?|thousands?|billions?|dollars|percent(?:age)?)\b|[$%€£¥]")
 
@@ -79,7 +85,30 @@ def _windows(text: str, max_chars: int, overlap: int) -> list[str]:
     return [text[i : i + max_chars] for i in range(0, len(text), step)]
 
 
-def _split_prose(section: str, max_chars: int, overlap: int) -> list[str]:
+def _word_windows(text: str, max_chars: int, overlap: int = 0) -> list[str]:
+    """``_windows`` that breaks at whitespace; only a single oversized token is cut."""
+    pieces: list[str] = []
+    start = 0
+    while start + max_chars < len(text):
+        cut = max(
+            text.rfind(" ", start, start + max_chars + 1),
+            text.rfind("\n", start, start + max_chars + 1),
+        )
+        if cut <= start:
+            cut = start + max_chars
+        pieces.append(text[start:cut])
+        gap = _GAP.search(text, max(cut - overlap, start + 1), cut) if overlap else None
+        start = gap.end() if gap else cut
+    pieces.append(text[start:])
+    return [piece.strip() for piece in pieces if piece.strip()]
+
+
+def _split_prose(
+    section: str,
+    max_chars: int,
+    overlap: int,
+    windows: Callable[[str, int, int], list[str]] = _windows,
+) -> list[str]:
     parts: list[str] = []
     current = ""
     for sentence in _SENTENCE.split(section):
@@ -87,7 +116,7 @@ def _split_prose(section: str, max_chars: int, overlap: int) -> list[str]:
             if current:
                 parts.append(current)
                 current = ""
-            parts.extend(_windows(sentence, max_chars, overlap))
+            parts.extend(windows(sentence, max_chars, overlap))
         elif current and len(current) + len(sentence) + 1 > max_chars:
             parts.append(current)
             current = sentence
@@ -96,6 +125,106 @@ def _split_prose(section: str, max_chars: int, overlap: int) -> list[str]:
     if current:
         parts.append(current)
     return parts
+
+
+def _render_row(cells: list[str]) -> str:
+    return "| " + " | ".join(cell.replace("|", "\\|") for cell in cells) + " |"
+
+
+def _fit_tables(block: str, max_chars: int) -> list[str] | None:
+    """``block`` as pipe tables whose header plus any one row fit in ``max_chars``.
+
+    Too-wide tables are split by column (repeating the label column) and too-long cells
+    continue on further rows, so ``_split_table`` never has to cut inside a value.
+    ``None`` when even the header of one column pair is too long to repeat.
+    """
+
+    def fits(lines: list[str]) -> bool:
+        header = "\n".join(lines[:2])
+        rows_fit = all(len(header) + len(row) + 1 <= max_chars for row in lines[2:])
+        return len(header) <= max_chars // 2 and rows_fit
+
+    lines = block.splitlines()
+    if fits(lines):
+        return [block]
+    header = _cells(lines[0])
+    rows = [_cells(line) for line in lines[2:]]
+    width = max(len(header), *(len(row) for row in rows), 1)
+    header, *rows = [row + [""] * (width - len(row)) for row in [header, *rows]]
+
+    def render(columns: list[int], body: list[list[str]]) -> list[str]:
+        return [
+            _render_row([header[i] for i in columns]),
+            "| " + " | ".join("---" for _ in columns) + " |",
+            *(_render_row([row[i] for i in columns]) for row in body),
+        ]
+
+    groups = [[0]]
+    for column in range(1, width):
+        if len(groups[-1]) > 1 and not fits(render([*groups[-1], column], rows)):
+            groups.append([0])
+        groups[-1].append(column)
+    tables: list[str] = []
+    for columns in groups:
+        table = render(columns, rows)
+        if fits(table):
+            tables.append("\n".join(table))
+            continue
+        head = table[:2]
+        if len("\n".join(head)) > max_chars // 2:
+            return None
+        room = max_chars - len("\n".join(head)) - 1
+        body: list[str] = []
+        for row, line in zip(rows, table[2:], strict=True):
+            if len(line) <= room:
+                body.append(line)
+                continue
+            values = [row[i] for i in columns]
+            blank = [""] * len(values)
+            label = values[0]
+            if len(label) > room // 3:
+                pieces = _word_windows(label, room - len(_render_row(blank)))
+                body.extend(_render_row([piece, *blank[1:]]) for piece in pieces)
+                label = ""
+            spare = room - len(_render_row([label, *blank[1:]]))
+            for position in range(1, len(values)):
+                for piece in _word_windows(values[position], max(spare, 1)):
+                    cells = [label, *blank[1:]]
+                    cells[position] = piece
+                    body.append(_render_row(cells))
+        tables.append("\n".join([*head, *body]))
+    return tables
+
+
+def _linearized_pieces(block: str, max_chars: int) -> list[str]:
+    return _word_windows(linearize_table(block), max_chars)
+
+
+def _split_parsed(section: str, max_chars: int, overlap: int) -> list[str]:
+    """v1 units of an oversized parser section: context line and header rows on every piece."""
+    units: list[str] = []
+    runs = _blocks(section)
+    context = ""
+    for number, (is_table, block) in enumerate(runs):
+        if not is_table or _header_count(block.splitlines()) < 2:
+            if number + 1 < len(runs) and runs[number + 1][0]:
+                before, _, last = block.rpartition("\n")
+                if last.endswith(":") and len(last) <= max_chars // 4:
+                    context, block = last + "\n", before
+            if len(block) <= max_chars:
+                units.extend([block] if block else [])
+            else:
+                units.extend(_split_prose(block, max_chars, overlap, _word_windows))
+            continue
+        room = max_chars - len(context)
+        tables = _fit_tables(block, room)
+        if tables is None:
+            pieces = _linearized_pieces(block, room)
+        else:
+            pieces = [piece for table in tables for piece in _split_table(table, room)]
+        units.extend(context + piece for piece in pieces)
+        context = ""
+    return units
 
 
 def contextual_text(chunk: Chunk) -> str:
@@ -136,10 +265,13 @@ def chunk_document(
     sections = [s.strip() for s in re.split(r"\n\s*\n", document.text) if s.strip()]
     if not sections:
         raise ValueError("Document must contain non-whitespace evidence")
+    parsed = "parser" in document.metadata
     units: list[str] = []
     for section in sections:
         if len(section) <= max_chars:
             units.append(section)
+        elif parsed:
+            units.extend(_split_parsed(section, max_chars, overlap))
         elif _is_table(section):
             units.extend(_split_table(section, max_chars))
         else:
@@ -378,7 +510,7 @@ def _table_units(
 
 
 def _contextual_units(
-    sections: list[str], max_chars: int, overlap: int, index_chars: int
+    sections: list[str], max_chars: int, overlap: int, index_chars: int, parsed: bool
 ) -> list[_Unit]:
     units: list[_Unit] = []
     last_prose = ""
@@ -389,11 +521,27 @@ def _contextual_units(
             cursor = offset
             if is_table:
                 caption = table_caption(last_prose) if last_prose else None
-                units.extend(_table_units(block, number, offset, caption, max_chars, index_chars))
+                tables: list[str] | None = [block]
+                if parsed and _header_count(block.splitlines()) == 2:
+                    tables = _fit_tables(block, max_chars)
+                if tables is None:
+                    units.extend(
+                        _Unit(piece, piece, number, offset, caption)
+                        for piece in _linearized_pieces(block, max_chars)
+                    )
+                for table in tables or []:
+                    units.extend(
+                        _table_units(table, number, offset, caption, max_chars, index_chars)
+                    )
                 last_prose = ""
                 continue
             last_prose = block
-            pieces = [block] if len(block) <= max_chars else _split_prose(block, max_chars, overlap)
+            windows = _word_windows if parsed else _windows
+            pieces = (
+                [block]
+                if len(block) <= max_chars
+                else _split_prose(block, max_chars, overlap, windows)
+            )
             for piece in pieces:
                 found = section.find(piece[:80], cursor)
                 position = found if found >= 0 else cursor
@@ -438,7 +586,9 @@ def _chunk_contextual(
     sections = [s.strip() for s in re.split(r"\n\s*\n", document.text) if s.strip()]
     if not sections:
         raise ValueError("Document must contain non-whitespace evidence")
-    units = _contextual_units(sections, max_chars, overlap, index_chars)
+    # Parser-produced documents carry their own heading hierarchy as Markdown headings.
+    parsed = "parser" in document.metadata
+    units = _contextual_units(sections, max_chars, overlap, index_chars, parsed)
     groups: list[list[_Unit]] = []
     for unit in units:
         current = groups[-1] if groups else []
@@ -462,8 +612,6 @@ def _chunk_contextual(
     section_starts = [0]
     for section in sections:
         section_starts.append(section_starts[-1] + len(section) + 2)
-    # Parser-produced documents carry their own heading hierarchy as Markdown headings.
-    parsed = "parser" in document.metadata
     outline = markdown_sections("\n\n".join(sections)) if parsed else []
     outline_starts = [start for start, _ in outline]
     chunks = []
