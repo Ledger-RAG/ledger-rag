@@ -24,6 +24,7 @@ services/web/playwright-report/
 data/convfinqa/
 data/tatqa/
 data/financebench/
+data/edgar/
 # Never commit decrypted SOPS output or age identities.
 *.dec
 *.dec.*

@@ -333,3 +333,53 @@ def test_cli_rejects_invalid_arms_modes_and_concurrency(
     with pytest.raises(SystemExit) as error:
         main()
     assert error.value.code == 2
+
+
+def _distractor(**changes: object) -> Document:
+    values: dict[str, object] = {
+        "id": "edgar/1_2020.htm/section_7",
+        "tenant_id": "finqa",
+        "title": "CIK 1 annual report 2020",
+        "text": "Revenue rose.",
+        "source": "https://example.test/filing",
+        "published_at": date(2020, 12, 31),
+        "allowed_groups": ["distractor"],
+    }
+    return Document.model_validate(values | changes)
+
+
+def test_distractors_are_searched_globally_but_never_for_one_company(tmp_path: Path) -> None:
+    from ledger_rag.evaluation.benchmarks.finqa import add_distractors, principal
+
+    corpus = Corpus(companies={"ACME"})
+    before = corpus_sha256(corpus)
+    path = tmp_path / "distractors.jsonl"
+    path.write_text(_distractor().model_dump_json() + "\n")
+    assert add_distractors(corpus, path) == 1
+    assert corpus_sha256(corpus) != before
+    case = Case("q", "?", "d", "ACME", [], 1.0, "")
+    assert principal(case, "global", corpus).groups == ["company:ACME", "distractor"]
+    assert principal(case, "company", corpus).groups == ["company:ACME"]
+    with pytest.raises(ValueError, match="unused document ids"):
+        add_distractors(corpus, path)
+    path.write_text(_distractor(id="other", tenant_id="someone-else").model_dump_json() + "\n")
+    with pytest.raises(ValueError, match="benchmark tenant"):
+        add_distractors(corpus, path)
+
+
+def test_edgar_filings_become_one_document_per_financial_section(tmp_path: Path) -> None:
+    from ledger_rag.evaluation.datasets.edgar_corpus import documents
+
+    filing = {
+        "filename": "1_2020.htm",
+        "cik": "1",
+        "year": "2020",
+        "section_7": "Revenue rose.",
+        "section_8": "  ",
+        "section_15": "Exhibits",
+    }
+    path = tmp_path / "filings.jsonl"
+    path.write_text(json.dumps(filing) + "\n")
+    [document] = documents(path, "finqa")
+    assert (document.id, document.text) == ("edgar/1_2020.htm/section_7", "Revenue rose.")
+    assert document.allowed_groups == ["distractor"]

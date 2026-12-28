@@ -22,6 +22,7 @@ the parsed ``ANSWER:`` line.
 
 import argparse
 import asyncio
+import gzip
 import hashlib
 import json
 import os
@@ -38,10 +39,16 @@ from pydantic import SecretStr
 
 from ledger_rag.core.config import Quantization, Settings
 from ledger_rag.core.contracts import Retriever
-from ledger_rag.core.models import Chunk, Document, Hit, Principal, QueryRequest
-from ledger_rag.evaluation.evidence import DocumentEvidence, evidence_metrics, map_units
+from ledger_rag.core.models import Document, Hit, Principal, QueryRequest
+from ledger_rag.evaluation.evidence import (
+    DocumentEvidence,
+    evidence_metrics,
+    map_units,
+    text_key,
+)
 from ledger_rag.evaluation.uncertainty import latency, paired_cluster_difference, summarize_rows
-from ledger_rag.ingestion.chunking import chunk_document
+from ledger_rag.ingestion.chunking import ChunkProfile, chunk_document, contextual_text
+from ledger_rag.retrieval.ann import AnnStrategy
 
 TENANT = "finqa"
 SOURCE = "https://github.com/czyssrs/FinQA"
@@ -78,16 +85,32 @@ class Corpus:
     companies: set[str] = field(default_factory=set)
     split_reports: dict[str, set[str]] = field(default_factory=dict)
     split_companies: dict[str, set[str]] = field(default_factory=dict)
+    chunk_profile: ChunkProfile = "v1"
+    distractor_groups: set[str] = field(default_factory=set)
     _evidence: dict[str, DocumentEvidence] = field(default_factory=dict, repr=False)
 
     def evidence(self, document_id: str) -> DocumentEvidence:
         """Chunks rebuilt exactly as ingested, plus the gold-unit -> chunk mapping."""
         if document_id not in self._evidence:
-            chunks = chunk_document(self.documents[document_id])
+            chunks = chunk_document(self.documents[document_id], profile=self.chunk_profile)
             self._evidence[document_id] = DocumentEvidence(
                 chunks, map_units(self.units[document_id], chunks)
             )
         return self._evidence[document_id]
+
+
+def add_distractors(corpus: Corpus, path: Path) -> int:
+    """Add unrelated documents (JSONL) that every ``global`` search has to see past."""
+    from ledger_rag.ingestion.bulk import jsonl_documents
+
+    before = len(corpus.documents)
+    for document in jsonl_documents(path):
+        if document.tenant_id != TENANT or document.id in corpus.documents:
+            raise ValueError("Distractors need the benchmark tenant and unused document ids")
+        corpus.documents[document.id] = document
+        corpus.units[document.id] = {}
+        corpus.distractor_groups.update(document.allowed_groups)
+    return len(corpus.documents) - before
 
 
 def corpus_sha256(corpus: Corpus) -> str:
@@ -245,10 +268,12 @@ def holdout_views(corpus: Corpus, cases: list[Case]) -> dict[str, set[str]]:
 
 
 def principal(case: Case, scope: str, corpus: Corpus) -> Principal:
-    companies = [case.company] if scope == "company" else sorted(corpus.companies)
-    return Principal(
-        subject="finqa-bench", tenant_id=TENANT, groups=[f"company:{c}" for c in companies]
-    )
+    if scope == "company":
+        groups = [f"company:{case.company}"]
+    else:
+        groups = [f"company:{company}" for company in sorted(corpus.companies)]
+        groups += sorted(corpus.distractor_groups)
+    return Principal(subject="finqa-bench", tenant_id=TENANT, groups=groups)
 
 
 def page_metrics(
@@ -296,8 +321,10 @@ def bench_settings(args: argparse.Namespace, **overrides: Any) -> Settings:
         "embedding_space_id": args.embedding_space_id,
         "embedding_dimensions": args.embedding_dimensions,
         "embedding_query_prefix": args.query_prefix,
+        "chunk_profile": getattr(args, "chunk_profile", "v1"),
         "qdrant_quantization": args.quantization,
         "qdrant_oversampling": args.oversampling,
+        "qdrant_ann_strategy": getattr(args, "ann_strategy", "legacy"),
         "llm_timeout_seconds": 120,
         "query_deadline_seconds": 120,
         "reranker_timeout_seconds": 60,
@@ -317,31 +344,64 @@ def bench_settings(args: argparse.Namespace, **overrides: Any) -> Settings:
 
 
 async def ingest(args: argparse.Namespace, corpus: Corpus) -> dict[str, Any]:
+    """Build a new collection the way corpus builds do."""
+    from ledger_rag.ingestion.bulk import ingest_documents
     from ledger_rag.retrieval.qdrant import QdrantRetriever
 
     store = QdrantRetriever(bench_settings(args))
-    start = time.perf_counter()
-    count = 0
-    batch: list[Chunk] = []
     try:
-        for document in corpus.documents.values():
-            batch.extend(chunk_document(document))
-            if len(batch) >= 64:
-                await store.upsert(batch)
-                count += len(batch)
-                batch = []
-                print(f"\ringested {count} chunks", end="", flush=True)
-        if batch:
-            await store.upsert(batch)
-            count += len(batch)
+        await store.create_empty_collection()
+        result = await ingest_documents(
+            corpus.documents.values(), store, tenant_id=TENANT, chunk_profile=corpus.chunk_profile
+        )
     finally:
         await store.close()
-    print()
-    return {
-        "documents": len(corpus.documents),
-        "chunks": count,
-        "seconds": round(time.perf_counter() - start, 1),
-    }
+    return {"documents": result.documents, "chunks": result.chunks, "seconds": result.seconds}
+
+
+def write_texts(corpus: Corpus, cases: list[Case], output: Path) -> dict[str, Any]:
+    """What an index of this corpus embeds, for ``compute/retrieval_lab.py``."""
+    rows = {}
+    for document_id in corpus.documents:
+        for chunk in corpus.evidence(document_id).chunks:
+            text = contextual_text(chunk)
+            rows[text_key(text)] = {"kind": "doc", "text": text}
+    for case in cases:
+        rows[text_key(case.question)] = {"kind": "query", "text": case.question}
+    with gzip.open(output, "wt") as out:
+        for key, row in rows.items():
+            out.write(json.dumps({"key": key, **row}) + "\n")
+    return {"texts": len(rows)}
+
+
+async def write_pairs(
+    args: argparse.Namespace, corpus: Corpus, cases: list[Case], output: Path
+) -> dict[str, Any]:
+    """The first ``--rerank-candidates`` hybrid hits of every question, to be scored offline."""
+    texts: dict[str, str] = {}
+    pairs: dict[tuple[str, str], None] = {}
+    for scope in args.scopes:
+        queries = [
+            (
+                QueryRequest(question=case.question).model_copy(
+                    update={"top_k": args.rerank_candidates}
+                ),
+                principal(case, scope, corpus),
+            )
+            for case in cases
+        ]
+        for case, (hits, _) in zip(
+            cases, await search_all(args, "hybrid", False, queries, f"pairs/{scope}"), strict=True
+        ):
+            question = text_key(case.question)
+            texts[question] = case.question
+            for hit in hits:
+                passage = contextual_text(hit.chunk)
+                texts[text_key(passage)] = passage
+                pairs[question, text_key(passage)] = None
+    with gzip.open(output, "wt") as out:
+        json.dump({"texts": texts, "pairs": [list(pair) for pair in pairs]}, out)
+    return {"texts": len(texts), "pairs": len(pairs)}
 
 
 def make_store(args: argparse.Namespace, fusion: str, rerank: bool) -> Retriever:
@@ -537,8 +597,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="FinQA benchmark on production code paths")
     parser.add_argument(
         "command",
-        choices=["stats", "ingest", "retrieval", "contexts", "answers"],
-        help="contexts: save answer-retrieval hits so answers can run without GPU services",
+        choices=["stats", "texts", "ingest", "pairs", "retrieval", "contexts", "answers"],
+        help="contexts: save answer-retrieval hits so answers can run without GPU services; "
+        "texts and pairs: write the inputs of compute/retrieval_lab.py to --output",
     )
     parser.add_argument("--data", type=Path, default=Path("data/finqa"))
     parser.add_argument(
@@ -566,6 +627,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--embedding-dimensions", type=int, default=768)
     parser.add_argument("--query-prefix", default="")
+    parser.add_argument("--chunk-profile", choices=["v1", "v2"], default="v1")
+    parser.add_argument(
+        "--distractors",
+        type=Path,
+        help="Extra documents without questions, see evaluation/datasets/edgar_corpus.py",
+    )
     parser.add_argument(
         "--quantization",
         choices=get_args(Quantization),
@@ -573,6 +640,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Must match the collection's effective dense-vector configuration",
     )
     parser.add_argument("--oversampling", type=float, default=2.0)
+    parser.add_argument(
+        "--ann-strategy",
+        choices=["legacy", *get_args(AnnStrategy)],
+        default="legacy",
+        help="Index profile; it brings its own compression, so --quantization stays none",
+    )
     parser.add_argument("--reranker-url", default="http://localhost:8081")
     parser.add_argument("--reranker-key", default=os.environ.get("LEDGER_RERANKER_API_KEY", ""))
     parser.add_argument("--reranker-model", default="Alibaba-NLP/gte-reranker-modernbert-base")
@@ -675,6 +748,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.command in {"texts", "pairs"} and not args.output:
+        parser.error(f"{args.command} needs --output")
     if args.limit < 0:
         parser.error("--limit must be zero or positive")
     if args.split == "test" and not args.unseal_test:
@@ -744,6 +819,8 @@ async def execute(args: argparse.Namespace) -> dict[str, Any]:
     if args.split == "test":
         print("WARNING: evaluating the sealed FinQA test split (--unseal-test)", file=sys.stderr)
     corpus, cases = load(args.data, args.split)
+    corpus.chunk_profile = args.chunk_profile
+    distractors = add_distractors(corpus, args.distractors) if args.distractors else 0
     split_questions = len(cases)
     if args.limit:
         cases = cases[: args.limit]
@@ -770,8 +847,10 @@ async def execute(args: argparse.Namespace) -> dict[str, Any]:
             "name": "FinQA",
             "license": "MIT",
             "commit": DATASET_COMMIT,
-            "corpus_pages": len(corpus.documents),
-            "corpus_chunks": sum(len(chunk_document(d)) for d in corpus.documents.values()),
+            "corpus_pages": len(corpus.documents) - distractors,
+            "distractor_documents": distractors,
+            "chunk_profile": corpus.chunk_profile,
+            "corpus_chunks": sum(len(corpus.evidence(d).chunks) for d in corpus.documents),
             "companies": len(corpus.companies),
             "question_split": args.split,
             "test_split_unsealed": args.split == "test",
@@ -785,11 +864,16 @@ async def execute(args: argparse.Namespace) -> dict[str, Any]:
         "embedding_space_id": args.embedding_space_id,
         "quantization": args.quantization,
         "oversampling": args.oversampling,
+        "ann_strategy": args.ann_strategy,
     }
     if args.command in {"retrieval", "contexts", "answers"}:
         require_valid_gold(cases)
         report["dataset"]["evidence_mapping"] = evidence_audit(corpus, cases)
-    if args.command == "ingest":
+    if args.command == "texts":
+        report["texts"] = write_texts(corpus, cases, args.output)
+    elif args.command == "pairs":
+        report["pairs"] = await write_pairs(args, corpus, cases, args.output)
+    elif args.command == "ingest":
         report["ingest"] = await ingest(args, corpus)
     elif args.command == "retrieval":
         report["retrieval_config"] = {
@@ -896,7 +980,7 @@ def main() -> None:
         from ledger_rag.evaluation.benchmarks.finqa_answers import brief
 
         print(brief(report["answers"]))
-    if args.output:
+    if args.output and args.command not in {"texts", "pairs"}:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2))
 

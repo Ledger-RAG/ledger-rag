@@ -1,0 +1,280 @@
+"""Index and search benchmarks on a clean Linux machine: accuracy, latency and memory.
+
+Each arm gets its own container with the pinned Qdrant release, the vectors recorded by
+``compute/retrieval_lab.py`` and the production ingestion and retriever, so arms neither
+share memory nor compete for a CPU. No GPU, no secrets, only public benchmark text.
+
+    ledgerctl modal -- run compute/search_bench.py --vectors finqa_large_v1/gte-modernbert \\
+        --indexes none,scalar,binary,turbo8,turbo4,turbo2,turbo1,turbo4_oversample --large
+
+Reports go to ``/lab/search/<vectors>/<index>.json`` on the ``ledger-lab`` volume.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import modal
+
+LAB = Path("/lab")
+QDRANT_VERSION = "1.20.0"
+QDRANT_SHA256 = "b03a64616a1f41ddab78b480a318466541765f19835318113b1821cbea8df52c"
+QDRANT_URL = (
+    f"https://github.com/qdrant/qdrant/releases/download/v{QDRANT_VERSION}/"
+    "qdrant-x86_64-unknown-linux-musl.tar.gz"
+)
+QDRANT, REPLAY = "http://127.0.0.1:6333", "http://127.0.0.1:9100"
+COLLECTION = "bench"
+CPUS, MEMORY_MB = 4, 16_384
+
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("curl")
+    .run_commands(
+        f"curl -sSfL -o /tmp/qdrant.tar.gz {QDRANT_URL}",
+        f"echo '{QDRANT_SHA256}  /tmp/qdrant.tar.gz' | sha256sum -c -",
+        "tar -xzf /tmp/qdrant.tar.gz -C /usr/local/bin qdrant",
+    )
+    .uv_pip_install(requirements=[str(Path(__file__).with_name("requirements") / "engine.txt")])
+    .add_local_python_source("ledger_rag")
+)
+app = modal.App("ledger-search-bench", image=image)
+lab = modal.Volume.from_name("ledger-lab", create_if_missing=True)
+
+
+def _wait(url: str, seconds: float = 60) -> None:
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            with urllib.request.urlopen(url, timeout=5):
+                return
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.2)
+
+
+def _collection() -> dict[str, Any]:
+    with urllib.request.urlopen(f"{QDRANT}/collections/{COLLECTION}", timeout=30) as reply:
+        return dict(json.load(reply)["result"])
+
+
+def _start_qdrant() -> subprocess.Popen[bytes]:
+    server = subprocess.Popen(
+        ["/usr/local/bin/qdrant"],
+        cwd="/tmp/qdrant",
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={"QDRANT__TELEMETRY_DISABLED": "true", "PATH": "/usr/bin:/bin"},
+    )
+    _wait(f"{QDRANT}/readyz")
+    return server
+
+
+def _settle(seconds: float = 900) -> dict[str, Any]:
+    """Wait until the index is built: searching earlier measures the build, not the index."""
+    deadline, quiet = time.monotonic() + seconds, 0
+    while quiet < 5:
+        info = _collection()
+        quiet = quiet + 1 if info["status"] == "green" else 0
+        if time.monotonic() > deadline:
+            raise TimeoutError("Qdrant did not finish indexing")
+        time.sleep(1)
+    return info
+
+
+def _memory(pid: int) -> dict[str, float]:
+    status = dict(
+        line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines()
+    )
+    return {
+        name: round(int(status[name].split()[0]) / 1024, 1)
+        for name in ("VmRSS", "RssAnon", "RssFile")
+    }
+
+
+@app.function(
+    cpu=(CPUS, CPUS),
+    memory=MEMORY_MB,
+    timeout=45 * 60,
+    max_containers=10,
+    volumes={str(LAB): lab},
+)
+def arm(vectors: str, index: str, options: dict[str, Any]) -> dict[str, Any]:
+    """Build one index from recorded vectors, then search it with the dev questions."""
+    from typing import get_args
+
+    from ledger_rag.core.config import Quantization
+    from ledger_rag.evaluation.benchmarks import finqa
+    from ledger_rag.evaluation.datasets import edgar_corpus
+    from ledger_rag.evaluation.datasets.fetch import fetch_artifact, fetch_verified
+    from ledger_rag.evaluation.evidence import text_key
+    from ledger_rag.evaluation.replay import Recorded, neighbour_recall
+    from ledger_rag.ingestion.chunking import contextual_text
+
+    data = Path("/tmp/data")
+    fetch_verified("finqa", data / "finqa")
+    recorded_path = LAB / "vectors" / f"{vectors}.npz"
+    recorded = Recorded(recorded_path, "vectors")
+    chosen = (
+        ["--quantization", index] if index in get_args(Quantization) else ["--ann-strategy", index]
+    )
+    common = [
+        "--data", str(data / "finqa"),
+        "--qdrant-url", QDRANT,
+        "--collection", COLLECTION,
+        "--embedding-url", f"{REPLAY}/v1",
+        "--embedding-model", recorded.meta["model"],
+        "--embedding-revision", recorded.meta["revision"],
+        "--embedding-dimensions", str(recorded.meta["dimensions"]),
+        "--chunk-profile", options["chunk_profile"],
+        *chosen,
+    ]  # fmt: skip
+    if options["large"]:
+        fetch_artifact(edgar_corpus.FILINGS, data / "edgar")
+        distractors = data / "edgar" / "distractors.jsonl"
+        with distractors.open("w") as out:
+            filings = data / "edgar" / edgar_corpus.FILINGS.filename
+            for document in edgar_corpus.documents(filings, finqa.TENANT):
+                out.write(document.model_dump_json() + "\n")
+        common += ["--distractors", str(distractors)]
+
+    def run(*argv: str) -> dict[str, Any]:
+        parser = finqa.build_parser()
+        args = parser.parse_args([*argv, *common])
+        finqa.validate_args(parser, args)
+        return asyncio.run(finqa.execute(args))
+
+    Path("/tmp/qdrant").mkdir()
+    server = _start_qdrant()
+    replay = subprocess.Popen(
+        [
+            sys.executable, "-m", "ledger_rag.evaluation.replay",
+            "--vectors", str(recorded_path),
+            *(["--scores", *(str(LAB / "scores" / f"{s}.npz") for s in options["scores"])]
+              if options["scores"] else []),
+        ]
+    )  # fmt: skip
+    _wait(f"{REPLAY}/health")
+    started = time.perf_counter()
+    ingest = run("ingest")["ingest"]
+    _settle()
+    indexed = round(time.perf_counter() - started, 1)
+    # A restart drops build-time memory, as after any deployment.
+    server.terminate()
+    server.wait(60)
+    server = _start_qdrant()
+    info = _settle()
+    report = run(
+        "retrieval",
+        "--configs", *options["configs"],
+        "--scopes", *options["scopes"],
+        "--retrieval-concurrency", str(options["concurrency"]),
+    )  # fmt: skip
+    memory = _memory(server.pid)
+    corpus, cases = finqa.load(data / "finqa")
+    corpus.chunk_profile = options["chunk_profile"]
+    if options["large"]:
+        finqa.add_distractors(corpus, distractors)
+    passages = {
+        f"{chunk.document_id}#{chunk.ordinal}": text_key(contextual_text(chunk))
+        for document_id in corpus.documents
+        for chunk in corpus.evidence(document_id).chunks
+    }
+    questions = {case.id: text_key(case.question) for case in cases}
+    records = report["retrieval"].pop("records")
+    if dense := records.get("dense/global"):
+        found = {questions[row["id"]]: [passages[hit] for hit in row["hits"]] for row in dense}
+        report["neighbour_recall@10"] = round(
+            neighbour_recall(recorded, list(dict.fromkeys(passages.values())), found), 4
+        )
+    size = {
+        name: round(
+            sum(f.stat().st_size for f in Path("/tmp/qdrant/storage").rglob("*") if name in str(f))
+            / 2**20,
+            1,
+        )
+        for name in ("vector_storage-dense", "quantized", "vector_index-dense")
+    }
+    report |= {
+        "index": index,
+        "vectors": recorded.meta,
+        "ingest": ingest,
+        "ingest_and_index_seconds": indexed,
+        "memory_mb": memory,
+        "files_mb": size,
+        "collection": {k: info[k] for k in ("points_count", "indexed_vectors_count")},
+        "machine": {"cpus": CPUS, "memory_mb": MEMORY_MB, "qdrant": QDRANT_VERSION},
+        "records": records,
+    }
+    replay.terminate()
+    server.terminate()
+    shutil.rmtree("/tmp/qdrant", ignore_errors=True)
+    target = LAB / "search" / vectors / f"{index}{options['suffix']}.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(report))
+    lab.commit()
+    return {
+        "vectors": vectors,
+        "index": index,
+        "neighbour_recall@10": report.get("neighbour_recall@10"),
+        "memory_mb": memory,
+        "files_mb": size,
+        "seconds": indexed,
+        "arms": {
+            name: {
+                **{
+                    metric: result["metrics"][metric]["mean"]
+                    for metric in ("evidence_recall@5", "evidence_recall@10", "page_recall@5")
+                },
+                "p50_ms": result["latency"]["p50_ms"],
+                "p95_ms": result["latency"]["p95_ms"],
+            }
+            for name, result in report["retrieval"]["arms"].items()
+        },
+    }
+
+
+@app.local_entrypoint()
+def main(
+    vectors: str,
+    indexes: str = "none",
+    configs: str = "sparse,dense,hybrid",
+    scopes: str = "company,global",
+    scores: str = "",
+    chunk_profile: str = "v1",
+    concurrency: int = 1,
+    large: bool = False,
+    suffix: str = "",
+) -> None:
+    options = {
+        "configs": configs.split(","),
+        "scopes": scopes.split(","),
+        "scores": [name for name in scores.split(",") if name],
+        "chunk_profile": chunk_profile,
+        "concurrency": concurrency,
+        "large": large,
+        "suffix": suffix,
+    }
+    calls = [
+        (name, index, arm.spawn(name, index, options))
+        for name in vectors.split(",")
+        for index in indexes.split(",")
+    ]
+    failed = []
+    for name, index, call in calls:
+        try:
+            print(json.dumps(call.get()))
+        except Exception as exc:  # one arm must not hide the others' results
+            failed.append(f"{name}/{index}")
+            print(json.dumps({"arm": failed[-1], "failed": f"{type(exc).__name__}: {exc}"[:400]}))
+    if failed:
+        raise SystemExit(f"failed: {failed}")

@@ -19,6 +19,7 @@ Table rows are matched by their rendered markdown row. Table continuations repea
 header rows, so a header unit can be satisfied by several chunks.
 """
 
+import hashlib
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -26,6 +27,11 @@ from dataclasses import dataclass, field
 from ledger_rag.core.models import Chunk
 
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")
+
+
+def text_key(text: str) -> str:
+    """Name of one model input in recorded vectors and scores (``evaluation/replay.py``)."""
+    return hashlib.sha256(text.encode()).hexdigest()[:32]
 
 
 def _norm(text: str) -> str:
