@@ -350,13 +350,30 @@ def test_template_decomposition_is_bounded_and_ordered() -> None:
     queries = template_subqueries(question, analyze(question, gazetteer()), 4)
     assert queries == [
         question,
-        "ADI net income 2009",
-        "ADI net income 2010",
-        "JPM net income 2009",
+        "ADI net income 2009 2010",
+        "JPM net income 2009 2010",
+        "GS net income 2009 2010",
     ]
     assert template_subqueries(question, analyze(question, gazetteer()), 1) == [question]
     lookup = "What was ADI revenue in 2009?"
     assert template_subqueries(lookup, analyze(lookup, gazetteer()), 4) == [lookup]
+
+
+@pytest.mark.parametrize(
+    ("question", "parts"),
+    [
+        # One 10-K states three years of income, so these figures share a page.
+        ("What was the percentage change in ADI revenue from 2008 to 2009?", []),
+        ("What was average ADI revenue over 2008, 2009 and 2010?", []),
+        (
+            "How did ADI fuel costs change between 2006 and 2010?",
+            ["ADI fuel costs change 2010", "ADI fuel costs change 2006"],
+        ),
+    ],
+)
+def test_years_of_one_filing_are_not_searched_apart(question: str, parts: list[str]) -> None:
+    analysis = analyze(question, gazetteer())
+    assert template_subqueries(question, analysis, 4) == [question, *parts]
 
 
 async def test_llm_subqueries_are_validated() -> None:

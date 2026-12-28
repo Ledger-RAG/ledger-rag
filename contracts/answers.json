@@ -904,11 +904,9 @@
         "plan": {
           "intent": "percent_change",
           "route": "retrieve",
-          "subquestion_count": 3,
+          "subquestion_count": 1,
           "subquestions": [
-            "What was the percentage change in Aurora Devices revenue from 2024 to 2025?",
-            "AURORA revenue 2024",
-            "AURORA revenue 2025"
+            "What was the percentage change in Aurora Devices revenue from 2024 to 2025?"
           ],
           "companies": [
             "AURORA"
@@ -1009,11 +1007,9 @@
         "plan": {
           "intent": "percent_change",
           "route": "retrieve",
-          "subquestion_count": 3,
+          "subquestion_count": 1,
           "subquestions": [
-            "What was the percentage change in Aurora Devices revenue from 2024 to 2025?",
-            "AURORA revenue 2024",
-            "AURORA revenue 2025"
+            "What was the percentage change in Aurora Devices revenue from 2024 to 2025?"
           ],
           "companies": [
             "AURORA"
@@ -1102,11 +1098,9 @@
         "plan": {
           "intent": "percent_change",
           "route": "retrieve",
-          "subquestion_count": 3,
+          "subquestion_count": 1,
           "subquestions": [
-            "What was the percentage change in Aurora Devices revenue from 2024 to 2025?",
-            "AURORA revenue 2024",
-            "AURORA revenue 2025"
+            "What was the percentage change in Aurora Devices revenue from 2024 to 2025?"
           ],
           "companies": [
             "AURORA"

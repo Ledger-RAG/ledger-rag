@@ -98,20 +98,20 @@ async def test_compare_query_fans_out_concurrently_and_fuses(
 ) -> None:
     bounded = settings.model_copy(update={"planner_max_concurrency": 2})
     retriever = Recorder()
-    question = "Compare SECRET net income for ADI and JPM in 2009 and 2010"
+    question = "Compare SECRET net income for ADI, JPM and GS in 2009 and 2010"
     query = QueryRequest(question=question, top_k=3)
     hits, _ = await service(bounded, retriever).retrieve(query, finqa)
     assert len(retriever.queries) == 4 and retriever.peak == 2
     assert retriever.queries[0].question == question
     assert {q.question for q in retriever.queries[1:]} == {
-        "ADI net income 2009",
-        "ADI net income 2010",
-        "JPM net income 2009",
+        "ADI net income 2009 2010",
+        "JPM net income 2009 2010",
+        "GS net income 2009 2010",
     }
     assert all(q.top_k == 6 and q.as_of == query.as_of for q in retriever.queries)
     assert all(p == finqa for p in retriever.principals)
     assert len(hits) == 3 and len({hit.chunk.id for hit in hits}) == 3
-    assert {hit.chunk.document_id.split("/")[0] for hit in hits} <= {"ADI", "JPM"}
+    assert {hit.chunk.document_id.split("/")[0] for hit in hits} <= {"ADI", "JPM", "GS"}
     found, plan = recall(query)
     assert found and plan is not None and plan.decision.decompose
     finished = span_exporter.get_finished_spans()
