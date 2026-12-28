@@ -145,7 +145,8 @@ timeout) unless you pass `--all-outcomes`; count those separately as failures.
 | `tts_first_byte_ms` | speech requested -> first TTS audio |
 | `transport_ms` | first TTS audio -> first reply `media` message written to the socket |
 | `server_ms` | estimated end of speech (VAD decision minus `stop_secs`) -> first reply media written; excludes network to and from the caller |
-| `end_of_audio_to_first_reply_ms` | simulator: end of caller audio -> first reply audio received, network included |
+| `filler`, `first_sound_ms` | whether "One moment." was spoken, and estimated end of speech -> its first media; the reply's stages never count filler audio |
+| `end_of_audio_to_first_reply_ms` | simulator: end of caller audio -> first audio received, network included. It cannot tell a filler from a reply, so run gate 5 with `LEDGER_VOICE_ENGINE_FILLER_SECONDS=0` |
 
 Interrupted turns and turns without audio log nothing. Each call also logs one
 `voice_call_latency` summary when it ends, over the same answer turns.

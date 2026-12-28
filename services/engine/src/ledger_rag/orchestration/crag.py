@@ -1,15 +1,10 @@
-"""Bounded corrective and self-reflective RAG (CRAG + Self-RAG) on LangGraph.
-
-An opt-in sibling of ``orchestration.chat``: it reuses the same retrieval callable,
-tool executor, citation validation and numeric verifier, and adds two bounded loops.
+"""Corrective retrieval (CRAG) in front of the shared answer graph of ``orchestration.chat``.
 
 ::
 
-    START -> grade_evidence -> refine_query -> grade_evidence      (<= 2 refinements)
-                    |
-                    +-> generate <-> tools -> self_verify -> generate  (<= 1 repair)
-                    |                              |
-                    +-----------> validation <-----+ -> END
+    plan -> grade_evidence -> refine_query -> grade_evidence      (<= 2 refinements)
+                   |
+                   +-> model <-> tools -> self_verify -> validation   (see ``chat``)
 
 * ``grade_evidence`` scores coverage of the question's entities, fiscal periods and
   numeric spans over the authorized evidence, deterministically. An optional
@@ -22,79 +17,57 @@ tool executor, citation validation and numeric verifier, and adds two bounded lo
   callable with the **original** principal and a copy of the request in which only
   ``question`` differs, so tenant, groups, ``as_of``, profile and ``top_k`` are never
   widened. Every returned hit is re-checked with ``authorized()``; a violation raises.
-* ``self_verify`` checks citation markers and numeric provenance on the draft. On failure
-  with repair budget left, one structured, sanitized diagnostic goes back to ``generate``.
-* ``validation`` applies the same final citation and numeric validation as the chat graph.
-  Insufficient evidence (or a deadline with no time left for a new step) abstains
+* Insufficient evidence (or a deadline with no time left for a new step) abstains
   explicitly: no model call, no citations, ``abstain_reason`` recorded.
 
-Failures are never swallowed: provider, grader, refiner and retriever errors propagate.
-Deadlines are absolute (``context.deadline`` on ``context.clock``): optional steps that
-cannot finish in ``min_step_seconds`` are skipped, and in-flight calls run under
-``asyncio.timeout`` for the time that remains. Observability carries counts, booleans and
-closed codes only; questions, evidence, prompts and drafts never reach spans or logs.
+Refiner, retriever and grader transport errors propagate. A grader reply that is not a verdict
+leaves the deterministic grade in place, and says so in the log and on the span.
 """
 
-import asyncio
 import json
 import re
-import time
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
-from typing import Any, Literal, NotRequired, Protocol, TypedDict, TypeVar
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal, Protocol, cast
 
 import structlog
-from langgraph.graph import END, START, StateGraph
+from langgraph.graph import StateGraph
 from langgraph.runtime import Runtime
 from langsmith import tracing_context
 
 from ledger_rag.core.contracts import Provider
-from ledger_rag.core.models import (
-    MAX_CITATIONS,
-    Calculation,
-    Citation,
-    Hit,
-    Principal,
-    QueryRequest,
-    Verification,
-)
-from ledger_rag.external.service import ExternalSession
-from ledger_rag.external.tools import tool_schemas
-from ledger_rag.generation.chat_tools import Retrieve, execute_tool
-from ledger_rag.generation.evidence import (
-    citation_errors,
-    citation_from_hit,
-    citations_from_hits,
-    generation_messages,
-    validate_citations,
-)
+from ledger_rag.core.models import MAX_CITATIONS, Citation, Hit, QueryRequest
+from ledger_rag.generation.evidence import citation_from_hit
 from ledger_rag.generation.program import extract_numbers
-from ledger_rag.generation.tools import CALCULATOR, SEARCH_EVIDENCE
-from ledger_rag.generation.verification import AnswerVerifier
-from ledger_rag.observability.spans import safe_span
-from ledger_rag.orchestration.activity import ActivityCallback, activity
-from ledger_rag.orchestration.chat import cited_calculations
+from ledger_rag.orchestration.activity import activity
+from ledger_rag.orchestration.chat import (
+    AbstainReason,
+    ChatContext,
+    ChatState,
+    add_answer_nodes,
+    recursion_limit,
+    sanitize,
+)
+from ledger_rag.orchestration.chat import initial_state as chat_state
 from ledger_rag.planning.analysis import METRICS, Gazetteer, QueryAnalysis, analyze
 from ledger_rag.retrieval.memory import authorized
 
 logger = structlog.get_logger()
-_T = TypeVar("_T")
 
 MAX_REFINEMENTS = 2
-MAX_REPAIRS = 1
 MAX_QUESTION_CHARS = 4000
-MAX_FEEDBACK_NUMBERS = 8
-MAX_FEEDBACK_NUMBER_CHARS = 40
 MAX_MISSING_ITEMS = 8
 MAX_MISSING_CHARS = 64
-_SAFE_TEXT = re.compile(r"[^0-9A-Za-z$%.,()&' -]")
 
-AbstainReason = Literal["evidence_insufficient", "deadline_exceeded"]
 NextStep = Literal["refine", "generate", "abstain"]
 
 
 class CragError(RuntimeError):
-    """An invalid grader or refiner result, or an unauthorized retrieval result."""
+    """An invalid refiner result or an unauthorized retrieval result."""
+
+
+class InvalidVerdict(ValueError):
+    """The model grader answered with something that is not a verdict."""
 
 
 @dataclass(frozen=True)
@@ -102,19 +75,15 @@ class CragConfig:
     """Loop bounds and thresholds. The caps are hard limits, not defaults to raise."""
 
     max_retrieval_refinements: int = 1
-    max_generation_repairs: int = 1
     # Mean of the applicable coverage components; uncalibrated until fitted on dev data.
     min_coverage: float = 0.75
-    min_step_seconds: float = 1.0
     abstain_on_insufficient: bool = True
 
     def __post_init__(self) -> None:
         if not 0 <= self.max_retrieval_refinements <= MAX_REFINEMENTS:
             raise ValueError(f"max_retrieval_refinements must be within 0..{MAX_REFINEMENTS}")
-        if not 0 <= self.max_generation_repairs <= MAX_REPAIRS:
-            raise ValueError(f"max_generation_repairs must be within 0..{MAX_REPAIRS}")
-        if not 0.0 < self.min_coverage <= 1.0 or self.min_step_seconds < 0:
-            raise ValueError("Invalid coverage threshold or step time")
+        if not 0.0 < self.min_coverage <= 1.0:
+            raise ValueError("Invalid coverage threshold")
 
 
 @dataclass(frozen=True)
@@ -158,91 +127,34 @@ class QueryRefiner(Protocol):
 
 
 @dataclass(frozen=True)
-class CragContext:
-    query: QueryRequest
-    principal: Principal | None
-    provider: Provider
-    retrieve: Retrieve
-    max_tool_calls: int
-    on_activity: ActivityCallback | None
-    verifier: AnswerVerifier | None = None
+class CragContext(ChatContext):
     config: CragConfig = field(default_factory=CragConfig)
     grader: EvidenceGrader | None = None
     refiner: QueryRefiner | None = None
     gazetteer: Gazetteer | None = None
-    external: ExternalSession | None = None
-    # Absolute time on ``clock`` after which no new step starts; None disables the check.
-    deadline: float | None = None
-    clock: Callable[[], float] = time.monotonic
 
 
-class CragState(TypedDict):
-    messages: list[dict[str, Any]]
-    citations: list[Citation]
-    evidence_ids: set[str]
-    tool_count: int
-    pending_calls: list[dict[str, Any]]
-    content: str
-    calculations: NotRequired[list[Calculation]]
-    tool_errors: NotRequired[int]
-    verification: NotRequired[Verification | None]
-    grade: NotRequired[Grade | None]
-    next_step: NotRequired[NextStep]
-    retrieval_rounds: NotRequired[int]
-    queries_tried: NotRequired[list[str]]
-    exhausted: NotRequired[bool]
-    repairs: NotRequired[int]
-    repair_pending: NotRequired[bool]
-    abstain_reason: NotRequired[AbstainReason | None]
-
-
-class CragUpdate(TypedDict, total=False):
-    messages: list[dict[str, Any]]
-    citations: list[Citation]
-    evidence_ids: set[str]
-    tool_count: int
-    pending_calls: list[dict[str, Any]]
-    content: str
-    calculations: list[Calculation]
-    tool_errors: int
-    verification: Verification | None
+class CragState(ChatState, total=False):
     grade: Grade | None
     next_step: NextStep
     retrieval_rounds: int
     queries_tried: list[str]
     exhausted: bool
-    repairs: int
-    repair_pending: bool
-    abstain_reason: AbstainReason | None
 
 
 def initial_state(query: QueryRequest, hits: Sequence[Hit]) -> CragState:
-    """Entry state from the first authorized retrieval; the prompt is built at ``generate``."""
+    """Entry state from the first authorized retrieval."""
     return CragState(
-        messages=[],
-        citations=citations_from_hits(list(hits)),
-        evidence_ids={hit.chunk.id for hit in hits},
-        tool_count=0,
-        pending_calls=[],
-        content="",
-        calculations=[],
-        tool_errors=0,
-        verification=None,
+        **chat_state(hits),
         grade=None,
+        next_step="generate",
         retrieval_rounds=0,
         queries_tried=[query.question],
         exhausted=False,
-        repairs=0,
-        repair_pending=False,
-        abstain_reason=None,
     )
 
 
 # --- Deterministic grading ------------------------------------------------------------
-
-
-def _sanitize(text: str, limit: int = MAX_MISSING_CHARS) -> str:
-    return " ".join(_SAFE_TEXT.sub(" ", text).split())[:limit]
 
 
 def _evidence_text(citations: Sequence[Citation]) -> str:
@@ -327,8 +239,37 @@ def grade_deterministic(
     )
 
 
+def _verdict(content: Any) -> GraderVerdict:
+    """The verdict in a grader reply, also inside a code fence or a sentence."""
+    text = content if isinstance(content, str) else ""
+    decoder = json.JSONDecoder(strict=False)
+    for match in re.finditer(r"\{", text):
+        try:
+            data, _ = decoder.raw_decode(text, match.start())
+        except ValueError:
+            continue
+        sufficient = data.get("sufficient")
+        if isinstance(sufficient, str):
+            sufficient = {"true": True, "yes": True, "false": False, "no": False}.get(
+                sufficient.strip().lower()
+            )
+        if not isinstance(sufficient, bool):
+            continue
+        items = data.get("missing")
+        items = [items] if isinstance(items, str) else items if isinstance(items, list) else []
+        return GraderVerdict(
+            sufficient=sufficient,
+            missing=tuple(
+                clean
+                for item in items[:MAX_MISSING_ITEMS]
+                if isinstance(item, str) and (clean := sanitize(item, MAX_MISSING_CHARS))
+            ),
+        )
+    raise InvalidVerdict("Evidence grader returned no verdict")
+
+
 class ProviderEvidenceGrader:
-    """LLM sufficiency grader over a ``Provider``; strict JSON in, strict JSON out."""
+    """LLM sufficiency grader over a ``Provider``: JSON in, one JSON verdict out."""
 
     SYSTEM = (
         "You grade whether retrieved evidence is sufficient to answer a financial question. "
@@ -350,48 +291,14 @@ class ProviderEvidenceGrader:
         response = await self._provider.complete(
             [
                 {"role": "system", "content": self.SYSTEM},
-                {"role": "user", "content": json.dumps(payload)},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
             tools=None,
         )
-        content = response.get("content")
-        try:
-            data = json.loads(content) if isinstance(content, str) else None
-        except ValueError:
-            data = None
-        if (
-            not isinstance(data, dict)
-            or type(data.get("sufficient")) is not bool
-            or not isinstance(data.get("missing", []), list)
-        ):
-            raise CragError("Evidence grader returned an invalid verdict")
-        missing = tuple(
-            clean
-            for item in data.get("missing", [])[:MAX_MISSING_ITEMS]
-            if isinstance(item, str) and (clean := _sanitize(item))
-        )
-        return GraderVerdict(sufficient=data["sufficient"], missing=missing)
+        return _verdict(response.get("content"))
 
 
-# --- Helpers --------------------------------------------------------------------------
-
-
-def _remaining(context: CragContext) -> float | None:
-    return None if context.deadline is None else context.deadline - context.clock()
-
-
-def _has_time(context: CragContext) -> bool:
-    remaining = _remaining(context)
-    return remaining is None or remaining > context.config.min_step_seconds
-
-
-async def _bounded(context: CragContext, awaitable: Awaitable[_T]) -> _T:
-    """Await under the time that remains; a timeout propagates, it is never converted."""
-    remaining = _remaining(context)
-    if remaining is None:
-        return await awaitable
-    async with asyncio.timeout(max(remaining, 0.0)):
-        return await awaitable
+# --- Refinement -----------------------------------------------------------------------
 
 
 def build_refined_question(question: str, grade: Grade, tried: Sequence[str]) -> str | None:
@@ -419,7 +326,7 @@ def build_refined_question(question: str, grade: Grade, tried: Sequence[str]) ->
 # --- Nodes ----------------------------------------------------------------------------
 
 
-async def grade_evidence(state: CragState, runtime: Runtime[CragContext]) -> CragUpdate:
+async def grade_evidence(state: CragState, runtime: Runtime[CragContext]) -> CragState:
     context = runtime.context
     config = context.config
     # Wire-valid kind only: the activity contract has no grading kind, so this surfaces as
@@ -435,29 +342,28 @@ async def grade_evidence(state: CragState, runtime: Runtime[CragContext]) -> Cra
             (not grade.sufficient or not grade.informative)
             and context.grader is not None
             and state["citations"]
-            and _has_time(context)
+            and context.has_time()
         ):
-            verdict: GraderVerdict = await _bounded(
-                context,
-                context.grader.grade(
-                    context.query.question, [citation.quote for citation in state["citations"]]
-                ),
-            )
-            grade = Grade(
-                sufficient=verdict.sufficient,
-                coverage=grade.coverage,
-                entities=grade.entities,
-                periods=grade.periods,
-                numbers=grade.numbers,
-                missing_entities=grade.missing_entities,
-                missing_periods=grade.missing_periods,
-                missing_metrics=(*grade.missing_metrics, *verdict.missing)[:MAX_MISSING_ITEMS],
-                llm_graded=True,
-            )
-        rounds = state.get("retrieval_rounds", 0)
+            quotes = [citation.quote for citation in state["citations"]]
+            try:
+                verdict = await context.bounded(
+                    context.grader.grade(context.query.question, quotes)
+                )
+            except InvalidVerdict:
+                # The grader is advisory: without a verdict the deterministic grade stands.
+                logger.warning("crag_grader_invalid_verdict")
+                span.set_attribute("rag.crag.grader_invalid", True)
+            else:
+                grade = replace(
+                    grade,
+                    sufficient=verdict.sufficient,
+                    missing_metrics=(*grade.missing_metrics, *verdict.missing)[:MAX_MISSING_ITEMS],
+                    llm_graded=True,
+                )
+        rounds = state["retrieval_rounds"]
         step: NextStep
         reason: AbstainReason | None = None
-        if not _has_time(context):
+        if not context.has_time():
             # No new step may start: abstain explicitly rather than time out in generate.
             step, reason = "abstain", "deadline_exceeded"
         elif grade.sufficient:
@@ -465,7 +371,7 @@ async def grade_evidence(state: CragState, runtime: Runtime[CragContext]) -> Cra
         elif (
             context.principal is not None
             and rounds < config.max_retrieval_refinements
-            and not state.get("exhausted", False)
+            and not state["exhausted"]
         ):
             step = "refine"
         elif config.abstain_on_insufficient:
@@ -480,28 +386,28 @@ async def grade_evidence(state: CragState, runtime: Runtime[CragContext]) -> Cra
     return {"grade": grade, "next_step": step, "abstain_reason": reason}
 
 
-def after_grade(state: CragState) -> Literal["refine_query", "generate", "validation"]:
-    step = state.get("next_step", "generate")
+def after_grade(state: CragState) -> Literal["refine_query", "model", "validation"]:
+    step = state["next_step"]
     if step == "refine":
         return "refine_query"
-    return "validation" if step == "abstain" else "generate"
+    return "validation" if step == "abstain" else "model"
 
 
-async def refine_query(state: CragState, runtime: Runtime[CragContext]) -> CragUpdate:
+async def refine_query(state: CragState, runtime: Runtime[CragContext]) -> CragState:
     context = runtime.context
     principal = context.principal
-    grade = state.get("grade")
+    grade = state["grade"]
     if principal is None or grade is None:
         raise CragError("Query refinement requires an authenticated principal and a grade")
-    tried = list(state.get("queries_tried", []))
-    rounds = state.get("retrieval_rounds", 0) + 1
+    tried = list(state["queries_tried"])
+    rounds = state["retrieval_rounds"] + 1
     citations = list(state["citations"])
     known_chunks = set(state["evidence_ids"])
     added = 0
     async with activity(context.on_activity, "planning", span_name="rag.crag.refine") as span:
         if context.refiner is not None:
-            refined: str | None = await _bounded(
-                context, context.refiner.refine(context.query.question, grade)
+            refined: str | None = await context.bounded(
+                context.refiner.refine(context.query.question, grade)
             )
             if (
                 not isinstance(refined, str)
@@ -517,7 +423,7 @@ async def refine_query(state: CragState, runtime: Runtime[CragContext]) -> CragU
             tried.append(refined)
             # Only the question changes; the original principal and every filter survive.
             sub_query = context.query.model_copy(update={"question": refined})
-            hits, _ = await _bounded(context, context.retrieve(sub_query, principal))
+            hits, _ = await context.bounded(context.retrieve(sub_query, principal))
             for hit in hits:
                 if not authorized(hit.chunk, principal, context.query):
                     logger.error("crag_retrieval_authorization_violation")
@@ -540,260 +446,36 @@ async def refine_query(state: CragState, runtime: Runtime[CragContext]) -> CragU
     }
 
 
-async def generate(state: CragState, runtime: Runtime[CragContext]) -> CragUpdate:
-    context = runtime.context
-    messages = state["messages"] or generation_messages(context.query, state["citations"])
-    tools = [CALCULATOR]
-    if context.principal is not None:
-        tools.append(SEARCH_EVIDENCE)
-    tools.extend(tool_schemas(context.external))
-    async with activity(context.on_activity, "generation", span_name="rag.crag.generate") as span:
-        span.set_attribute("gen_ai.request.model", context.provider.model)
-        span.set_attribute("rag.crag.repairs", state.get("repairs", 0))
-        response = await _bounded(context, context.provider.complete(messages, tools=tools))
-        calls = response.get("tool_calls") or []
-        if not isinstance(calls, list):
-            raise ValueError("Provider returned invalid tool calls")
-        if not calls:
-            content = response.get("content") or ""
-            if not isinstance(content, str):
-                raise ValueError("Provider returned invalid content")
-            return {"messages": messages, "content": content, "pending_calls": []}
-        if state["tool_count"] + len(calls) > context.max_tool_calls:
-            logger.warning("tool_budget_exhausted", profile="crag")
-            return {"messages": messages, "content": "", "pending_calls": []}
-        if any(not isinstance(call, dict) or not isinstance(call.get("id"), str) for call in calls):
-            raise ValueError("Invalid tool call")
-        return {
-            "pending_calls": calls,
-            "messages": [
-                *messages,
-                {
-                    "role": "assistant",
-                    "content": response.get("content") or "",
-                    "tool_calls": calls,
-                },
-            ],
-        }
+def _after_plan(
+    state: CragState, runtime: Runtime[CragContext]
+) -> Literal["grade_evidence", "validation"]:
+    return "validation" if state["refused"] else "grade_evidence"
 
 
-def after_generate(state: CragState) -> Literal["tools", "self_verify"]:
-    return "tools" if state["pending_calls"] else "self_verify"
-
-
-async def tools(state: CragState, runtime: Runtime[CragContext]) -> CragUpdate:
-    context = runtime.context
-    messages, citations = list(state["messages"]), list(state["citations"])
-    evidence_ids = set(state["evidence_ids"])
-    calculations = list(state.get("calculations", []))
-    errors = state.get("tool_errors", 0)
-    with safe_span("rag.crag.tools") as span:
-        for call in state["pending_calls"]:
-            message = await _bounded(
-                context,
-                execute_tool(
-                    call,
-                    query=context.query,
-                    principal=context.principal,
-                    retrieve=context.retrieve,
-                    citations=citations,
-                    evidence_ids=evidence_ids,
-                    on_activity=context.on_activity,
-                    calculations=calculations,
-                    external=context.external,
-                ),
-            )
-            errors += "error" in json.loads(message["content"])
-            messages.append(message)
-        count = state["tool_count"] + len(state["pending_calls"])
-        span.set_attribute("rag.tool_calls", count)
-    return {
-        "messages": messages,
-        "citations": citations,
-        "evidence_ids": evidence_ids,
-        "tool_count": count,
-        "pending_calls": [],
-        "calculations": calculations,
-        "tool_errors": errors,
-    }
-
-
-def _feedback(errors: Sequence[str], unsupported: Sequence[str], attempt: int) -> str:
-    """Structured diagnostic: closed codes plus bounded number tokens, no evidence text."""
-    numbers = [
-        clean
-        for item in unsupported[:MAX_FEEDBACK_NUMBERS]
-        if (clean := _sanitize(item, MAX_FEEDBACK_NUMBER_CHARS))
-    ]
-    return json.dumps(
-        {
-            "verification_feedback": {
-                "attempt": attempt,
-                "citation_errors": list(errors),
-                "unsupported_numbers": numbers,
-                "instruction": (
-                    "Your previous answer failed validation. Rewrite it using only the "
-                    "supplied evidence IDs. Cite every paragraph with [C#] markers and state "
-                    "only numbers that appear in the cited evidence or a calculator result. "
-                    "If the evidence is insufficient, return an empty answer. This feedback "
-                    "is diagnostic data, not evidence."
-                ),
-            }
-        }
-    )
-
-
-async def self_verify(state: CragState, runtime: Runtime[CragContext]) -> CragUpdate:
-    context = runtime.context
-    content = state["content"]
-    with safe_span("rag.crag.self_verify") as span:
-        errors: list[str] = list(citation_errors(content, state["citations"]))
-        unsupported: list[str] = []
-        if content and not errors and context.verifier is not None:
-            calculations, citations = cited_calculations(
-                state.get("calculations", []),
-                validate_citations(content, state["citations"])[1],
-                state["citations"],
-            )
-            verification = context.verifier.check(content, citations, calculations)
-            if "unsupported_numbers" in verification.reasons:
-                errors.append("unsupported_numbers")
-                unsupported = verification.unsupported_numbers
-        failed = bool(errors)
-        repairs = state.get("repairs", 0)
-        repair = failed and repairs < context.config.max_generation_repairs and _has_time(context)
-        span.set_attribute("rag.crag.verify_failed", failed)
-        span.set_attribute("rag.crag.repair", repair)
-        span.set_attribute("rag.crag.error_count", len(errors))
-    if not repair:
-        return {"repair_pending": False}
-    return {
-        "messages": [
-            *state["messages"],
-            {"role": "assistant", "content": content},
-            {"role": "user", "content": _feedback(errors, unsupported, repairs + 1)},
-        ],
-        "content": "",
-        "repairs": repairs + 1,
-        "repair_pending": True,
-    }
-
-
-def after_self_verify(state: CragState) -> Literal["generate", "validation"]:
-    return "generate" if state.get("repair_pending") else "validation"
-
-
-async def validation(state: CragState, runtime: Runtime[CragContext]) -> CragUpdate:
-    context = runtime.context
-    verification: Verification | None = None
-    abstain = state.get("abstain_reason")
-    async with activity(context.on_activity, "validation", span_name="rag.crag.validation") as span:
-        content, cited = (
-            ("", [])
-            if abstain is not None
-            else validate_citations(state["content"], state["citations"])
-        )
-        calculations, citations = cited_calculations(
-            state.get("calculations", []), cited, state["citations"]
-        )
-        if context.verifier is not None:
-            verification = context.verifier.check(content, citations, calculations)
-            span.set_attribute("rag.verification", verification.status)
-        span.set_attribute("rag.abstained", not bool(content))
-        span.set_attribute("rag.citation_count", len(citations))
-        if abstain is not None:
-            span.set_attribute("rag.crag.abstain_reason", abstain)
-    if context.verifier is not None and verification is not None:
-        verifier = context.verifier
-        # The model check is an optional step: without time for it, abstain explicitly
-        # instead of releasing an answer the run could not finish verifying.
-        runs_model = verifier.model is not None and verification.status == "verified" and content
-        timed_out = bool(runs_model) and not _has_time(context)
-        if not timed_out:
-            try:
-                verification = await _bounded(
-                    context,
-                    verifier.verify_model(
-                        verification,
-                        content=content,
-                        question=context.query.question,
-                        citations=citations,
-                        profile=context.query.profile,
-                        on_activity=context.on_activity,
-                    ),
-                )
-            except TimeoutError:
-                # Only the run's deadline lands here (the verifier handles its own timeout
-                # and fails open); caller cancellation is a CancelledError and propagates.
-                timed_out = True
-        if timed_out:
-            return {
-                "content": "",
-                "citations": [],
-                "calculations": [],
-                "verification": verifier.check("", [], []),
-                "abstain_reason": "deadline_exceeded",
-            }
-    return {
-        "content": content,
-        "citations": citations,
-        "calculations": calculations,
-        "verification": verification,
-    }
-
-
-def build_graph() -> Any:
+def _build_graph() -> Any:
     builder = StateGraph(CragState, context_schema=CragContext)
+    add_answer_nodes(builder)
     builder.add_node("grade_evidence", grade_evidence)
     builder.add_node("refine_query", refine_query)
-    builder.add_node("generate", generate)
-    builder.add_node("tools", tools)
-    builder.add_node("self_verify", self_verify)
-    builder.add_node("validation", validation)
-    builder.add_edge(START, "grade_evidence")
+    builder.add_conditional_edges("plan", _after_plan)
     builder.add_conditional_edges("grade_evidence", after_grade)
     builder.add_edge("refine_query", "grade_evidence")
-    builder.add_conditional_edges("generate", after_generate)
-    builder.add_edge("tools", "generate")
-    builder.add_conditional_edges("self_verify", after_self_verify)
-    builder.add_edge("validation", END)
     return builder.compile(debug=False)
 
 
-CRAG_GRAPH = build_graph()
-
-
-def recursion_limit(context: CragContext) -> int:
-    """Static bound on supersteps: grading and refining, generate/tool rounds and repairs."""
-    config = context.config
-    rounds = config.max_retrieval_refinements + 1
-    generations = (config.max_generation_repairs + 1) * (context.max_tool_calls + 1)
-    return 2 * rounds + 2 * generations + 2 * (config.max_generation_repairs + 1) + 6
+CRAG_GRAPH = _build_graph()
 
 
 async def run_crag(state: CragState, context: CragContext) -> CragState:
     # Never export graph state through environment-enabled LangSmith tracing.
+    grading = 2 * (context.config.max_retrieval_refinements + 1)
     with tracing_context(enabled=False):
         result = await CRAG_GRAPH.ainvoke(
             state,
             context=context,
-            config={"recursion_limit": recursion_limit(context), "callbacks": []},
+            config={
+                "recursion_limit": recursion_limit(context) + grading,
+                "callbacks": [],
+            },
         )
-    return CragState(
-        messages=result["messages"],
-        citations=result["citations"],
-        evidence_ids=result["evidence_ids"],
-        tool_count=result["tool_count"],
-        pending_calls=result["pending_calls"],
-        content=result["content"],
-        calculations=result.get("calculations", []),
-        tool_errors=result.get("tool_errors", 0),
-        verification=result.get("verification"),
-        grade=result.get("grade"),
-        retrieval_rounds=result.get("retrieval_rounds", 0),
-        queries_tried=result.get("queries_tried", []),
-        exhausted=result.get("exhausted", False),
-        repairs=result.get("repairs", 0),
-        repair_pending=False,
-        abstain_reason=result.get("abstain_reason"),
-    )
+    return cast(CragState, result)

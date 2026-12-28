@@ -21,7 +21,7 @@ from ledger_rag.core.models import (
 )
 from ledger_rag.generation.abstention import AbstentionPolicy
 from ledger_rag.generation.evidence import ABSTENTION
-from ledger_rag.generation.program import run_program
+from ledger_rag.generation.program import ProgramError, run_program
 from ledger_rag.generation.verification import (
     AnswerVerifier,
     GroundednessResult,
@@ -598,3 +598,327 @@ async def test_http_verifier_rejects_malformed_spans() -> None:
 async def test_model_verifier_fails_open_on_any_error(error: Exception) -> None:
     result, _ = await run_model(StubVerifier(error=error))
     assert result.status == "verified" and result.reasons == ["verifier_unavailable"]
+
+
+# --- Table scale: right answers pass, answers wrong by 1e3 or 1e6 fail ----------------------
+
+TABLE = (
+    "(in millions, except per share data)\n| Item | 2024 | 2023 |\n|---|---|---|\n"
+    "| Net sales | $391,035 | $383,285 |\n| Gross margin percentage | 46.2 | 44.1 |\n"
+    "| Diluted EPS | 6.08 | 6.13 |\n| Employees | 164,000 | 161,000 |"
+)
+BARE_TABLE = "| Item | 2024 |\n|---|---|\n| Net sales | $391,035 |"
+
+
+@pytest.mark.parametrize(
+    "content,evidence,bad",
+    [
+        ("Net sales were $391,035 million. [C1]", TABLE, []),
+        ("Net sales were $391.0 billion. [C1]", TABLE, []),
+        ("Net sales were 391,035 (in millions). [C1]", TABLE, []),
+        ("Net sales rose from $383.3 to $391.0 billion. [C1]", TABLE, []),
+        ("Net sales were $391,035. [C1]", TABLE, ["$391,035"]),
+        ("Net sales were $391,035 thousand. [C1]", TABLE, ["$391,035 thousand"]),
+        ("Net sales were $391,035 billion. [C1]", TABLE, ["$391,035 billion"]),
+        ("Net sales were 391,035. [C1]", TABLE, ["391,035"]),
+        # Rows the caption does not cover.
+        ("EPS was $6.08 and margin 46.2%. [C1]", TABLE, []),
+        ("EPS was $6.08 million. [C1]", TABLE, ["$6.08 million"]),
+        ("It has 164,000 employees. [C1]", TABLE, []),
+        ("It has 164,000 million employees. [C1]", TABLE, ["164,000 million"]),
+        # The evidence never states a scale: as written is fine, adding one is not.
+        ("Net sales were $391,035; the scale is not stated. [C1]", BARE_TABLE, []),
+        ("Net sales were $391,035 million. [C1]", BARE_TABLE, ["$391,035 million"]),
+        # Prose in base units gains no scale either.
+        ("Cash was $5,200 million. [C1]", "Cash was $5,200 at year end.", ["$5,200 million"]),
+        ("Cash was $5. [C1]", "Cash was $5 million.", ["$5"]),
+        # The answer may declare the scale once for its own table.
+        (
+            "| Item (in millions) | 2024 |\n|---|---|\n| Net sales | $391,035 [C1] |",
+            TABLE,
+            [],
+        ),
+        ("| Item | 2024 |\n|---|---|\n| Net sales | $391,035 [C1] |", TABLE, ["$391,035"]),
+    ],
+)
+def test_table_scale_is_verified(content: str, evidence: str, bad: list[str]) -> None:
+    assert unsupported(content, evidence) == bad
+
+
+def test_calculated_amounts_carry_the_table_scale() -> None:
+    calculation = run_program(
+        {
+            "steps": [
+                {
+                    "op": "subtract",
+                    "args": [
+                        {"citation_id": "C1", "quote": "$391,035"},
+                        {"citation_id": "C1", "quote": "$383,285"},
+                    ],
+                }
+            ]
+        },
+        [citation(TABLE)],
+    )
+    for good in ("$7,750 million", "$7.75 billion", "7,750 (in millions)"):
+        assert unsupported(f"It rose by {good}. [C1]", TABLE, calculations=[calculation]) == []
+    for wrong in ("$7,750", "$7,750 thousand", "$7,750 billion"):
+        assert unsupported(f"It rose by {wrong}. [C1]", TABLE, calculations=[calculation]) == [
+            wrong
+        ]
+
+
+def test_unit_conversion_steps_support_nothing() -> None:
+    evidence = "Cash was USD 120,000 at year end."
+    calculation = run_program(
+        {
+            "steps": [
+                {
+                    "op": "multiply",
+                    "args": [
+                        {"citation_id": "C1", "quote": "USD 120,000"},
+                        {"constant": 1000000},
+                    ],
+                }
+            ]
+        },
+        [citation(evidence)],
+    )
+    assert unsupported("Cash was $120 billion. [C1]", evidence, calculations=[calculation]) == [
+        "$120 billion"
+    ]
+
+
+@pytest.mark.parametrize(
+    "content,evidence",
+    [
+        ("Revenue was $5 million over the 3-year period. [C1]", "Revenue was $5 million."),
+        ("The top 3 drivers were price, volume and FX. [C1]", "Price, volume and FX."),
+        ("Of the 2 units, Cloud led with $5 million. [C1]", "Two units. Cloud $5 million."),
+        ("In fiscal 2021-22 revenue was $5 million. [C1]", "Revenue was $5 million in 2022."),
+        ("Revenue ($000s) was flat. [C1]", "Revenue was flat."),
+    ],
+)
+def test_structural_numbers_are_not_claims(content: str, evidence: str) -> None:
+    assert unsupported(content, evidence) == []
+
+
+@pytest.mark.parametrize(
+    "content,evidence,bad",
+    [
+        ("The notes mature in 7 years. [C1]", "The notes mature in 5 years.", "7"),
+        ("The company has 5 segments. [C1]", "The company has two segments.", "5"),
+        ("Revenue grew about 1%. [C1]", "Revenue grew 1.4%.", "1%"),
+    ],
+)
+def test_reported_counts_are_still_claims(content: str, evidence: str, bad: str) -> None:
+    assert unsupported(content, evidence) == [bad]
+
+
+def test_question_numbers_are_assumptions_not_findings() -> None:
+    evidence = "Revenue was $100 million. The current ratio was 1.4."
+    question = "If revenue of $100 million grew 10%, what would it be? Is the ratio above 1.2?"
+
+    def rejected(content: str, calculations: Any = ()) -> list[str]:
+        return check_numbers(
+            content, [citation(evidence)], list(calculations), POLICY, question
+        ).unsupported
+
+    what_if = run_program(
+        {
+            "steps": [
+                {
+                    "op": "multiply",
+                    "args": [
+                        {"citation_id": "C1", "quote": "$100 million"},
+                        {"question_quote": "10%"},
+                    ],
+                },
+                {
+                    "op": "add",
+                    "args": [{"citation_id": "C1", "quote": "$100 million"}, {"ref": "#0"}],
+                },
+            ]
+        },
+        [citation(evidence)],
+        question,
+    )
+    answer = "If revenue of $100 million grew 10%, it would be $110 million. [C1]"
+    assert rejected(answer, [what_if]) == [] and rejected(answer) == ["$110 million"]
+    assert rejected("The ratio of 1.4 is above the 1.2 threshold. [C1]") == []
+    # The question cannot vouch for a finding, however it is phrased.
+    assert rejected("Revenue grew 10%. [C1]") == ["10%"]
+    assert rejected("Revenue grew more than 10%. [C1]") == ["10%"]
+
+
+def test_answer_in_the_scale_the_question_asks_for() -> None:
+    cites = [citation(TABLE)]
+    asked = "What were net sales (in USD millions)?"
+    assert check_numbers("$391,035. [C1]", cites, [], POLICY, asked).unsupported == []
+    assert check_numbers("$391,035. [C1]", cites, [], POLICY, "Net sales?").unsupported
+    thousands = "What were net sales in thousands?"
+    assert check_numbers("$391,035. [C1]", cites, [], POLICY, thousands).unsupported
+
+
+FALSE_PREMISE = (
+    "Did revenue fall from $500 million in 2023? Is it above $350 million or $600 million?"
+)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "As you stated, revenue was $500 million in fiscal 2023 [C1].",
+        "You mentioned that revenue was $500 million in 2023 [C1].",
+        "Revenue fell to $391 million, lower than the $500 million reported in fiscal 2023 [C1].",
+        "Revenue was $391 million in 2024 versus $500 million in 2023 [C1].",
+        "Revenue was $391 million compared to $500 million in 2023 [C1].",
+        "Revenue was $391 million, below $500 million in 2023 [C1].",
+        "Revenue was $500 million, if rounded [C1].",
+        "Revenue was $500 million in the downside scenario [C1].",
+        "Revenue exceeded the $500 million threshold [C1].",
+        "Revenue of $391 million exceeded the $500 million threshold [C1].",
+        "If you are asking about 2024: revenue was $500 million [C1].",
+        "If asked, revenue was $500 million [C1].",
+        "Revenue was $500 million as you would expect [C1].",
+        "The filing does not mention guidance but revenue was $500 million [C1].",
+        "If costs matter, revenue was $500 million [C1].",
+        # Another subject borrows the supported figure.
+        "Revenue was $391 million and net income was above $350 million [C1].",
+        "Revenue was $391 million, and net income is above $350 million [C1].",
+        # A comparison the evidence contradicts.
+        "Revenue of $391 million is above $500 million [C1].",
+        "Revenue of $391 million is not above $350 million [C1].",
+    ],
+)
+def test_a_figure_of_the_question_is_never_released_as_a_finding(content: str) -> None:
+    cites = [citation("Revenue was $391 million in fiscal 2024.")]
+    assert check_numbers(content, cites, [], POLICY, FALSE_PREMISE).unsupported
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Revenue was $391 million, not $500 million [C1].",
+        "Revenue was $391 million; the filing does not state $500 million [C1].",
+        "Yes, revenue of $391 million is above $350 million [C1].",
+        "No, revenue of $391 million does not exceed $600 million [C1].",
+        "Revenue of $391 million is below the $600 million threshold [C1].",
+        "Revenue was $391 million in fiscal 2024, which is above $350 million [C1].",
+        "Revenue was $391 million, below the threshold of $600 million [C1].",
+    ],
+)
+def test_a_figure_of_the_question_can_be_denied_or_compared(content: str) -> None:
+    cites = [citation("Revenue was $391 million in fiscal 2024.")]
+    assert check_numbers(content, cites, [], POLICY, FALSE_PREMISE).unsupported == []
+
+
+def test_a_calculation_with_a_question_figure_supports_only_conditional_sentences() -> None:
+    cites = [citation("Revenue was $391 million in fiscal 2024.")]
+    steps = [
+        {
+            "op": "percent_change",
+            "args": [
+                {"question_quote": "$500 million"},
+                {"citation_id": "C1", "quote": "$391 million"},
+            ],
+        },
+        {
+            "op": "subtract",
+            "args": [
+                {"question_quote": "$500 million"},
+                {"citation_id": "C1", "quote": "$391 million"},
+            ],
+        },
+        {"op": "divide", "args": [{"ref": "#1"}, {"constant": 2}]},
+    ]
+    run = run_program({"steps": steps}, cites, FALSE_PREMISE)
+
+    def rejected(content: str) -> list[str]:
+        return check_numbers(content, cites, [run], POLICY, FALSE_PREMISE).unsupported
+
+    assert rejected("Revenue fell 21.8% to $391 million [C1].") == ["21.8%"]
+    assert rejected("Revenue fell by $109 million [C1].") == ["$109 million"]
+    assert rejected("Half of the fall is $54.5 million [C1].")  # through an earlier step
+    assert rejected("If revenue had been $500 million, the decline would be 21.8% [C1].") == []
+
+
+@pytest.mark.parametrize("amount", ["$500 million", "$5 billion", "$900 trillion", "$2"])
+def test_the_size_of_a_question_figure_does_not_hide_the_evidence(amount: str) -> None:
+    cites = [citation("Revenue was $391 million in fiscal 2024.")]
+    question = f"How far is revenue from {amount}?"
+    asked, revenue = {"question_quote": amount}, {"citation_id": "C1", "quote": "$391 million"}
+    half = {"op": "divide", "args": [{"ref": "#0"}, {"constant": 2}]}
+    for args in ([asked, revenue], [revenue, asked]):
+        run_program({"steps": [{"op": "subtract", "args": args}, half]}, cites, question)
+    # Without evidence in the result it is still refused, whatever the size.
+    nothing = {"op": "subtract", "args": [revenue, revenue]}
+    only_asked = {"op": "add", "args": [{"ref": "#0"}, asked]}
+    with pytest.raises(ProgramError, match="evidence-bound"):
+        run_program({"steps": [nothing, only_asked]}, cites, question)
+
+
+def test_a_scale_note_of_the_answer_covers_its_sentences() -> None:
+    unscaled = [citation("| | 2024 |\n| --- | --- |\n| Net sales | 391,035 |")]
+    scaled = [citation("| (in millions) | 2024 |\n| --- | --- |\n| Net sales | 391,035 |")]
+    answer = "All amounts in millions.\n\nNet sales were 391,035 [C1]."
+    assert check_numbers(answer, unscaled, [], POLICY).unsupported == ["391,035"]
+    assert check_numbers(answer, scaled, [], POLICY).unsupported == []
+    assert check_numbers(answer.replace("391", "$391"), scaled, [], POLICY).unsupported == []
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Average base rent per square foot",
+        "Average revenue per user",
+        "Revenue per available room",
+        "Realized price per barrel",
+        "Average selling price",
+        "ARPU",
+    ],
+)
+def test_per_unit_rows_are_not_in_the_scale_of_the_caption(label: str) -> None:
+    table = (
+        f"(dollars in thousands, except per unit data)\n\n| | 2024 |\n|---|---|\n| {label} | $450 |"
+    )
+    cites = [citation(table)]
+    assert check_numbers("It was $450 [C1].", cites, [], POLICY).unsupported == []
+    assert check_numbers("It was $450 thousand [C1].", cites, [], POLICY).unsupported
+
+
+def test_a_per_unit_row_keeps_its_own_scale() -> None:
+    table = "(in millions)\n\n| | 2024 |\n|---|---|\n| Revenue per employee (in thousands) | $450 |"
+    cites = [citation(table)]
+    assert check_numbers("It was $450 thousand [C1].", cites, [], POLICY).unsupported == []
+    assert check_numbers("It was $450 [C1].", cites, [], POLICY).unsupported
+
+
+def test_a_conditional_clause_does_not_excuse_the_next_one() -> None:
+    cites = [citation("Revenue was $391 million in fiscal 2024.")]
+    question = "What if revenue grows 10%? How far is it above $350 million?"
+    revenue = {"citation_id": "C1", "quote": "$391 million"}
+    growth = {"op": "multiply", "args": [revenue, {"question_quote": "10%"}]}
+    total = {"op": "add", "args": [revenue, {"ref": "#0"}]}
+    gap = {"op": "percent_change", "args": [{"question_quote": "$350 million"}, revenue]}
+    runs = [run_program({"steps": steps}, cites, question) for steps in ([growth, total], [gap])]
+
+    def rejected(content: str) -> list[str]:
+        return check_numbers(content, cites, runs, POLICY, question).unsupported
+
+    for finding in (
+        "Revenue was $430.1 million in 2024, if you need the figure [C1].",
+        "Revenue grew by $39.1 million and margins would widen [C1].",
+        "Margins would widen and revenue grew by $39.1 million [C1].",
+        "Revenue grew 10% as you would expect [C1].",
+        "Revenue rose by 11.7% [C1].",
+    ):
+        assert rejected(finding), finding
+    for conditional in (
+        "With 10% growth, revenue would be $430.1 million [C1].",
+        "If revenue grew 10%, it would be $430.1 million [C1].",
+        "Growth of 10% would add $39.1 million [C1].",
+        "Revenue would be $430.1 million at 10% growth [C1].",
+        "Revenue of $391 million exceeds $350 million by 11.7% [C1].",
+    ):
+        assert rejected(conditional) == [], conditional

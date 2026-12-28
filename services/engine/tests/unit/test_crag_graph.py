@@ -10,9 +10,12 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from ledger_rag.core.config import Settings
 from ledger_rag.core.models import Document, Hit, Principal, QueryRequest
+from ledger_rag.generation.evidence import citation_errors
+from ledger_rag.generation.providers import ProviderError
 from ledger_rag.generation.verification import AnswerVerifier
 from ledger_rag.ingestion.chunking import chunk_document
 from ledger_rag.observability import spans
+from ledger_rag.orchestration.chat import CHAT_GRAPH
 from ledger_rag.orchestration.crag import (
     CRAG_GRAPH,
     CragConfig,
@@ -20,9 +23,9 @@ from ledger_rag.orchestration.crag import (
     CragError,
     Grade,
     GraderVerdict,
+    InvalidVerdict,
     ProviderEvidenceGrader,
     build_refined_question,
-    citation_errors,
     grade_deterministic,
     initial_state,
     run_crag,
@@ -75,7 +78,7 @@ def context(
         "principal": principal,
         "provider": provider,
         "retrieve": retrieve,
-        "max_tool_calls": 3,
+        "max_tool_rounds": 3,
         "on_activity": None,
         "verifier": AnswerVerifier(settings),
     }
@@ -97,16 +100,20 @@ def span_exporter(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
     return exporter
 
 
-def test_config_bounds_are_hard_limits() -> None:
-    CragConfig(max_retrieval_refinements=2, max_generation_repairs=1)
+def test_config_bounds_are_hard_limits(
+    settings: Settings, principal: Principal, query: QueryRequest
+) -> None:
+    CragConfig(max_retrieval_refinements=2)
     for kwargs in (
         {"max_retrieval_refinements": 3},
         {"max_retrieval_refinements": -1},
-        {"max_generation_repairs": 2},
         {"min_coverage": 0.0},
     ):
         with pytest.raises(ValueError):
             CragConfig(**kwargs)
+    for bounds in ({"max_repairs": 2}, {"max_repairs": -1}, {"min_step_seconds": -1.0}):
+        with pytest.raises(ValueError):
+            context(FakeProvider([]), Recorder(), principal, query, settings, **bounds)
 
 
 def test_deterministic_grade_scores_entities_periods_and_numbers() -> None:
@@ -300,17 +307,69 @@ async def test_llm_grader_can_rescue_but_not_overrule(
     assert calls == []
 
 
-async def test_provider_grader_validates_strict_json() -> None:
-    ok = ProviderEvidenceGrader(
-        FakeProvider(
-            [{"content": '{"sufficient": false, "missing": ["FY2023 revenue", "<b>x</b>"]}'}]
-        )
-    )
-    verdict = await ok.grade("q", ["evidence"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"sufficient": false, "missing": ["FY2023 revenue", "<b>x</b>"]}',
+        '```json\n{"sufficient": false, "missing": ["FY2023 revenue", "<b>x</b>"]}\n```',
+        'Here is my verdict: {"sufficient": "false", "missing": ["FY2023 revenue", "<b>x</b>"]} ok',
+        '{"missing": ["FY2023 revenue", "<b>x</b>"], "sufficient": "No"}',
+    ],
+)
+async def test_provider_grader_reads_common_verdict_shapes(content: str) -> None:
+    verdict = await ProviderEvidenceGrader(FakeProvider([{"content": content}])).grade("q", ["e"])
     assert not verdict.sufficient and verdict.missing == ("FY2023 revenue", "b x b")
-    for content in ("not json", '{"sufficient": "yes"}', '{"missing": []}', None):
-        with pytest.raises(CragError):
-            await ProviderEvidenceGrader(FakeProvider([{"content": content}])).grade("q", [])
+
+
+@pytest.mark.parametrize(
+    "content", ["not json", '{"sufficient": "maybe"}', '{"missing": []}', "[]", "{", None]
+)
+async def test_unreadable_grader_verdict_keeps_the_deterministic_grade(
+    settings: Settings,
+    principal: Principal,
+    query: QueryRequest,
+    span_exporter: InMemorySpanExporter,
+    content: str | None,
+) -> None:
+    with pytest.raises(InvalidVerdict):
+        await ProviderEvidenceGrader(FakeProvider([{"content": content}])).grade("q", [])
+    state = await run_crag(
+        initial_state(query, [make_hit("Nothing useful.")]),
+        context(
+            FakeProvider([]),
+            Recorder(),
+            principal,
+            query,
+            settings,
+            grader=ProviderEvidenceGrader(FakeProvider([{"content": content}] * 2)),
+            config=CragConfig(max_retrieval_refinements=0),
+        ),
+    )
+    assert state["abstain_reason"] == "evidence_insufficient"
+    assert state["grade"] is not None and not state["grade"].llm_graded
+    [grade] = [s for s in span_exporter.get_finished_spans() if s.name == "rag.crag.grade"]
+    assert (grade.attributes or {})["rag.crag.grader_invalid"] is True
+
+
+async def test_grader_transport_failure_propagates(
+    settings: Settings, principal: Principal, query: QueryRequest
+) -> None:
+    class Down(FakeProvider):
+        async def complete(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise ProviderError("LLM endpoint transport failure", kind="unavailable")
+
+    with pytest.raises(ProviderError):
+        await run_crag(
+            initial_state(query, [make_hit("Nothing useful.")]),
+            context(
+                FakeProvider([]),
+                Recorder(),
+                principal,
+                query,
+                settings,
+                grader=ProviderEvidenceGrader(Down([])),
+            ),
+        )
 
 
 async def test_single_self_repair_with_sanitized_feedback(
@@ -331,7 +390,7 @@ async def test_single_self_repair_with_sanitized_feedback(
     assert state["verification"] is not None and state["verification"].status == "verified"
     feedback = json.loads(provider.messages[1][-1]["content"])["verification_feedback"]
     assert feedback["attempt"] == 1 and feedback["citation_errors"] == ["unsupported_numbers"]
-    assert feedback["unsupported_numbers"]
+    assert feedback["unsupported_numbers"] and feedback["valid_ids"] == ["C1"]
     assert SECRET not in json.dumps(feedback)
 
 
@@ -383,7 +442,7 @@ async def test_repairs_can_be_disabled(
             principal,
             query,
             settings,
-            config=CragConfig(max_generation_repairs=0),
+            max_repairs=0,
         ),
     )
     assert state["repairs"] == 0 and state["content"] == ""
@@ -463,7 +522,7 @@ async def test_timeout_propagates_instead_of_falling_back(
                 query,
                 settings,
                 deadline=time.monotonic() + 0.05,
-                config=CragConfig(min_step_seconds=0.0),
+                min_step_seconds=0.0,
             ),
         )
 
@@ -488,7 +547,7 @@ async def test_observability_never_contains_text(
         context(provider, retrieve, principal, query, settings, on_activity=record),
     )
     names = {span.name for span in span_exporter.get_finished_spans()}
-    assert {"rag.crag.grade", "rag.crag.refine", "rag.crag.self_verify"} <= names
+    assert {"rag.crag.grade", "rag.crag.refine", "rag.chat.self_verify"} <= names
     dumped = json.dumps(
         [dict(span.attributes or {}) for span in span_exporter.get_finished_spans()], default=str
     )
@@ -498,21 +557,22 @@ async def test_observability_never_contains_text(
     # carrying only the fixed label: never evidence, questions or plan text.
     assert {a.stage for a in activities} <= {"planning", "generation", "validation"}
     planning = [a for a in activities if a.stage == "planning"]
-    assert len(planning) >= 4 and all(a.plan is None for a in planning)
+    assert [a.status for a in planning[:2]] == ["started", "completed"]
+    assert planning[1].plan is not None  # the plan node; its summary holds closed values only
+    assert len(planning) >= 6 and all(a.plan is None for a in planning[2:])
     assert {a.label for a in planning} == {"Planning query"}
     assert SECRET not in json.dumps([a.model_dump(mode="json") for a in activities])
 
 
 def test_graph_shape() -> None:
     graph = CRAG_GRAPH.get_graph()
-    assert {
-        "grade_evidence",
-        "refine_query",
-        "generate",
-        "tools",
-        "self_verify",
-        "validation",
-    } <= set(graph.nodes)
+    corrective = {"grade_evidence", "refine_query"}
+    answering = set(CHAT_GRAPH.get_graph().nodes)
+    assert set(graph.nodes) == answering | corrective
+    # One implementation: the answering nodes are the same functions, not copies.
+    for name in ("plan", "model", "tools", "self_verify", "validation"):
+        chat_node, crag_node = CHAT_GRAPH.nodes[name], CRAG_GRAPH.nodes[name]
+        assert chat_node.bound.afunc is crag_node.bound.afunc
 
 
 async def test_uninformative_question_consults_grader_and_deadline_abstains_before_generate(
@@ -550,7 +610,6 @@ async def test_uninformative_question_consults_grader_and_deadline_abstains_befo
             settings,
             deadline=0.1,
             clock=lambda: 0.0,
-            config=CragConfig(min_step_seconds=1.0),
         ),
     )
     assert state["abstain_reason"] == "deadline_exceeded" and state["content"] == ""
@@ -597,7 +656,7 @@ async def test_overlong_final_verifier_abstains_at_the_deadline(
             settings,
             verifier=verifier,
             deadline=time.monotonic() + 0.3,
-            config=CragConfig(min_step_seconds=0.0),
+            min_step_seconds=0.0,
         ),
     )
     assert time.monotonic() - started < 5

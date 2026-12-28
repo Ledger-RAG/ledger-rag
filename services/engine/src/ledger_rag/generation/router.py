@@ -6,7 +6,10 @@ provider only for failures that are about *capacity or health*:
 
 - the provider's local quota ledger has no RPM/TPM/RPD headroom (``quota_exhausted``);
 - its circuit breaker is open (``circuit_open``);
-- it failed with a retryable error (transport, 408/425/5xx, 429).
+- it failed with a retryable error (transport, 408/425/5xx, 429);
+- it used up its share of the request deadline (``timeout``). While a later provider is
+  usable, part of the remaining time is reserved for it, so a hung primary cannot spend the
+  whole deadline and leave the fallback unused.
 
 Authentication, bad-request and invalid-response errors are never failed over: they
 would repeat or hide a misconfiguration, and a different model must not silently mask
@@ -23,7 +26,6 @@ import json
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -31,7 +33,7 @@ import structlog
 
 from ledger_rag.core.config import Settings
 from ledger_rag.core.contracts import Provider
-from ledger_rag.core.retry import MIN_ATTEMPT_SECONDS, time_remaining
+from ledger_rag.core.retry import MIN_ATTEMPT_SECONDS, retry_budget, time_remaining
 from ledger_rag.generation.providers import ProviderError
 
 log = structlog.get_logger(__name__)
@@ -40,6 +42,11 @@ MINUTE = 60.0
 DAY = 86_400.0
 CHARS_PER_TOKEN = 4
 DEFAULT_OUTPUT_TOKENS = 1024
+# Time kept for the next provider: at most this long and at most this share of what is left.
+FALLBACK_RESERVE_SECONDS = 8.0
+FALLBACK_RESERVE_SHARE = 0.4
+# A provider that had at least this long and did not answer is unhealthy, not unlucky.
+FAIR_ATTEMPT_SECONDS = 2.0
 
 Dimension = Literal["rpm", "tpm", "rpd"]
 BreakerState = Literal["closed", "open", "half_open"]
@@ -226,13 +233,14 @@ class Route:
     breaker: CircuitBreaker
 
 
+class _RouteTimeout(ProviderError):
+    pass
+
+
 @dataclass(frozen=True)
 class _Failure:
     reason: str
     kind: Literal["unavailable", "rate_limited"]
-
-
-_served: ContextVar[str | None] = ContextVar("ledger_router_served_model", default=None)
 
 
 def estimate_tokens(
@@ -257,6 +265,8 @@ class RouterProvider:
         routes: Sequence[Route],
         *,
         max_output_tokens: int | None = None,
+        fallback_reserve_seconds: float = FALLBACK_RESERVE_SECONDS,
+        fair_attempt_seconds: float = FAIR_ATTEMPT_SECONDS,
         on_event: Callable[[RouterEvent], None] | None = None,
     ) -> None:
         if not routes:
@@ -265,16 +275,14 @@ class RouterProvider:
             raise ValueError("Router provider names must be unique")
         self.routes = tuple(routes)
         self._output_tokens = max_output_tokens or DEFAULT_OUTPUT_TOKENS
+        self._reserve = fallback_reserve_seconds
+        self._fair = fair_attempt_seconds
         self._listeners: list[Callable[[RouterEvent], None]] = [on_event] if on_event else []
 
     @property
     def model(self) -> str:
-        """Model that served the current request, else the primary's."""
-        return _served.get() or self.routes[0].provider.model
-
-    def begin_request(self) -> None:
-        """Forget the model that served a previous request in this context."""
-        _served.set(None)
+        """The primary's model. Each completion names the model that answered it."""
+        return self.routes[0].provider.model
 
     def subscribe(self, listener: Callable[[RouterEvent], None]) -> None:
         self._listeners.append(listener)
@@ -306,10 +314,37 @@ class RouterProvider:
             except Exception:  # telemetry must never break a request
                 log.warning("llm_router.listener_failed", provider=event.provider)
 
+    def _time_budget(self, position: int, remaining: float | None) -> float | None:
+        """Seconds this route may use; None when no usable provider comes after it."""
+        later = any(route.breaker.state != "open" for route in self.routes[position + 1 :])
+        if remaining is None or not later:
+            return None
+        return remaining - min(self._reserve, remaining * FALLBACK_RESERVE_SHARE)
+
+    async def _attempt(
+        self,
+        provider: Provider,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        budget: float | None,
+    ) -> dict[str, Any]:
+        """One route's completion; running out of ``budget`` is a retryable failure."""
+        if budget is None:
+            return await provider.complete(messages, tools)
+        scope = asyncio.timeout(budget)
+        try:
+            # With another provider waiting, failing over beats retrying the same one.
+            async with scope:
+                with retry_budget(budget, 0):
+                    return await provider.complete(messages, tools)
+        except TimeoutError:
+            if not scope.expired():
+                raise
+            raise _RouteTimeout("LLM provider timed out", kind="unavailable") from None
+
     async def complete(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
     ) -> dict[str, Any]:
-        self.begin_request()  # a failed or abstained call never reports a prior model
         wanted = estimate_tokens(messages, tools) + self._output_tokens
         last: _Failure | None = None
         for position, route in enumerate(self.routes):
@@ -335,9 +370,13 @@ class RouterProvider:
             admitted, probe = admission
             started = time.monotonic()
             try:
-                result = await route.provider.complete(messages, tools)
+                result = await self._attempt(
+                    route.provider, messages, tools, self._time_budget(position, remaining)
+                )
             except ProviderError as error:
-                latency = round((time.monotonic() - started) * 1000, 1)
+                elapsed = time.monotonic() - started
+                latency = round(elapsed * 1000, 1)
+                reason = "timeout" if isinstance(error, _RouteTimeout) else error.kind
                 if not error.retryable:
                     route.breaker.release(is_probe=probe)
                     route.ledger.refund(admitted)
@@ -352,26 +391,50 @@ class RouterProvider:
                         )
                     )
                     raise
-                route.breaker.failure(is_probe=probe)
+                if reason == "timeout" and elapsed < self._fair:
+                    route.breaker.release(is_probe=probe)  # it never had a fair chance
+                else:
+                    route.breaker.failure(is_probe=probe)
                 route.ledger.settle(admitted, 0)  # a failed call must not pin its estimate
                 last = _Failure(
-                    error.kind, "rate_limited" if error.kind == "rate_limited" else "unavailable"
+                    reason, "rate_limited" if error.kind == "rate_limited" else "unavailable"
                 )
                 self._emit(
                     RouterEvent(
                         "failure",
                         route.name,
                         route.provider.model,
-                        error.kind,
+                        reason,
                         latency,
                         route.breaker.state,
                         self._next(position),
                     )
                 )
                 continue
-            except BaseException:  # cancelled, deadline or a bug: says nothing about health
-                route.breaker.release(is_probe=probe)
-                route.ledger.refund(admitted)
+            except BaseException as error:
+                left = time_remaining()
+                elapsed = time.monotonic() - started
+                if (
+                    isinstance(error, asyncio.CancelledError)
+                    and left is not None
+                    and left <= 0.05
+                    and elapsed >= self._fair
+                ):  # The request deadline ran out while this provider was silent.
+                    route.breaker.failure(is_probe=probe)
+                    route.ledger.settle(admitted, 0)
+                    self._emit(
+                        RouterEvent(
+                            "failure",
+                            route.name,
+                            route.provider.model,
+                            "timeout",
+                            round(elapsed * 1000, 1),
+                            route.breaker.state,
+                        )
+                    )
+                else:  # The client left, or a bug: says nothing about health.
+                    route.breaker.release(is_probe=probe)
+                    route.ledger.refund(admitted)
                 raise
             route.breaker.success(is_probe=probe)
             route.ledger.settle(admitted, wanted - self._output_tokens + completion_tokens(result))
@@ -392,8 +455,7 @@ class RouterProvider:
                     "success", route.name, route.provider.model, "", latency, route.breaker.state
                 )
             )
-            _served.set(route.provider.model)
-            return result
+            return {**result, "model": result.get("model") or route.provider.model}
         assert last is not None
         self._emit(RouterEvent("exhausted", "", reason=last.reason))
         raise ProviderError("All configured LLM providers are unavailable", kind=last.kind)

@@ -11,7 +11,13 @@ running a pipeline that could speak unvalidated text.
 from collections.abc import Sequence
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.frames.frames import Frame, TTSAudioRawFrame
+from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.frames.frames import (
+    AggregatedTextFrame,
+    Frame,
+    OutputTransportMessageFrame,
+    TTSAudioRawFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.audio.vad_processor import VADProcessor
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -25,6 +31,8 @@ from ledger_voice.config import VoiceSettings
 from ledger_voice.latency import TurnLatency
 
 TELEPHONY_SAMPLE_RATE = 8000
+# A message queued between audio frames for the socket wrapper; never sent to Twilio.
+AUDIO_MARK_EVENT = "ledger_audio_mark"
 
 
 class UnsafePipelineError(RuntimeError):
@@ -41,7 +49,8 @@ def assert_speech_path(processors: Sequence[FrameProcessor]) -> None:
 
 
 class TTSAudioProbe(FrameProcessor):
-    """Marks the first TTS audio of each reply; passes every frame on unchanged."""
+    """Identifies the reply's (and filler's) audio by TTS context and queues a mark ahead
+    of its first frame; passes every frame on unchanged."""
 
     def __init__(self, latency: TurnLatency) -> None:
         super().__init__()
@@ -49,8 +58,13 @@ class TTSAudioProbe(FrameProcessor):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
-        if isinstance(frame, TTSAudioRawFrame):
-            self._latency.tts_audio()
+        if isinstance(frame, AggregatedTextFrame):
+            self._latency.speech_announced(frame.text, frame.context_id)
+        elif isinstance(frame, TTSAudioRawFrame):
+            mark = self._latency.tts_audio(frame.context_id)
+            if mark is not None:
+                message = {"event": AUDIO_MARK_EVENT, "mark": mark}
+                await self.push_frame(OutputTransportMessageFrame(message=message), direction)
         await self.push_frame(frame, direction)
 
 
@@ -84,10 +98,13 @@ def build_pipeline(
     stt: FrameProcessor,
     tts: TTSService,
     latency: TurnLatency | None = None,
+    vad_params: VADParams | None = None,
 ) -> Pipeline:
     processors: list[FrameProcessor] = [
         input_processor,
-        VADProcessor(vad_analyzer=SileroVADAnalyzer(sample_rate=TELEPHONY_SAMPLE_RATE)),
+        VADProcessor(
+            vad_analyzer=SileroVADAnalyzer(sample_rate=TELEPHONY_SAMPLE_RATE, params=vad_params)
+        ),
         stt,
         answer,
         tts,

@@ -78,7 +78,7 @@ flowchart LR
 | Activity | Actual server planning/retrieval/model/tool/validation events. No private chain-of-thought, simulated typing, fake progress percentages or fabricated tool traces. |
 | Run details | Request ID, model, retrieval and generation/tool time, browser elapsed time, tool count and abstention status. Missing values stay missing; previews never masquerade as measurements. |
 | Conversations | At most 20 per tab, 40 turns per conversation. Up to 12 bounded user/assistant messages are sent as untrusted history, never authorization or evidence. |
-| Failures | Authentication, rate/capacity, malformed/truncated streams and deadlines have explicit errors. A PII-policy rejection (HTTP 400) gets only the generic HTTP-status message ([api.ts](../services/web/src/api.ts#L76-L89)). `answer` without `done` is not accepted. Stop cancels fetch; late results cannot populate another conversation. |
+| Failures | Authentication, rate/capacity, malformed/truncated streams and deadlines have explicit errors. A PII-policy rejection (HTTP 400) gets only the generic HTTP-status message ([api.ts](../services/web/src/api.ts#L90-L103)). `answer` without `done` is not accepted. Stop cancels fetch; late results cannot populate another conversation. |
 | Access | Tenant/group permissions come from the server identity. The UI cannot choose an arbitrary upstream URL or supply tenant claims. Provider/database/platform keys remain server-side. |
 
 Publication cutoff means disclosure publication date, not fiscal year. The

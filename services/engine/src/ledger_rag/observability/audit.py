@@ -29,12 +29,14 @@ processes sharing one file extend a single chain, and a failed write resynchroni
 from the sink on the next record instead of forking it.
 """
 
+import argparse
 import asyncio
 import contextlib
 import fcntl
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import threading
@@ -89,6 +91,7 @@ class AuditEventType(StrEnum):
     AUTH_FAILURE = "auth_failure"
     PII_REDACTION = "pii_redaction"
     RATE_LIMITED = "rate_limited"
+    AUDIT_RECOVERY = "audit_recovery"
 
 
 class AuditWriteError(RuntimeError):
@@ -247,6 +250,8 @@ class JsonlFileAuditSink:
         self._guard = threading.RLock()
         self._fd: int | None = None
         self._depth = 0
+        # Bytes quarantined from a torn final line and not yet noted in the chain.
+        self.recovered_bytes = 0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         os.close(fd)
@@ -275,7 +280,12 @@ class JsonlFileAuditSink:
                     os.close(fd)  # closing releases the flock
 
     def head(self) -> ChainHead | None:
-        last = self._last_line()
+        with self.exclusive():
+            try:
+                self._quarantine_torn_tail()
+            except OSError as exc:
+                raise AuditWriteError("Audit file tail could not be repaired") from exc
+            last = self._last_line()
         if last is None:
             return None
         try:
@@ -285,6 +295,49 @@ class JsonlFileAuditSink:
                 "Audit file tail is not a valid entry; refusing to extend"
             ) from exc
         return ChainHead(seq=entry.seq, entry_hash=entry.entry_hash)
+
+    def _quarantine_torn_tail(self) -> None:
+        """A crash mid-append leaves an unterminated line that was never acknowledged. Move it
+        to ``<path>.torn`` so the chain continues; a complete entry only gets its newline.
+        Call under ``exclusive``: no writer can be mid-append then."""
+        with self.path.open("rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            if size == 0:
+                return
+            handle.seek(size - 1)
+            if handle.read(1) == b"\n":
+                return
+            chunk = 4096
+            while True:
+                start = max(0, size - chunk)
+                handle.seek(start)
+                data = handle.read(size - start)
+                newline = data.rfind(b"\n")
+                if newline != -1 or start == 0:
+                    break
+                chunk *= 2
+        tail = data[newline + 1 :]
+        assert self._fd is not None
+        try:
+            AuditEntry.model_validate_json(tail)
+        except ValidationError:
+            pass
+        else:
+            os.write(self._fd, b"\n")
+            return
+        sidecar = os.open(f"{self.path}.torn", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(sidecar, tail + b"\n")
+            os.fsync(sidecar)
+        finally:
+            os.close(sidecar)
+        os.ftruncate(self._fd, size - len(tail))
+        self.recovered_bytes += len(tail)
+        logging.getLogger(__name__).warning("audit_torn_tail_quarantined bytes=%d", len(tail))
+
+    def writable(self) -> bool:
+        """False when the filesystem holding the log is full."""
+        return os.statvfs(self.path).f_bavail > 0
 
     def _last_line(self) -> str | None:
         try:
@@ -314,8 +367,10 @@ class JsonlFileAuditSink:
         try:
             with self.exclusive():
                 assert self._fd is not None
+                size = os.fstat(self._fd).st_size
                 written = os.write(self._fd, payload)
                 if written != len(payload):
+                    os.ftruncate(self._fd, size)  # remove only our own partial line
                     raise OSError("Short write to audit log")
                 if self.fsync:
                     os.fsync(self._fd)
@@ -401,44 +456,80 @@ class AuditLogger:
                 self._stale = True
                 self._sync()
                 self._stale = False
-            unsigned = {
-                "seq": self._seq,
-                "timestamp": self._clock().astimezone(UTC).isoformat(timespec="milliseconds"),
-                "event_type": event_type,
-                "tenant_id": tenant_id,
-                "subject": subject,
-                "roles": roles,
-                "request_id": request_id,
-                "as_of": as_of,
-                "doc_ids": list(dict.fromkeys(doc_ids)),
-                "outcome": outcome,
-                "citation_count": citation_count,
-                "abstained": abstained,
-                "latency_ms": None if latency_ms is None else round(latency_ms, 3),
-                "pii_counts": dict(pii_counts or {}),
-                "decisions": dict(decisions or {}),
-                "prev_hash": self._prev,
-                "entry_hash": GENESIS_HASH,
-            }
-            try:
-                entry = AuditEntry.model_validate(unsigned)
-            except ValidationError as exc:
-                # Field names only: the rejected value may be the content we refuse to store.
-                fields = sorted(
-                    {".".join(map(str, e["loc"][:1])) for e in exc.errors(include_input=False)}
+            recovered = getattr(self.sink, "recovered_bytes", 0)
+            if recovered:
+                self._append(
+                    {
+                        "event_type": AuditEventType.AUDIT_RECOVERY,
+                        "outcome": "torn_tail",
+                        "decisions": {"bytes": recovered},
+                    }
                 )
-                raise ValueError(f"Invalid audit fields: {', '.join(fields)}") from None
-            entry = entry.model_copy(
-                update={"entry_hash": compute_entry_hash(entry, self._hmac_key)}
+                self.sink.recovered_bytes = 0  # type: ignore[attr-defined]
+            return self._append(
+                {
+                    "event_type": event_type,
+                    "tenant_id": tenant_id,
+                    "subject": subject,
+                    "roles": roles,
+                    "request_id": request_id,
+                    "as_of": as_of,
+                    "doc_ids": list(dict.fromkeys(doc_ids)),
+                    "outcome": outcome,
+                    "citation_count": citation_count,
+                    "abstained": abstained,
+                    "latency_ms": None if latency_ms is None else round(latency_ms, 3),
+                    "pii_counts": dict(pii_counts or {}),
+                    "decisions": dict(decisions or {}),
+                }
             )
-            try:
-                self.sink.append(_canonical(entry.model_dump(mode="json")).decode())
-            except BaseException:
-                self._stale = True
-                raise
-            self._seq += 1
-            self._prev = entry.entry_hash
-            return entry
+
+    def _append(self, fields: Mapping[str, Any]) -> AuditEntry:
+        """Chain, sign and store one entry. Call with the logger and sink locks held."""
+        unsigned = {
+            "tenant_id": None,
+            "subject": None,
+            "roles": [],
+            "request_id": None,
+            "as_of": None,
+            "doc_ids": [],
+            "citation_count": None,
+            "abstained": None,
+            "latency_ms": None,
+            "pii_counts": {},
+            **fields,
+            "seq": self._seq,
+            "timestamp": self._clock().astimezone(UTC).isoformat(timespec="milliseconds"),
+            "prev_hash": self._prev,
+            "entry_hash": GENESIS_HASH,
+        }
+        try:
+            entry = AuditEntry.model_validate(unsigned)
+        except ValidationError as exc:
+            # Field names only: the rejected value may be the content we refuse to store.
+            names = sorted(
+                {".".join(map(str, e["loc"][:1])) for e in exc.errors(include_input=False)}
+            )
+            raise ValueError(f"Invalid audit fields: {', '.join(names)}") from None
+        entry = entry.model_copy(update={"entry_hash": compute_entry_hash(entry, self._hmac_key)})
+        try:
+            self.sink.append(_canonical(entry.model_dump(mode="json")).decode())
+        except BaseException:
+            self._stale = True
+            raise
+        self._seq += 1
+        self._prev = entry.entry_hash
+        return entry
+
+    def healthy(self) -> bool:
+        """Whether the sink can be read, extended and has room; used by readiness."""
+        try:
+            with self._lock:
+                self.sink.head()
+                writable = getattr(self.sink, "writable", None)
+                return writable is None or bool(writable())
+        except (AuditWriteError, OSError):
+            return False
 
     async def arecord(self, event_type: AuditEventType, **kwargs: Any) -> AuditEntry:
         """Off-loop variant so fsync does not stall the event loop."""
@@ -610,3 +701,22 @@ def verify_audit_file(
             expected_prev_hash=expected_prev_hash,
             expected_head=expected_head,
         )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """``python -m ledger_rag.observability.audit verify <log>``; exit 1 when broken."""
+    parser = argparse.ArgumentParser(description="Verify a Ledger audit log.")
+    parser.add_argument("command", choices=["verify"])
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--expected-head", help="latest entry hash anchored externally")
+    args = parser.parse_args(argv)
+    key = os.environ.get("LEDGER_AUDIT_HMAC_KEY")
+    result = verify_audit_file(
+        args.path, hmac_key=key.encode() if key else None, expected_head=args.expected_head
+    )
+    print(result.model_dump_json())
+    return 0 if result.valid else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

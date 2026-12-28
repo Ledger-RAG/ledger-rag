@@ -63,14 +63,29 @@ def validate_metadata(value: dict[str, str]) -> dict[str, str]:
     return value
 
 
+# Fields of the normalized corpus record (evaluation.datasets.schema.CorpusDocument); its
+# JSONL is ingested as plain documents.
+_CORPUS_RECORD_FIELDS = frozenset({"dataset", "company", "fiscal_year", "units"})
+
+
 class Document(BaseModel):
+    # A misspelled field (``allowed_group``) must fail, not publish the document tenant-wide.
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_corpus_records(cls, data: object) -> object:
+        if cls is Document and isinstance(data, dict) and {"dataset", "units"} <= data.keys():
+            return {k: v for k, v in data.items() if k not in _CORPUS_RECORD_FIELDS}
+        return data
+
     id: str = Field(min_length=1, max_length=200)
     tenant_id: str = Field(min_length=1, max_length=200)
     title: str = Field(min_length=1, max_length=500)
     text: str = Field(min_length=1, max_length=1_000_000, pattern=r"\S")
     source: str = Field(min_length=1, max_length=2048)
     published_at: date
-    allowed_groups: list[str] = Field(default_factory=list, max_length=100)
+    allowed_groups: list[ClaimValue] = Field(default_factory=list, max_length=100)
     # Descriptive attributes carried onto every chunk for filtering and lineage
     # (e.g. company, fiscal_year, dataset). Never used for access decisions.
     metadata: dict[str, str] = Field(default_factory=dict)
@@ -200,6 +215,9 @@ class HistoryMessage(BaseModel):
 
 
 class QueryRequest(BaseModel):
+    # A misspelled ``as_of`` must fail, not silently drop the publication cutoff.
+    model_config = ConfigDict(extra="forbid")
+
     question: str = Field(min_length=1, max_length=4000, pattern=r"\S")
     profile: Profile = Profile.CHAT
     as_of: date | None = None
@@ -485,7 +503,31 @@ class Evidence(BaseModel):
         return self
 
 
+StreamErrorCode = Literal[
+    "deadline",
+    "rate_limited",
+    "upstream_unavailable",
+    "upstream_error",
+    "retrieval_unavailable",
+    "audit_unavailable",
+    "internal",
+]
+
+
+class StreamError(BaseModel):
+    """The streaming ``error`` event. Partial events before it are never a final answer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: StreamErrorCode
+    detail: ShortText
+    request_id: Identifier
+    retry_after: Count | None = None
+
+
 class IngestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     documents: list[Document] = Field(min_length=1, max_length=100)
 
 

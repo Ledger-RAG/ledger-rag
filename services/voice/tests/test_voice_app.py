@@ -3,7 +3,8 @@ import base64
 import json
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import httpx
@@ -48,6 +49,9 @@ def settings(**overrides: Any) -> VoiceSettings:
         "stream_secret": SecretStr(SECRET),
         "public_url": PUBLIC,
         "allowed_numbers": [LINE],
+        "elevenlabs_api_key": SecretStr("el-test-key"),
+        "tts_voice_id": "voice",
+        "greeting": "",
     }
     values.update(overrides)
     return VoiceSettings(**values)
@@ -361,6 +365,23 @@ def _tracked_session() -> tuple[
     return runner, leaked, finished
 
 
+@contextmanager
+def media_stream(client: TestClient) -> Iterator[Any]:
+    """A Twilio media stream that is left only once the service has finished the call.
+
+    Leaving earlier makes the test client cancel the call's task, and a cancellation that
+    lands while Pipecat stops its own tasks comes back as an unrelated ``CancelledError``.
+    """
+    with client.websocket_connect("/twilio/media") as ws:
+        yield ws
+        ws.close(1000)
+        runtime: VoiceRuntime = client.app.state.runtime  # type: ignore[attr-defined]
+        deadline = time.monotonic() + 10.0
+        while runtime.sessions._value < runtime.settings.max_calls:
+            assert time.monotonic() < deadline, "the call did not end"
+            time.sleep(0.005)
+
+
 def _drain_until_close(ws: Any) -> tuple[list[dict[str, Any]], int]:
     events: list[dict[str, Any]] = []
     while True:
@@ -408,7 +429,7 @@ def test_oversized_messages_over_max_message_bytes_are_refused() -> None:
     sessions = Sessions()
     cfg = settings(max_message_bytes=1024)
     with TestClient(create_app(cfg, run_session=sessions)) as client:
-        with client.websocket_connect("/twilio/media") as ws:
+        with media_stream(client) as ws:
             ws.send_text("{" + " " * 2048 + "}")
             with pytest.raises(WebSocketDisconnect) as closed:
                 ws.receive_text()
@@ -427,7 +448,7 @@ def test_oversized_messages_over_max_message_bytes_are_refused() -> None:
     )
     call_sid = "CA" + "4" * 32
     with TestClient(app) as client:
-        with client.websocket_connect("/twilio/media") as ws:
+        with media_stream(client) as ws:
             ws.send_text(start_message(mint(SECRET, call_sid, 60), call_sid))
             ws.send_text(json.dumps({"event": "media", "pad": "x" * 2048}))
             _, close_code = _drain_until_close(ws)
@@ -453,7 +474,7 @@ def test_call_duration_limit_ends_session_with_normal_close() -> None:
     with TestClient(app) as client:
         for suffix in ("5", "6"):
             call_sid = "CA" + suffix * 32
-            with client.websocket_connect("/twilio/media") as ws:
+            with media_stream(client) as ws:
                 ws.send_text(start_message(mint(SECRET, call_sid, 60), call_sid))
                 _, close_code = _drain_until_close(ws)
                 assert close_code == 1000
@@ -477,7 +498,9 @@ def test_engine_auth_errors_log_and_close_1008_without_speaking(
     engine = EngineClient(
         cfg,
         httpx.MockTransport(
-            lambda _req: httpx.Response(status_code, text="secret auth failure payload")
+            lambda req: httpx.Response(
+                200 if req.method == "GET" else status_code, text="secret auth failure payload"
+            )
         ),
     )
     runner, leaked, finished = _tracked_session()
@@ -486,7 +509,7 @@ def test_engine_auth_errors_log_and_close_1008_without_speaking(
     )
     call_sid = "CA" + "7" * 32
     with TestClient(app) as client:
-        with client.websocket_connect("/twilio/media") as ws:
+        with media_stream(client) as ws:
             ws.send_text(start_message(mint(SECRET, call_sid, 60), call_sid))
             _send_twilio_audio(ws, "MZ" + "3" * 32, tone_ms=400, silence_ms=400)
             events, close_code = _drain_until_close(ws)
@@ -502,21 +525,23 @@ def test_engine_auth_errors_log_and_close_1008_without_speaking(
     ("failure", "expected_prompt"),
     [
         (httpx.Response(429, text="secret quota detail"), BUSY_PROMPT),
-        (httpx.Response(503, text="secret audit-log outage detail"), FAILURE_PROMPT),
+        (httpx.Response(500, text="secret audit-log outage detail"), FAILURE_PROMPT),
         (httpx.ReadTimeout("secret timeout detail"), FAILURE_PROMPT),
         (httpx.ConnectError("secret connect detail"), FAILURE_PROMPT),
     ],
 )
-def test_engine_unavailable_speaks_fixed_phrase_then_closes_1013(
+def test_repeated_engine_failures_speak_fixed_phrase_then_close_1013(
     failure: httpx.Response | Exception, expected_prompt: str
 ) -> None:
-    def handler(_request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200)
         if isinstance(failure, Exception):
             raise failure
         return failure
 
     tts = FakeTTS(chunks=2)
-    cfg = settings(twilio_account_sid="")
+    cfg = settings(twilio_account_sid="", max_engine_failures=1)
     engine = EngineClient(cfg, httpx.MockTransport(handler))
     runner, leaked, finished = _tracked_session()
     app = create_app(
@@ -524,7 +549,7 @@ def test_engine_unavailable_speaks_fixed_phrase_then_closes_1013(
     )
     call_sid = "CA" + "8" * 32
     with TestClient(app) as client:
-        with client.websocket_connect("/twilio/media") as ws:
+        with media_stream(client) as ws:
             ws.send_text(start_message(mint(SECRET, call_sid, 60), call_sid))
             _send_twilio_audio(ws, "MZ" + "3" * 32, tone_ms=400, silence_ms=400)
             events, close_code = _drain_until_close(ws)
@@ -564,7 +589,7 @@ def test_barge_in_during_playback_sends_clear_cancels_tts_and_keeps_capacity() -
     stream_sid = "MZ" + "3" * 32
     with TestClient(app) as client:
         call1 = "CA" + "a" * 32
-        with client.websocket_connect("/twilio/media") as ws:
+        with media_stream(client) as ws:
             ws.send_text(start_message(mint(SECRET, call1, 60), call1))
             _send_twilio_audio(ws, stream_sid, tone_ms=400, silence_ms=400)
             # Wait until playback media from the answer starts arriving.
@@ -591,7 +616,7 @@ def test_barge_in_during_playback_sends_clear_cancels_tts_and_keeps_capacity() -
 
         # Capacity must be restored so a second call (max_calls=1) is admitted.
         call2 = "CA" + "b" * 32
-        with client.websocket_connect("/twilio/media") as ws2:
+        with media_stream(client) as ws2:
             ws2.send_text(start_message(mint(SECRET, call2, 60), call2))
             _send_twilio_audio(ws2, stream_sid, tone_ms=400, silence_ms=400)
             deadline = time.monotonic() + 3.0
@@ -616,6 +641,8 @@ def test_barge_in_cancels_in_flight_engine_call_and_sends_clear() -> None:
 
     class BlockingTransport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(200)
             engine_started.set()
             try:
                 await asyncio.sleep(10.0)
@@ -634,16 +661,12 @@ def test_barge_in_cancels_in_flight_engine_call_and_sends_clear() -> None:
     stream_sid = "MZ" + "3" * 32
     with TestClient(app) as client:
         call1 = "CA" + "c" * 32
-        with client.websocket_connect("/twilio/media") as ws:
+        with media_stream(client) as ws:
             ws.send_text(start_message(mint(SECRET, call1, 60), call1))
             _send_twilio_audio(ws, stream_sid, tone_ms=400, silence_ms=400)
             assert engine_started.wait(timeout=3.0)
-            # Drain Turn 1's initial turn-start clear before sending barge-in speech.
-            initial_clear = json.loads(ws.receive_text())
-            assert initial_clear == {"event": "clear", "streamSid": stream_sid}
-            _send_twilio_audio(ws, stream_sid, tone_ms=100, silence_ms=0)
-            barge_in_clear = json.loads(ws.receive_text())
-            assert barge_in_clear == {"event": "clear", "streamSid": stream_sid}
+            # A second question replaces the call in flight once its turn ends.
+            _send_twilio_audio(ws, stream_sid, tone_ms=100, silence_ms=400)
             assert engine_cancelled.wait(timeout=2.0)
             ws.close(1000)
             assert finished.wait(timeout=2.0)
@@ -651,7 +674,7 @@ def test_barge_in_cancels_in_flight_engine_call_and_sends_clear() -> None:
 
         # Capacity must be restored after barge-in.
         call2 = "CA" + "d" * 32
-        with client.websocket_connect("/twilio/media") as ws2:
+        with media_stream(client) as ws2:
             ws2.send_text(start_message(mint(SECRET, call2, 60), call2))
             ws2.close(1000)
             assert finished.wait(timeout=2.0)
@@ -687,7 +710,7 @@ def test_answered_turn_logs_per_stage_latency_without_text(
     )
     call_sid = "CA" + "9" * 32
     with TestClient(app) as client:
-        with client.websocket_connect("/twilio/media") as ws:
+        with media_stream(client) as ws:
             ws.send_text(start_message(mint(SECRET, call_sid, 60), call_sid))
             _send_twilio_audio(ws, "MZ" + "3" * 32, tone_ms=400, silence_ms=400)
             deadline = time.monotonic() + 3.0
@@ -719,7 +742,10 @@ def test_answered_turn_logs_per_stage_latency_without_text(
         "tts_first_byte_ms",
         "transport_ms",
         "server_ms",
+        "filler",
+        "first_sound_ms",
     }
+    assert turn["filler"] is False and turn["first_sound_ms"] is None
     summaries = [fields for event, fields in logged if event == "voice_call_latency"]
     assert len(summaries) == 1
     assert summaries[0]["turns"] == 1

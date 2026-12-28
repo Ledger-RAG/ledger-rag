@@ -94,6 +94,7 @@ def external_settings(**overrides: Any) -> Settings:
     values: dict[str, Any] = {
         "demo_token": SecretStr("test-only-token"),
         "external_data_enabled": True,
+        "sec_user_agent": "Ledger Test contact@example.com",
         "fred_api_key": SecretStr(FRED_KEY),
     }
     values.update(overrides)

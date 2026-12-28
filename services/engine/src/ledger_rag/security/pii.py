@@ -52,17 +52,6 @@ _PRIORITY_ORDER: dict[PiiKind, int] = {
 }
 
 
-class PiiBlockedError(Exception):
-    """Raised in ``block`` mode. Carries kinds and counts only, never the matched text."""
-
-    def __init__(self, counts: Mapping[str, int]) -> None:
-        self.counts: dict[str, int] = dict(counts)
-        super().__init__(
-            "Sensitive identifiers detected: "
-            + ", ".join(f"{kind}={count}" for kind, count in sorted(self.counts.items()))
-        )
-
-
 @dataclass(frozen=True)
 class PiiPolicy:
     mode: PiiMode = PiiMode.REDACT
@@ -250,6 +239,9 @@ def _detect_ssn(text: str) -> list[_Span]:
         area, group, serial = match.group(1), match.group(3), match.group(4)
         if area in ("000", "666") or area[0] == "9" or group == "00" or serial == "0000":
             continue
+        # Space-separated 3/2/4 digit groups are ordinary in tables, so they need a cue.
+        if match.group(2) == " " and not _has_cue(text, match.start(), _SSN_CUE):
+            continue
         spans.append(_Span(match.start(), match.end(), PiiKind.SSN))
     for match in _SSN_BARE_RE.finditer(text):
         digits = match.group()
@@ -288,14 +280,27 @@ def _detect_iban(text: str) -> list[_Span]:
     ]
 
 
+_DECIMAL_TOKEN = re.compile(r"[+(]?\d+\.\d{1,3}\)?")
+_YEAR = re.compile(r"(?:19|20)\d{2}")
+
+
+def _formatted_as_phone(raw: str) -> bool:
+    """Whether punctuation alone marks ``raw`` as a phone number rather than table figures."""
+    tokens = raw.split()
+    if any(_DECIMAL_TOKEN.fullmatch(token) for token in tokens):
+        return False  # "+12.50 10.25 11.75": decimal figures
+    if "-" in raw or "." in raw:
+        return True
+    # Spaces and parentheses only: accounting negatives look like "(125) 340 2019", so only
+    # an international "+" number counts, and not one spanning several years.
+    return raw.startswith("+") and sum(bool(_YEAR.fullmatch(t)) for t in tokens[1:]) < 2
+
+
 def _detect_phone(text: str) -> list[_Span]:
     spans = []
     for match in _PHONE_RE.finditer(text):
         raw = match.group()
-        # Parentheses, an international plus, dashes or dots read as a phone number; digits
-        # separated only by spaces ("394 328 3654") do so only next to a cue word.
-        formatted = any(char in raw for char in "()+-.")
-        if formatted or _has_cue(text, match.start(), _PHONE_CUE):
+        if _has_cue(text, match.start(), _PHONE_CUE) or _formatted_as_phone(raw):
             spans.append(_Span(match.start(), match.end(), PiiKind.PHONE))
     return spans
 
@@ -366,10 +371,3 @@ class PiiRedactor:
             cursor = span.end
         parts.append(text[cursor:])
         return PiiResult("".join(parts), counts)
-
-    def enforce(self, text: str) -> PiiResult:
-        """Like ``process`` but raises ``PiiBlockedError`` in ``block`` mode."""
-        result = self.process(text)
-        if result.blocked:
-            raise PiiBlockedError(result.counts)
-        return result

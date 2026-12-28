@@ -261,7 +261,8 @@ async def build_corpus(
     try:
         await data_volume.reload.aio()  # type: ignore[no-untyped-call]
         with tempfile.TemporaryDirectory(prefix="ledger-corpus-") as directory:
-            root = DATA if corpus.source.kind == "jsonl" else Path(directory)
+            # Datasets are downloaded per job; customer files live on the data volume.
+            root = Path(directory) if corpus.source.kind == "dataset" else DATA
             documents = await asyncio.to_thread(lambda: list(load_documents(corpus, root)))
         summaries = None
         if v3:

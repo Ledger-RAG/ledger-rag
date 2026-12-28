@@ -17,7 +17,7 @@ from ledger_rag.external.errors import ExternalDataError
 from ledger_rag.external.service import ExternalSession
 from ledger_rag.external.tools import TOOL_PROVIDERS, ExternalToolName, run_external_tool
 from ledger_rag.generation.evidence import citation_from_hit, evidence_payload
-from ledger_rag.generation.program import ProgramError, program_tool_result, run_program
+from ledger_rag.generation.program import ProgramError, execute_program, program_tool_result
 from ledger_rag.orchestration.activity import ActivityCallback, activity
 
 Retrieve = Callable[[QueryRequest, Principal], Awaitable[tuple[list[Hit], float]]]
@@ -46,12 +46,13 @@ async def execute_tool(
         and isinstance(arguments["question"], str)
         and 0 < len(arguments["question"].strip()) <= 4000
     )
-    # Program arguments are validated by run_program, which returns correctable errors.
+    # Program arguments are validated by execute_program, which returns correctable errors.
     allowed_calculator = name == "calculator" and isinstance(call.get("arguments"), dict)
+    malformed = call.get("arguments_error")
     external_name: ExternalToolName | None = next(
         (item for item in TOOL_PROVIDERS if item == name), None
     )
-    if external_name is not None and external is not None:
+    if external_name is not None and external is not None and not malformed:
         return await execute_external(
             call, external_name, external, citations, evidence_ids, on_activity
         )
@@ -60,7 +61,11 @@ async def execute_tool(
     )
     async with activity(on_activity, "tool", tool=tool):
         result: dict[str, Any]
-        if allowed_search and principal is not None:
+        if malformed and (tool or name == "search_evidence" or external_name):
+            # The adapter could not read the arguments; the model can send the call again.
+            result = {"error": f"{name} {malformed}"}
+            logger.warning("tool_arguments_malformed")
+        elif allowed_search and principal is not None:
             # Only the question changes; all filters and the original principal survive.
             search_query = query.model_copy(update={"question": arguments["question"]})
             additional, _ = await retrieve(search_query, principal)
@@ -75,7 +80,7 @@ async def execute_tool(
             result = {"evidence": added, "exhausted": not bool(added)}
         elif allowed_calculator:
             try:
-                calculation = run_program(arguments, citations)
+                run = execute_program(arguments, citations, query.question)
             except ProgramError as exc:
                 result = {"error": str(exc)}
                 logger.warning("tool_input_rejected")
@@ -85,16 +90,18 @@ async def execute_tool(
                 logger.warning("tool_input_rejected", error_class=type(exc).__name__)
             else:
                 if calculations is not None:
-                    calculations.append(calculation)
-                result = program_tool_result(calculation)
+                    calculations.append(run.calculation)
+                result = program_tool_result(run.calculation, run.unknown_scale)
         else:
             result = {"error": "Tool or arguments are not allowed"}
+            if name == "search_evidence" and principal is not None:
+                result["expected"] = {"question": "a more precise search query"}
             logger.warning("tool_call_rejected")
     return {
         "role": "tool",
         "tool_call_id": call["id"],
         "name": name,
-        "content": json.dumps(result),
+        "content": json.dumps(result, ensure_ascii=False),
     }
 
 
@@ -135,4 +142,9 @@ async def execute_external(
                 stage="tool", status="completed", label=label, tool=name, kind=kind, outcome=outcome
             )
         )
-    return {"role": "tool", "tool_call_id": call["id"], "name": name, "content": json.dumps(result)}
+    return {
+        "role": "tool",
+        "tool_call_id": call["id"],
+        "name": name,
+        "content": json.dumps(result, ensure_ascii=False),
+    }

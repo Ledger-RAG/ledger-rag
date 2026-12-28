@@ -33,5 +33,6 @@ async def test_evaluation_refuses_before_reading_corpus_or_creating_clients(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("LEDGER_EXTERNAL_DATA_ENABLED", "true")
+    monkeypatch.setenv("LEDGER_SEC_USER_AGENT", "Ledger RAG contact@example.com")
     with pytest.raises(ValueError, match="closed-corpus"):
         await evaluate(Path("does-not-exist.jsonl"), Path("does-not-exist-cases.jsonl"))

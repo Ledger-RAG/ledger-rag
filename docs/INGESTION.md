@@ -115,8 +115,8 @@ disagrees, naming both profiles in the error. A missing `chunk_profile` key mean
 The engine's `POST /v1/documents` chunks with `LEDGER_CHUNK_PROFILE`, so API writes
 match the served collection's identity. With `v3` it returns 409, because only the
 corpus pipeline has the cached summaries that v3 needs. Startup seed data refuses
-`v3` for the same reason ([api_chunks](../services/engine/src/ledger_rag/api/app.py#L77-L87),
-[seed](../services/engine/src/ledger_rag/api/app.py#L163-L171)).
+`v3` for the same reason ([api_chunks](../services/engine/src/ledger_rag/api/app.py#L83-L93),
+[seed](../services/engine/src/ledger_rag/api/app.py#L212-L220)).
 
 ```bash
 uv run --locked --group compute modal run compute/ingestion.py \
@@ -141,7 +141,7 @@ Before a metadata-only repair, retrieve the recorded ingestion reports and verif
 their dataset checksum, code revision, embedding identity and chunk profile.
 Compare live points against the deterministic v2 corpus, including chunk IDs,
 `index_text`, units/captions and sparse vectors; a collection name or point count
-alone is not lineage evidence. Preserve unrelated metadata, including write leases.
+alone is not lineage evidence. Preserve unrelated metadata.
 Only if the actual indexed corpus matches the current v2 rendering may an operator
 set `chunk_text: contextual-v2` and `chunk_profile: v2` using Qdrant's
 update-collection `metadata` field. Otherwise explicitly re-ingest a compatible
@@ -352,7 +352,7 @@ coordinator in this implementation.
   and independent tenant/ACL/`as_of` isolation checks. A missing golden set is an
   error, not a skipped gate (`gate_failed` builds are never
   promotable or rollback targets; [check_gate](../services/engine/src/ledger_rag/corpus/promotion.py#L300-L326);
-  missing golden set: [pipeline](../services/engine/src/ledger_rag/corpus/pipeline.py#L128-L129),
+  missing golden set: [pipeline](../services/engine/src/ledger_rag/corpus/pipeline.py#L134-L135),
   [cli](../services/engine/src/ledger_rag/corpus/cli.py#L78-L84)).
 
 ## Validation and sources

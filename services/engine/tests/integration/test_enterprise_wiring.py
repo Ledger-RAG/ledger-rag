@@ -321,7 +321,7 @@ def test_metrics_expose_reranker_latency_and_citation_failures(document: Documen
 
     store = RerankingRetriever(seeded_store(document), settings)
     store.client = httpx.AsyncClient(transport=httpx.MockTransport(rerank))
-    provider = FakeProvider([{"content": "Revenue was 120 with no citation marker."}])
+    provider = FakeProvider([{"content": "Revenue was 120 with no citation marker."}] * 2)
     app = create_app(settings, store, provider)
     with TestClient(app) as client:
         answer = client.post("/v1/query", json={"question": "Revenue"}, headers=AUTH)

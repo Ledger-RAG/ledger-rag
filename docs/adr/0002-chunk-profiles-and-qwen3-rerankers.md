@@ -51,7 +51,10 @@ readable without changes.
 
 **v1 is frozen.** It was verified byte-identical against the previous chunker over
 the full FinQA corpus (8,611 chunks). A golden digest test (`test_chunk_profiles.py`)
-keeps it that way.
+keeps it that way. The exception is documents produced by a parser (`metadata.parser`): in every
+profile they are never cut inside a number, table pieces repeat their header rows,
+and an index built from parsed files must be rebuilt
+([chunking](../../services/engine/src/ledger_rag/ingestion/chunking.py)).
 
 ### Deterministic document header (v2/v3)
 
@@ -356,8 +359,9 @@ Harness wiring:
   `LEDGER_EMBED_MODEL=Qwen/Qwen3-Embedding-0.6B` and the pinned revision. Pass
   `--embedding-model`, `--embedding-dimensions 1024`, `--embedding-space-id`
   and `--query-prefix`. The TEI router receives the `ledger-tei` key as its
-  `API_KEY` environment variable, never in argv, which other processes can read
-  ([_router](../../compute/inference.py#L91-L113)).
+  `API_KEY` environment variable, never in argv, which other processes can read;
+  the router's output is copied to the app log with the key redacted
+  ([_router](../../compute/inference.py#L104-L132)).
 - **Qwen3 rerankers:** `modal deploy compute/reranker.py`, then pass the class web URL
   as `--reranker-url`, with `LEDGER_RERANKER_API_KEY` set to the `ledger-tei` key.
   The default finance instruction is applied server-side.

@@ -33,6 +33,7 @@ from ledger_rag.core.models import (
     Evidence,
     Principal,
     QueryRequest,
+    StreamError,
 )
 from ledger_rag.generation.evidence import evidence_event
 from ledger_rag.generation.verification import GroundednessResult
@@ -279,6 +280,7 @@ async def external_scenario() -> tuple[Answer, list[Activity], Evidence]:
         update={
             "external_data_enabled": True,
             "fred_api_key": SecretStr("0" * 32),
+            "sec_user_agent": "Ledger RAG fixtures contact@example.com",
         }
     )
     store = MemoryRetriever()
@@ -310,7 +312,12 @@ async def external_scenario() -> tuple[Answer, list[Activity], Evidence]:
 
 def schema() -> dict[str, Any]:
     _, definitions = models_json_schema(
-        [(Answer, "serialization"), (Activity, "serialization"), (Evidence, "serialization")],
+        [
+            (Answer, "serialization"),
+            (Activity, "serialization"),
+            (Evidence, "serialization"),
+            (StreamError, "serialization"),
+        ],
         ref_template="#/$defs/{model}",
     )
     return definitions

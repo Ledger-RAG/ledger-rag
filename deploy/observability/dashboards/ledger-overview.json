@@ -945,7 +945,7 @@
     {
       "id": 18,
       "type": "timeseries",
-      "title": "Reranker latency p50 / p95 / p99 (needs ledger_reranker_seconds)",
+      "title": "Reranker latency p50 / p95 / p99",
       "description": "Reranker call latency by profile (ledger_reranker_seconds), observed for successful and failed calls.",
       "datasource": {
         "type": "prometheus",
@@ -1019,7 +1019,7 @@
     {
       "id": 19,
       "type": "timeseries",
-      "title": "Citation validation failures (needs ledger_citation_validation_failures_total)",
+      "title": "Citation validation failures",
       "description": "Citation validation failures by reason (ledger_citation_validation_failures_total).",
       "datasource": {
         "type": "prometheus",

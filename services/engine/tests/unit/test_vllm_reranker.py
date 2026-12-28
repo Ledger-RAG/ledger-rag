@@ -113,6 +113,8 @@ PRODUCTION: dict[str, Any] = {
     "provider": "openai",
     "llm_api_key": SecretStr("k"),
     "llm_model": "m",
+    "llm_base_url": "https://llm.example/v1",
+    "embedding_base_url": "https://embed.example/v1",
     "reranker_url": "https://large.example",
 }
 

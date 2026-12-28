@@ -343,8 +343,10 @@ def test_production_requires_https_speech_endpoints() -> None:
         "oidc_audience": "ledger",
         "oidc_jwks_url": "https://issuer.example/jwks",
         "retrieval_backend": "qdrant",
+        "embedding_base_url": "https://embedding.example/v1",
         "embedding_api_key": SecretStr("k"),
         "provider": "openai",
+        "llm_base_url": "https://llm.example/v1",
         "llm_api_key": SecretStr("k"),
         "llm_model": "m",
     }

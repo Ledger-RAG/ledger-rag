@@ -1,7 +1,7 @@
 import asyncio
 import hmac
-import time
-from collections import OrderedDict
+from collections.abc import Mapping
+from typing import Any
 
 import jwt
 import structlog
@@ -15,6 +15,25 @@ from ledger_rag.core.models import Principal
 logger = structlog.get_logger(__name__)
 MAX_ROLE_CLAIMS = 32
 MAX_GROUP_CLAIMS = 128
+# PyJWT does not name the claim on these; a missing claim carries its own name.
+_REJECTED_CLAIMS: dict[type[jwt.PyJWTError], str] = {
+    jwt.InvalidIssuerError: "iss",
+    jwt.InvalidAudienceError: "aud",
+    jwt.ExpiredSignatureError: "exp",
+    jwt.ImmatureSignatureError: "nbf",
+}
+
+
+def _claim(claims: Mapping[str, Any], name: str) -> Any:
+    """An exact claim name first (URL-shaped names contain dots), then a dotted path."""
+    if name in claims:
+        return claims[name]
+    node: Any = claims
+    for part in name.split("."):
+        if not isinstance(node, Mapping) or part not in node:
+            return None
+        node = node[part]
+    return node
 
 
 class Authenticator:
@@ -42,7 +61,10 @@ class Authenticator:
             ):
                 raise HTTPException(401, "Invalid credentials")
             return Principal(
-                subject="demo-user", tenant_id="demo", roles=["reader", "admin"], groups=["analyst"]
+                subject="demo-user",
+                tenant_id=self.settings.demo_tenant,
+                roles=["reader", "admin", "voice"],
+                groups=list(self.settings.demo_groups),
             )
         try:
             assert self.jwks is not None
@@ -53,12 +75,18 @@ class Authenticator:
                 algorithms=["RS256", "ES256"],
                 issuer=self.settings.oidc_issuer,
                 audience=self.settings.oidc_audience,
-                options={"require": ["exp", "iat", "sub", "iss", "aud", "tenant_id"]},
+                options={"require": ["exp", "iat", "sub", "iss", "aud"]},
                 leeway=10,
             )
         except jwt.PyJWKClientConnectionError as exc:
             raise HTTPException(503, "Identity provider unavailable") from exc
         except jwt.PyJWTError as exc:
+            # Error class and claim name only: token contents are never logged.
+            logger.warning(
+                "oidc_token_rejected",
+                error_class=type(exc).__name__,
+                claim=getattr(exc, "claim", None) or _REJECTED_CLAIMS.get(type(exc)),
+            )
             raise HTTPException(401, "Invalid credentials") from exc
         subject = claims.get("sub")
         scope = claims.get("scope", "")
@@ -66,9 +94,19 @@ class Authenticator:
             not isinstance(scope, str) or not set(self.required_scopes).issubset(scope.split())
         ):
             raise HTTPException(403, "Required MCP scope missing")
-        tenant = claims.get("tenant_id")
-        roles = claims.get("roles", [])
-        groups = claims.get("groups", [])
+        tenant = _claim(claims, self.settings.oidc_tenant_claim)
+        if tenant is None:
+            tenant = self.settings.oidc_default_tenant or None
+        if tenant is None:
+            logger.warning(
+                "oidc_token_rejected",
+                error_class="MissingTenantClaim",
+                claim=self.settings.oidc_tenant_claim,
+            )
+        roles = _claim(claims, self.settings.oidc_roles_claim)
+        groups = _claim(claims, self.settings.oidc_groups_claim)
+        roles = [] if roles is None else roles
+        groups = [] if groups is None else groups
         if (
             not isinstance(subject, str)
             or not isinstance(tenant, str)
@@ -89,29 +127,3 @@ class Authenticator:
             fields = sorted({str(error["loc"][0]) for error in exc.errors(include_input=False)})
             logger.warning("oidc_claims_rejected", reason="invalid_values", fields=fields)
             raise HTTPException(401, "Invalid identity claims") from None
-
-
-class RateLimiter:
-    """Per-process limiter; replace with a shared gateway quota before horizontal scaling."""
-
-    def __init__(self, limit: int, capacity: int = 10000) -> None:
-        self.limit = limit
-        self.capacity = capacity
-        self.windows: OrderedDict[tuple[str, str], tuple[float, int]] = OrderedDict()
-
-    def check(self, principal: Principal) -> None:
-        key = (principal.tenant_id, principal.subject)
-        now = time.monotonic()
-        start, count = self.windows.get(key, (now, 0))
-        if now - start >= 60:
-            start, count = now, 0
-        if count >= self.limit:
-            raise HTTPException(429, "Rate limit exceeded", headers={"Retry-After": "60"})
-        if key not in self.windows and len(self.windows) >= self.capacity:
-            oldest_start = next(iter(self.windows.values()))[0]
-            if now - oldest_start < 60:
-                raise HTTPException(503, "Rate limiter capacity exhausted")
-            self.windows.popitem(last=False)
-        self.windows[key] = (start, count + 1)
-        if count == 0:
-            self.windows.move_to_end(key)

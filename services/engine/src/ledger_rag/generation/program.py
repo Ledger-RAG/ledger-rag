@@ -11,6 +11,10 @@ currency, per-share, count or unitless dimension, an ISO currency, a display sca
 display hint. Units are never converted: amounts in different currencies fail closed.
 A bare ``$`` is read as USD (the corpus is SEC filings); ``C$``, ``HK$`` or ``\u00a5``
 stay ambiguous and never match an ISO currency.
+
+Table cells take the scale their caption, column or row declares (``generation.scale``). A
+cell without one keeps an unknown scale: it may be combined with other such cells, never
+with an amount whose scale is known, and its result is reported as "scale not stated".
 """
 
 import math
@@ -40,6 +44,8 @@ from ledger_rag.core.models import (
     UnitKind,
     UnitScale,
 )
+from ledger_rag.generation.program_args import locate, normalize_arguments
+from ledger_rag.generation.scale import MULTIPLIERS, Basis, RowKind, ScaleWord, annotate
 
 MAX_STEPS = 8
 MAX_ARGS = 16
@@ -102,7 +108,9 @@ _MASKS = re.compile(
     r"|\b(?<![.,])\d{1,2}(?:st|nd|rd|th)?[ \t]+" + _MONTH + r"\b(?:,?[ \t]+(?:19|20)\d{2}\b)?"
     r"|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b"
     r"|\b\d+(?:st|nd|rd|th)\b"
-    r"|\b(?:FY|CY|Q|H)\d+\b",
+    r"|\b(?:19|20)\d{2}[-\u2013/]\d{2}\b(?![-/]?\d|[,.]\d|[ \t]?%)"
+    r"|\b(?:FY|CY|Q|H)\d+(?:[-\u2013/]\d{2})?\b"
+    r"|(?<![\w,.])['\u2019]?000(?:,000)?(?:['\u2019]?s)?\b",
     re.IGNORECASE | re.MULTILINE,
 )
 _NUMBER = re.compile(
@@ -164,10 +172,24 @@ class NumberMention:
     year_like: bool
     # Raw currency token: an ISO code, "$" for a bare dollar, or an ambiguous "C$"/"\u00a5".
     currency: str | None = None
+    # Set by ``generation.scale.annotate`` for numbers in tables and under scale notes.
+    basis: Basis = "base"
+    inherited: ScaleWord | None = None
+    row_kind: RowKind | None = None
+    table_currency: str | None = None
+    cell: bool = False
+
+    @property
+    def factors(self) -> tuple[Decimal, ...]:
+        """Multipliers the number may carry; more than one only under a loose scale note."""
+        if self.inherited is None:
+            return (self.scale,)
+        inherited = MULTIPLIERS[self.inherited]
+        return (inherited,) if self.basis == "stated" else (self.scale, inherited)
 
     @property
     def absolute(self) -> Decimal:
-        return self.value * self.scale
+        return self.value * self.factors[0]
 
     @property
     def operand_value(self) -> Decimal:
@@ -265,6 +287,11 @@ def extract_numbers(
         mentions.extend(_glued_numbers(text, masked, mentions, include_years))
         mentions.sort(key=lambda mention: mention.start)
     return mentions
+
+
+def evidence_numbers(citation: Citation, *, loose: bool = False) -> list[NumberMention]:
+    """Numbers of a passage with the scale its tables, captions or title declare."""
+    return annotate(citation.quote, extract_numbers(citation.quote, loose=loose), citation.title)
 
 
 def unparsed_numbers(text: str, mentions: Sequence[NumberMention]) -> list[str]:
@@ -383,6 +410,8 @@ class _Unit:
     scale: UnitScale | None = None
     shares: bool = False
     display: UnitDisplay = "amount"
+    # False when nothing in the evidence says what a table number is counted in.
+    scale_known: bool = True
 
     @property
     def kind(self) -> _Kind:
@@ -439,22 +468,30 @@ def _nearby_currency(text: str, mention: NumberMention) -> str | None:
 def _evidence_unit(text: str, mention: NumberMention) -> _Unit:
     if mention.unit is not None and mention.unit != "currency":
         return _Unit("ratio", display="percent")  # Percent-family evidence is a fraction.
-    scale = _UNIT_SCALES.get(mention.scale_word or "")
+    if mention.row_kind == "ratio":
+        return _Unit("ratio", display="ratio")
+    known = mention.basis in {"base", "stated"}
+    scale = _UNIT_SCALES.get(mention.scale_word or (mention.inherited if known else None) or "")
     nearby = _nearby_currency(text, mention)
     currency = mention.currency
     if currency is None or (currency == "$" and nearby is not None):
         currency = nearby
-    elif currency == "$":
+    if currency is None:
+        currency = mention.table_currency
+    if currency == "$":
         currency = "USD"
     tail = text[mention.end : mention.end + 80]
-    if _PER_SHARE.match(tail):
+    if mention.row_kind == "per_share" or _PER_SHARE.match(tail):
         return _Unit("per_share", currency=currency, scale=scale)
+    if mention.row_kind in {"shares", "count"}:
+        shares = mention.row_kind == "shares"
+        return _Unit("count", scale=scale, shares=shares, scale_known=known)
     if currency is not None:
-        return _Unit("currency", currency=currency, scale=scale)
+        return _Unit("currency", currency=currency, scale=scale, scale_known=known)
     count = _COUNT.match(tail)
     if count:
         return _Unit("count", scale=scale, shares=count.group("noun").lower() == "shares")
-    return _Unit("unitless", scale=scale)
+    return _Unit("unitless", scale=scale, scale_known=known)
 
 
 def _context() -> Context:
@@ -478,62 +515,139 @@ def format_decimal(value: Decimal) -> str:
     return "0" if text in {"-0", ""} else text
 
 
-def _bind_evidence(
-    raw: Mapping[str, Any], step: int, citations: Mapping[str, Citation], atoms: "_Atoms"
-) -> _Value:
-    citation_id, quote = raw.get("citation_id"), raw.get("quote")
-    if not isinstance(citation_id, str) or citation_id not in citations:
-        raise ProgramError(f"Step #{step}: citation_id must be one of the evidence ids")
-    if not isinstance(quote, str) or not quote.strip() or len(quote) > MAX_QUOTE_CHARS:
+def _number_operand(
+    text: str,
+    mention: NumberMention,
+    kind: Literal["evidence", "constant"],
+    quote: str,
+    citation_id: str | None,
+) -> CalculationOperand:
+    stated = mention.inherited if mention.basis == "stated" else None
+    return CalculationOperand(
+        kind=kind,
+        value=format_decimal(mention.operand_value),
+        citation_id=citation_id,
+        quote=quote,
+        source_value=mention.text[:500],
+        scale=mention.scale_word or stated,
+        unit=mention.unit,
+    )
+
+
+def _quoted(raw: Any, step: int, name: str) -> str:
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > MAX_QUOTE_CHARS:
         raise ProgramError(
-            f"Step #{step}: quote must be a non-empty exact span of at most "
+            f"Step #{step}: {name} must be a non-empty exact span of at most "
             f"{MAX_QUOTE_CHARS} characters"
         )
-    text = citations[citation_id].quote
-    mentions = extract_numbers(text)
-    candidates: dict[tuple[Decimal, Decimal, str | None, _Unit], NumberMention] = {}
-    position = text.find(quote)
-    while position >= 0:
-        inside = [
-            mention
-            for mention in mentions
-            if position <= mention.core_start and mention.core_end <= position + len(quote)
-        ]
-        if len(inside) > 1:
+    return raw
+
+
+def _candidates(
+    text: str, quote: str, mentions: Sequence[NumberMention], step: int
+) -> list[tuple[NumberMention, str]]:
+    """Numbers the quote points at, with the evidence span to record for each."""
+    found: list[tuple[NumberMention, str]] = []
+    for start, end in locate(quote, text):
+        inside = [m for m in mentions if start <= m.core_start and m.core_end <= end]
+        values = [m for m in inside if not m.year_like]
+        if len(inside) > 1 and len(values) != 1:
             raise ProgramError(
                 f"Step #{step}: quote contains more than one number; quote only the value span"
             )
         if inside:
-            mention = inside[0]
-            candidates[
-                (mention.value, mention.scale, mention.unit, _evidence_unit(text, mention))
-            ] = mention
-        position = text.find(quote, position + 1)
-    if not candidates:
+            found.append(((values or inside)[0], text[start:end][:MAX_QUOTE_CHARS]))
+    if found:
+        return found
+    # The quote is nothing but a number written differently ("$391035" for "391,035").
+    written = extract_numbers(quote)
+    if len(written) != 1 or written[0].text != quote.strip():
+        return []
+    want = written[0]
+    return [
+        (mention, mention.text)
+        for mention in mentions
+        if mention.value == want.value
+        and (want.scale == 1 or mention.scale == want.scale)
+        and (want.unit in {None, "currency"} or mention.unit == want.unit)
+    ]
+
+
+def _nearest(text: str, quote: str, mentions: Sequence[NumberMention]) -> str:
+    """Quotable spans from the line that shares most words with the rejected quote."""
+    words = set(re.findall(r"[a-z]{3,}", quote.lower()))
+    best: tuple[int, list[str]] = (0, [])
+    for match in re.finditer(r"[^\n]+", text):
+        shared = len(words & set(re.findall(r"[a-z]{3,}", match.group(0).lower())))
+        if shared > best[0]:
+            spans = [
+                mention.text
+                for mention in mentions
+                if match.start() <= mention.core_start < match.end() and not mention.year_like
+            ]
+            if spans:
+                best = (shared, spans)
+    if not best[1]:
+        return ""
+    return "; the closest line has " + ", ".join(f"'{span[:40]}'" for span in best[1][:5])
+
+
+def _bind_evidence(
+    raw: Mapping[str, Any], step: int, citations: Mapping[str, Citation], atoms: "_Atoms"
+) -> _Value:
+    citation_id = raw.get("citation_id")
+    if not isinstance(citation_id, str) or citation_id not in citations:
+        raise ProgramError(f"Step #{step}: citation_id must be one of the evidence ids")
+    quote = _quoted(raw.get("quote"), step, "quote")
+    text = citations[citation_id].quote
+    mentions = atoms.numbers(citations[citation_id])
+    distinct: dict[tuple[Decimal, str | None, _Unit], tuple[NumberMention, str]] = {}
+    for mention, span in _candidates(text, quote, mentions, step):
+        key = (mention.absolute, mention.unit, _evidence_unit(text, mention))
+        distinct.setdefault(key, (mention, span))
+    known = [key for key in distinct if key[2].scale_known]
+    if len(known) == 1 and len({mention.value for mention, _ in distinct.values()}) == 1:
+        # The same figure appears elsewhere without its scale: use the occurrence that has it.
+        distinct = {known[0]: distinct[known[0]]}
+    if not distinct:
         raise ProgramError(
             f"Step #{step}: quote is not an exact span of {citation_id} containing one complete "
             "number; copy the characters exactly from the evidence text"
+            + _nearest(text, quote, mentions)
         )
-    if len(candidates) > 1:
+    if len(distinct) > 1:
         raise ProgramError(
-            f"Step #{step}: quote is ambiguous in {citation_id}; include more surrounding words"
+            f"Step #{step}: quote is ambiguous in {citation_id}; include more surrounding words, "
+            "such as the row label"
         )
-    mention = next(iter(candidates.values()))
+    (_, _, unit), (mention, span) = next(iter(distinct.items()))
     return _Value(
         value=mention.operand_value,
-        operand=CalculationOperand(
-            kind="evidence",
-            value=format_decimal(mention.operand_value),
-            citation_id=citation_id,
-            quote=quote,
-            source_value=mention.text[:500],
-            scale=mention.scale_word,
-            unit=mention.unit,
-        ),
+        operand=_number_operand(text, mention, "evidence", span, citation_id),
         citation_ids=frozenset({citation_id}),
-        unit=_evidence_unit(text, mention),
+        unit=unit,
         evidence_backed=True,
         probes=atoms.probe(mention.operand_value),
+    )
+
+
+def _bind_question(raw: Any, step: int, question: str, atoms: "_Atoms") -> _Value:
+    """A figure the user supplied ("if revenue grew 10%"): usable, but never evidence."""
+    quote = _quoted(raw, step, "question_quote")
+    found = _candidates(question, quote, annotate(question, extract_numbers(question)), step)
+    if len({mention.operand_value for mention, _ in found}) != 1:
+        raise ProgramError(
+            f"Step #{step}: question_quote must be an exact span of the question containing one "
+            "number"
+        )
+    mention, span = found[0]
+    return _Value(
+        value=mention.operand_value,
+        operand=_number_operand(question, mention, "constant", span, None),
+        citation_ids=frozenset(),
+        unit=_evidence_unit(question, mention),
+        evidence_backed=False,
+        probes=atoms.fixed(mention.operand_value),
     )
 
 
@@ -543,12 +657,15 @@ def _operand(
     results: Sequence[_Value],
     citations: Mapping[str, Citation],
     atoms: "_Atoms",
+    question: str,
 ) -> _Value:
     if not isinstance(raw, Mapping):
         raise ProgramError(f"Step #{step}: each argument must be an object")
     keys = set(raw)
     if keys == {"citation_id", "quote"}:
         return _bind_evidence(raw, step, citations, atoms)
+    if keys == {"question_quote"}:
+        return _bind_question(raw["question_quote"], step, question, atoms)
     if keys == {"ref"}:
         ref = raw["ref"]
         if not isinstance(ref, str) or not re.fullmatch(r"#\d{1,2}", ref):
@@ -589,12 +706,40 @@ def _operand(
             probes=(float(value),) * PROBES,
         )
     raise ProgramError(
-        f"Step #{step}: argument must be exactly one of {{citation_id, quote}}, {{ref}} or "
-        "{constant}"
+        f"Step #{step}: argument must be exactly one of {{citation_id, quote}}, {{ref}}, "
+        "{constant} or {question_quote}"
     )
 
 
 _SCALING_OPS = frozenset({"add", "subtract", "multiply", "divide", "exp"})
+
+
+# Unit conversions: they rescale an amount but say nothing the evidence did not already say.
+CONVERSIONS = frozenset({Decimal(1000), Decimal(1000000)})
+
+
+def _definite(unit: _Unit) -> bool:
+    """An amount whose scale the evidence settles, unlike a bare table cell or number."""
+    return unit.scale_known and (unit.scale is not None or unit.dim == "currency")
+
+
+def _check_scales(op: str, operands: Sequence["_Value"], step: int) -> None:
+    amounts = [o for o in operands if o.unit.dim in {"currency", "count", "unitless"}]
+    unknown = [o for o in amounts if not o.unit.scale_known]
+    definite = [o for o in amounts if _definite(o.unit)]
+    if unknown and definite:
+        raise ProgramError(
+            f"Step #{step}: {op} mixes {_describe(definite[0])}, whose scale is stated, with "
+            f"{_describe(unknown[0])}, whose scale (thousands, millions, ...) the evidence does "
+            "not state; use figures from the same table, or evidence that states both scales"
+        )
+
+
+def _describe(value: "_Value") -> str:
+    if value.operand.kind == "step":
+        return f"#{value.operand.step}"
+    where = f" ({value.operand.citation_id})" if value.operand.citation_id else ""
+    return f"'{(value.operand.source_value or '')[:40]}'{where}"
 
 
 def _mix_error(op: str, step: int) -> ProgramError:
@@ -637,6 +782,7 @@ def _combine(units: Sequence[_Unit], op: str, step: int) -> _Unit:
     if not dims <= {"currency", "per_share", "count", "unitless"}:
         raise _mix_error(op, step)
     currency = _currency(units, op, step)
+    known = all(unit.scale_known for unit in units)
     if "count" in dims and dims & _MONEY:
         raise ProgramError(
             f"Step #{step}: {op} cannot mix counts such as shares with currency amounts"
@@ -648,11 +794,11 @@ def _combine(units: Sequence[_Unit], op: str, step: int) -> _Unit:
             )
         return _Unit("per_share", currency=currency)
     if "currency" in dims:
-        return _Unit("currency", currency=currency, scale=_finest_scale(units))
+        return _Unit("currency", currency, _finest_scale(units), scale_known=known)
     if "count" in dims:
         shares = all(unit.shares for unit in units if unit.dim == "count")
-        return _Unit("count", scale=_finest_scale(units), shares=shares)
-    return _Unit("unitless", scale=_finest_scale(units))
+        return _Unit("count", None, _finest_scale(units), shares, scale_known=known)
+    return _Unit("unitless", scale=_finest_scale(units), scale_known=known)
 
 
 def _power(base: _Unit, exponent: _Unit | None, step: int) -> _Unit:
@@ -665,7 +811,7 @@ def _power(base: _Unit, exponent: _Unit | None, step: int) -> _Unit:
         return _Unit("ratio", display="ratio")
     if base.dim == "percent":
         return _PERCENT
-    return _Unit("unitless")
+    return _Unit("unitless", scale_known=base.scale_known)
 
 
 def _product(left: _Unit, right: _Unit, step: int) -> _Unit:
@@ -678,16 +824,17 @@ def _product(left: _Unit, right: _Unit, step: int) -> _Unit:
         return right
     if left.dim in _MONEY and right.dim in _MONEY:
         raise ProgramError(f"Step #{step}: multiply cannot multiply two currency amounts")
+    known = left.scale_known and right.scale_known
     money, other = (left, right) if left.dim in _MONEY else (right, left)
     if money.dim in _MONEY:
         if money.dim == "per_share" and other.dim == "count" and not other.shares:
             raise ProgramError(f"Step #{step}: multiply needs a share count for a per-share amount")
         kind = "currency" if other.dim == "count" and other.shares else money.dim
-        return _Unit(kind, currency=money.currency, scale=_single_scale(money, other))
+        return _Unit(kind, money.currency, _single_scale(money, other), scale_known=known)
     if {left.dim, right.dim} == {"count", "unitless"}:
         count = left if left.dim == "count" else right
-        return _Unit("count", scale=_single_scale(left, right), shares=count.shares)
-    return _Unit("unitless", scale=_single_scale(left, right))
+        return _Unit("count", None, _single_scale(left, right), count.shares, scale_known=known)
+    return _Unit("unitless", scale=_single_scale(left, right), scale_known=known)
 
 
 def _quotient(left: _Unit, right: _Unit, step: int) -> _Unit:
@@ -696,10 +843,12 @@ def _quotient(left: _Unit, right: _Unit, step: int) -> _Unit:
     if left.dim == "ratio":
         raise _mix_error("divide", step)
     currency = _currency([left, right], "divide", step)
+    known = left.scale_known and right.scale_known
     if left.dim == "currency" and right.dim == "count":
-        return _Unit("per_share" if right.shares else "currency", currency=currency)
+        kind: _Dim = "per_share" if right.shares else "currency"
+        return _Unit(kind, currency, scale_known=known)
     if left.dim == "currency" and right.dim == "per_share":
-        return _Unit("count", shares=True)
+        return _Unit("count", shares=True, scale_known=known)
     return _Unit("ratio", display="ratio")
 
 
@@ -722,6 +871,8 @@ def _result_unit(op: str, operands: Sequence[_Value], step: int) -> _Unit:
             "of add, subtract, multiply, divide or exp"
         )
     units = [operand.unit for operand in bound]
+    if op not in {"multiply", "exp"}:
+        _check_scales(op, bound, step)
     if op == "greater":
         _combine(units, op, step)
         return _BOOLEAN
@@ -739,6 +890,17 @@ def _result_unit(op: str, operands: Sequence[_Value], step: int) -> _Unit:
                     "percentage or ratio (for example 1 + growth rate)"
                 )
             return _Unit("ratio", display="ratio")
+        if constant in CONVERSIONS and op in {"multiply", "divide"}:
+            if not other.scale_known:
+                raise ProgramError(
+                    f"Step #{step}: the evidence does not state the scale of this amount, so it "
+                    "cannot be converted; report it as written and say the scale is not stated"
+                )
+            if other.scale is not None:
+                raise ProgramError(
+                    f"Step #{step}: amounts already include their scale (thousands, millions); "
+                    "never convert them with 1000 or 1000000"
+                )
         if op == "multiply" and constant == 100 and other.dim == "ratio":
             return _PERCENT
         if op == "divide" and constant == 100 and other.dim == "percent":
@@ -765,12 +927,32 @@ class _Atoms:
     def __init__(self) -> None:
         self._random = random.SystemRandom()
         self._values: dict[Decimal, Probes] = {}
+        self._fixed: dict[Decimal, Probes] = {}
+        self._numbers: dict[str, list[NumberMention]] = {}
+
+    def numbers(self, citation: Citation) -> list[NumberMention]:
+        """The passage's numbers, read once per program."""
+        if citation.id not in self._numbers:
+            self._numbers[citation.id] = evidence_numbers(citation)
+        return self._numbers[citation.id]
 
     def probe(self, value: Decimal) -> Probes:
         key = value.normalize()
         if key not in self._values:
             self._values[key] = tuple(self._random.uniform(0.5, 4.0) for _ in range(PROBES))
         return self._values[key]
+
+    def fixed(self, value: Decimal) -> Probes:
+        """The same stand-in at every probe point, for a figure that is not evidence.
+
+        It has the size of the evidence stand-ins: next to a real "$5 billion" they would
+        vanish in the tolerance, and a step that does use evidence would look constant.
+        """
+        key = value.normalize()
+        if key not in self._fixed:
+            stand_in = self._random.uniform(0.5, 4.0) if value else 0.0
+            self._fixed[key] = (stand_in,) * PROBES
+        return self._fixed[key]
 
 
 def _probe_step(op: str, operands: Sequence[_Value], values: Sequence[Decimal]) -> Probes:
@@ -858,8 +1040,22 @@ def _apply(op: str, values: list[Decimal], step: int) -> Decimal:
     raise ProgramError(f"Step #{step}: unsupported op; use one of {', '.join(OPS)}")
 
 
-def run_program(arguments: Any, citations: Sequence[Citation]) -> Calculation:
+@dataclass(frozen=True)
+class ProgramRun:
+    calculation: Calculation
+    # Steps whose scale the evidence does not state; the model must say so.
+    unknown_scale: frozenset[int]
+
+
+def run_program(arguments: Any, citations: Sequence[Citation], question: str = "") -> Calculation:
     """Validate and execute a program; raises ProgramError with a model-correctable message."""
+    return execute_program(arguments, citations, question).calculation
+
+
+def execute_program(
+    arguments: Any, citations: Sequence[Citation], question: str = ""
+) -> ProgramRun:
+    arguments = normalize_arguments(arguments)
     if not isinstance(arguments, Mapping) or set(arguments) != {"steps"}:
         raise ProgramError(
             "calculator expects {'steps': [...]}; free-form expressions are not accepted. "
@@ -892,7 +1088,7 @@ def run_program(arguments: Any, citations: Sequence[Citation]) -> Calculation:
             if not isinstance(args, list) or not 1 <= len(args) <= MAX_ARGS:
                 raise ProgramError(f"Step #{index}: args must be a list of 1 to {MAX_ARGS} items")
             try:
-                operands = [_operand(arg, index, results, by_id, atoms) for arg in args]
+                operands = [_operand(arg, index, results, by_id, atoms, question) for arg in args]
             except ProgramError:
                 raise
             except (TypeError, ValueError, ArithmeticError, KeyError, IndexError):
@@ -939,12 +1135,14 @@ def run_program(arguments: Any, citations: Sequence[Citation]) -> Calculation:
             )
     if not results[-1].citation_ids:
         raise ProgramError("program must use at least one evidence-bound argument")
-    return Calculation(
+    calculation = Calculation(
         steps=trace,
         result=trace[-1].result,
         citation_ids=sorted(results[-1].citation_ids, key=lambda value: int(value[1:])),
         unit=trace[-1].unit,
     )
+    unknown = frozenset(i for i, result in enumerate(results) if not result.unit.scale_known)
+    return ProgramRun(calculation, unknown)
 
 
 def _public_kind(kind: _Kind) -> CalculationKind:
@@ -977,9 +1175,65 @@ def _public_unit(unit: _Unit) -> CalculationUnit:
     )
 
 
-def program_tool_result(calculation: Calculation) -> dict[str, Any]:
+def _grouped(value: Decimal) -> str:
+    """Digits as an answer would show them: grouped, two decimals unless exact or tiny."""
+    exact = Decimal(format_decimal(value))
+    if exact == exact.to_integral_value():
+        return f"{exact:,.0f}"
+    places = 2 if abs(exact) >= Decimal("0.1") else 4
+    return f"{exact:,.{places}f}"
+
+
+def assumed_steps(calculation: Calculation) -> frozenset[int]:
+    """Steps that use a number of the question, directly or through an earlier step."""
+    found: set[int] = set()
+    for step in calculation.steps:
+        if any(
+            (operand.kind == "constant" and operand.quote is not None) or operand.step in found
+            for operand in step.operands
+        ):
+            found.add(step.index)
+    return frozenset(found)
+
+
+def state_as(step: CalculationStep, unknown_scale: bool) -> str | None:
+    """How to write a step result in the answer; None for yes/no flags."""
+    if step.unit is None or step.kind == "boolean":
+        return None
+    value, unit = Decimal(step.result), step.unit
+    if unit.kind == "percent":
+        return f"{_grouped(value)}%"
+    if unit.kind == "ratio":
+        return f"{_grouped(value * 100)}%" if unit.display == "percent" else _grouped(value)
+    prefix = f"{unit.currency} " if unit.currency else ""
+    if unit.scale is not None:
+        return f"{prefix}{_grouped(value / _SCALES[unit.scale])} {unit.scale}"
+    suffix = " per share" if unit.kind == "per_share" else ""
+    if unknown_scale:
+        suffix += " (scale not stated in the evidence)"
+    return f"{prefix}{_grouped(value)}{suffix}"
+
+
+def program_tool_result(
+    calculation: Calculation, unknown_scale: frozenset[int] = frozenset()
+) -> dict[str, Any]:
+    notes = [
+        "Write results as state_as shows them. Amounts under result are in base units and "
+        "percentages are fractions unless the unit says percent. Cite the evidence ids used."
+    ]
+    if unknown_scale:
+        notes.append(
+            "The evidence does not say whether some amounts are in thousands or millions: "
+            "never add a scale word to them, and say that the scale is not stated."
+        )
+    if assumed_steps(calculation):
+        notes.append(
+            "This uses a number of the question, which is not evidence: state it as an "
+            "assumption, for example 'If ... , it would be ...'."
+        )
     return {
         "result": calculation.result,
+        "state_as": state_as(calculation.steps[-1], calculation.steps[-1].index in unknown_scale),
         "citation_ids": calculation.citation_ids,
         "steps": [
             {
@@ -987,14 +1241,11 @@ def program_tool_result(calculation: Calculation) -> dict[str, Any]:
                 "op": step.op,
                 "inputs": [operand.value for operand in step.operands],
                 "result": step.result,
+                "state_as": state_as(step, step.index in unknown_scale),
                 "kind": step.kind,
                 "unit": step.unit.model_dump(exclude_none=True) if step.unit else None,
             }
             for step in calculation.steps
         ],
-        "note": (
-            "Amounts are in base units (scale words applied); percentages are fractions. "
-            "Units are derived from the evidence; state the currency they show. "
-            "Cite the evidence ids used by the program."
-        ),
+        "note": " ".join(notes),
     }

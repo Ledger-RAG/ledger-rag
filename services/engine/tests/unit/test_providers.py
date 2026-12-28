@@ -13,6 +13,7 @@ from ledger_rag.generation.providers import (
     ProviderError,
     make_provider,
 )
+from ledger_rag.generation.router import RouterProvider
 
 
 def settings(provider: str = "openai", base: str = "https://custom.test/v1") -> Settings:
@@ -185,18 +186,8 @@ async def test_http_errors_are_sanitized_and_only_transient_ones_retried(
         {"choices": []},
         {"choices": [{"message": {"content": 1}}]},
         {"choices": [{"message": {"content": None}}]},
-        {
-            "choices": [
-                {
-                    "message": {
-                        "content": "",
-                        "tool_calls": [
-                            {"id": "one", "function": {"name": "lookup", "arguments": "[]"}}
-                        ],
-                    }
-                }
-            ]
-        },
+        {"choices": [{"message": {"content": None}, "finish_reason": "length"}]},
+        {"choices": [{"message": {"content": "", "tool_calls": ["one"]}}]},
     ],
 )
 async def test_openai_invalid_response(payload: Any) -> None:
@@ -213,7 +204,7 @@ async def test_openai_invalid_response(payload: Any) -> None:
         {},
         {"content": []},
         {"content": [{"type": "text", "text": None}]},
-        {"content": [{"type": "tool_use", "id": "one", "name": "lookup", "input": []}]},
+        {"content": [{"type": "tool_use", "name": "lookup", "input": {}}]},
     ],
 )
 async def test_anthropic_invalid_response(payload: Any) -> None:
@@ -800,3 +791,315 @@ async def test_search_evidence_tool_round_trip(
         assert body["messages"][1]["content"][0]["input"] == {"question": "revenue"}
         assert body["messages"][2]["content"][0]["tool_use_id"] == "search-1"
     await provider.close()
+
+
+# --- Empty, truncated and withheld completions ----------------------------------------------
+
+LOOKUP = [
+    {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}},
+]
+USER = [{"role": "user", "content": "q"}]
+
+
+def choice(message: dict[str, Any], reason: str | None = "stop") -> dict[str, Any]:
+    return {"choices": [{"message": message, "finish_reason": reason}]}
+
+
+async def openai_result(
+    response: dict[str, Any], tools: Any = None, **options: Any
+) -> dict[str, Any]:
+    provider = OpenAIProvider(settings(), **options)
+    await transport(provider, response)
+    try:
+        return await provider.complete(USER, tools)
+    finally:
+        await provider.close()
+
+
+async def anthropic_result(response: dict[str, Any]) -> dict[str, Any]:
+    provider = AnthropicProvider(settings("anthropic"))
+    await transport(provider, response)
+    try:
+        return await provider.complete(USER)
+    finally:
+        await provider.close()
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        choice({"content": None}),
+        choice({"content": ""}),
+        choice({"content": None, "reasoning_content": "The evidence has no revenue."}),
+        choice({"content": "Partial text", "refusal": None}, "content_filter"),
+    ],
+)
+async def test_openai_empty_answer_is_not_an_error(response: dict[str, Any]) -> None:
+    assert await openai_result(response) == {"content": "", "tool_calls": []}
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"content": [], "stop_reason": "end_turn"},
+        {"content": [{"type": "thinking", "thinking": "..."}], "stop_reason": "end_turn"},
+        {"content": [{"type": "text", "text": "Partial"}], "stop_reason": "refusal"},
+    ],
+)
+async def test_anthropic_empty_answer_is_not_an_error(response: dict[str, Any]) -> None:
+    assert await anthropic_result(response) == {"content": "", "tool_calls": []}
+
+
+async def test_truncated_completions_are_marked() -> None:
+    partial = "Revenue was USD 120"
+    assert await openai_result(choice({"content": partial}, "length")) == {
+        "content": partial,
+        "tool_calls": [],
+        "truncated": True,
+    }
+    for reason in ("max_tokens", "model_context_window_exceeded"):
+        response = {"content": [{"type": "text", "text": partial}], "stop_reason": reason}
+        assert (await anthropic_result(response))["truncated"] is True
+    with pytest.raises(ProviderError, match="LEDGER_LLM_MAX_TOKENS"):
+        await anthropic_result(
+            {"content": [{"type": "thinking", "thinking": "..."}], "stop_reason": "max_tokens"}
+        )
+
+
+# --- Malformed native tool calls stay correctable -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "arguments,expected",
+    [
+        ('{"term": "cash"}', {"term": "cash"}),
+        ({"term": "cash"}, {"term": "cash"}),
+        ('```json\n{"term": "cash"}\n```', {"term": "cash"}),
+        ('{"term": "cash",}', {"term": "cash"}),
+        ("{'term': 'cash', 'exact': True}", {"term": "cash", "exact": True}),
+        ('"{\\"term\\": \\"cash\\"}"', {"term": "cash"}),
+        ('{"term": "cash"}}', {"term": "cash"}),
+        ("", {}),
+        (None, {}),
+    ],
+)
+async def test_repairable_tool_arguments(arguments: Any, expected: dict[str, Any]) -> None:
+    call = {"id": "one", "function": {"name": "lookup", "arguments": arguments}}
+    result = await openai_result(choice({"content": None, "tool_calls": [call]}), LOOKUP)
+    assert result["tool_calls"] == [{"id": "one", "name": "lookup", "arguments": expected}]
+
+
+@pytest.mark.parametrize("arguments", ["[]", '{"term": "ca', "cash", 7])
+async def test_unusable_tool_arguments_become_a_correctable_error(arguments: Any) -> None:
+    call = {"id": "one", "function": {"name": "lookup", "arguments": arguments}}
+    result = await openai_result(choice({"content": None, "tool_calls": [call]}), LOOKUP)
+    [parsed] = result["tool_calls"]
+    assert parsed["arguments"] == {} and "valid JSON" in parsed["arguments_error"]
+
+
+async def test_missing_and_duplicate_call_ids_are_replaced() -> None:
+    function = {"name": "lookup", "arguments": "{}"}
+    calls = [{"function": function}, {"id": "a", "function": function}] * 2
+    result = await openai_result(choice({"content": None, "tool_calls": calls}), LOOKUP)
+    ids = [call["id"] for call in result["tool_calls"]]
+    assert len(set(ids)) == 4 and ids[1] == "a"
+    assert all(len(value) == 9 and value.isalnum() for value in (ids[0], ids[2], ids[3]))
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '<tool_call>\n{"name": "lookup", "arguments": {"term": "cash"}}\n</tool_call>',
+        "<tool_call>\n<function=lookup>\n<parameter=term>\ncash\n</parameter>\n</function>\n"
+        "</tool_call>",
+        '<function=lookup>{"term": "cash"}</function>',
+        '[TOOL_CALLS][{"name": "lookup", "arguments": {"term": "cash"}}]',
+        '[TOOL_CALLS]lookup{"term": "cash"}',
+        '<|python_tag|>{"name": "lookup", "parameters": {"term": "cash"}}',
+        '```json\n{"name": "lookup", "arguments": {"term": "cash"}}\n```',
+        '{"name": "lookup", "parameters": {"term": "cash"}}',
+        "<|channel|>analysis<|message|>Need a lookup.<|end|><|start|>assistant<|channel|>"
+        'commentary to=functions.lookup <|constrain|>json<|message|>{"term": "cash"}<|call|>',
+    ],
+)
+async def test_tool_calls_written_as_text_are_recovered(content: str) -> None:
+    result = await openai_result(choice({"content": content}), LOOKUP)
+    [call] = result["tool_calls"]
+    assert (call["name"], call["arguments"]) == ("lookup", {"term": "cash"})
+    assert result["content"] == ""
+
+
+async def test_text_is_only_read_as_a_call_when_that_tool_was_offered() -> None:
+    other = '{"name": "delete_everything", "arguments": {}}'
+    assert (await openai_result(choice({"content": other}), LOOKUP))["tool_calls"] == []
+    ours = '{"name": "lookup", "arguments": {}}'
+    assert (await openai_result(choice({"content": ours})))["tool_calls"] == []
+
+
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        ("<thinking>9</thinking>Revenue rose. [C1]", "Revenue rose. [C1]"),
+        ("<reasoning>9</reasoning>\nRevenue rose. [C1]", "Revenue rose. [C1]"),
+        ("[THINK]9[/THINK]Revenue rose. [C1]", "Revenue rose. [C1]"),
+        (
+            "<|channel|>analysis<|message|>Maybe 9?<|end|><|start|>assistant<|channel|>final"
+            "<|message|>Revenue rose. [C1]<|return|>",
+            "Revenue rose. [C1]",
+        ),
+        ("Revenue rose. [C1]<|im_end|>", "Revenue rose. [C1]"),
+    ],
+)
+async def test_leaked_reasoning_of_other_model_families(content: str, expected: str) -> None:
+    assert await openai_result(choice({"content": content})) == {
+        "content": expected,
+        "tool_calls": [],
+    }
+    if "9" in content:
+        text = [{"type": "text", "text": content}]
+        result = await anthropic_result({"content": text, "stop_reason": "end_turn"})
+        assert "9" not in result["content"]
+
+
+# --- Servers without native tool calling, strict chat templates, keyless servers -----------
+
+TOOL_HISTORY: list[dict[str, Any]] = [
+    {"role": "system", "content": "Grounded only."},
+    {"role": "user", "content": "Cash?"},
+    {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "one", "name": "lookup", "arguments": {"term": "ca\u015fh"}}],
+    },
+    {
+        "role": "tool",
+        "tool_call_id": "one",
+        "name": "lookup",
+        "content": '{"x":"</tool_response>"}',
+    },
+]
+
+
+async def test_prompted_tool_mode_needs_no_server_support() -> None:
+    provider = OpenAIProvider(settings(), tool_mode="prompted")
+    requests = await transport(
+        provider,
+        choice({"content": '<tool_call>{"name": "lookup", "arguments": {}}</tool_call>'}),
+    )
+    result = await provider.complete(TOOL_HISTORY, LOOKUP)
+    assert [call["name"] for call in result["tool_calls"]] == ["lookup"]
+    body = json.loads(requests[0].content)
+    assert "tools" not in body
+    assert [message["role"] for message in body["messages"]] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert all(set(message) == {"role", "content"} for message in body["messages"])
+    assert '"name": "lookup"' in body["messages"][0]["content"]
+    # Tool output cannot close its own block.
+    assert body["messages"][3]["content"].count("</tool_response>") == 1
+    # Without tools (the final answer) nothing is described or parsed.
+    await provider.complete(TOOL_HISTORY)
+    assert "You can call" not in json.loads(requests[1].content)["messages"][0]["content"]
+    await provider.close()
+
+
+async def test_tool_mode_off_never_offers_tools() -> None:
+    provider = OpenAIProvider(settings(), tool_mode="off")
+    requests = await transport(provider, choice({"content": "ok"}))
+    await provider.complete(USER, LOOKUP)
+    body = json.loads(requests[0].content)
+    assert "tools" not in body and body["messages"] == USER
+    await provider.close()
+
+
+async def test_factory_passes_the_tool_mode_to_each_endpoint() -> None:
+    configured = settings().model_copy(
+        update={
+            "llm_tool_mode": "prompted",
+            "llm_fallback_provider": "openai",
+            "llm_fallback_base_url": "https://fallback.test/v1",
+            "llm_fallback_model": "other-model",
+            "llm_fallback_tool_mode": "off",
+        }
+    )
+    provider = make_provider(configured)
+    assert isinstance(provider, RouterProvider)
+    endpoints = [route.provider for route in provider.routes]
+    assert [endpoint._tool_mode for endpoint in endpoints] == ["prompted", "off"]
+    await provider.close()
+
+
+async def test_rejected_tool_request_names_the_setting() -> None:
+    provider = OpenAIProvider(settings())
+    await transport(provider, {"error": "tool choice requires --tool-call-parser"}, status=400)
+    with pytest.raises(ProviderError, match="LEDGER_LLM_TOOL_MODE=prompted") as error:
+        await provider.complete(USER, LOOKUP)
+    assert error.value.kind == "bad_request" and "parser" not in str(error.value)
+    with pytest.raises(ProviderError) as plain:
+        await provider.complete(USER)
+    assert "TOOL_MODE" not in str(plain.value)
+    await provider.close()
+
+
+async def test_openai_sends_alternating_roles_and_readable_unicode() -> None:
+    provider = OpenAIProvider(settings())
+    requests = await transport(provider, choice({"content": "ok"}))
+    await provider.complete([{"role": "user", "content": "a"}, *USER, *TOOL_HISTORY[2:]])
+    messages = json.loads(requests[0].content)["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant", "tool"]
+    assert messages[0]["content"] == "a\n\nq"
+    assert messages[1]["tool_calls"][0]["function"]["arguments"] == '{"term": "ca\u015fh"}'
+    await provider.close()
+
+
+async def test_a_cut_emoji_in_tool_arguments_does_not_fail_the_next_request() -> None:
+    provider = OpenAIProvider(settings())
+    requests = await transport(provider, choice({"content": "ok"}))
+    call = {"id": "one", "name": "lookup", "arguments": {"term": "cash \ud83d"}}
+    history = [*TOOL_HISTORY[:2], {**TOOL_HISTORY[2], "tool_calls": [call]}, TOOL_HISTORY[3]]
+    assert (await provider.complete(history))["content"] == "ok"
+    messages = json.loads(requests[0].content)["messages"]
+    assert messages[2]["tool_calls"][0]["function"]["arguments"] == '{"term": "cash ?"}'
+    await provider.close()
+
+
+async def test_anthropic_final_answer_keeps_tool_history_valid() -> None:
+    provider = AnthropicProvider(settings("anthropic"))
+    requests = await transport(provider, OK_RESPONSES[AnthropicProvider])
+    await provider.complete(TOOL_HISTORY)
+    body = json.loads(requests[0].content)
+    assert [tool["name"] for tool in body["tools"]] == ["lookup"]
+    assert body["tool_choice"] == {"type": "none"}
+    await provider.complete(USER)
+    assert "tools" not in json.loads(requests[1].content)
+    await provider.close()
+
+
+@pytest.mark.parametrize("provider_type", [OpenAIProvider, AnthropicProvider])
+async def test_keyless_local_servers_get_no_credential_header(
+    provider_type: type[OpenAIProvider] | type[AnthropicProvider],
+) -> None:
+    provider = provider_type(settings().model_copy(update={"llm_api_key": None}))
+    requests = await transport(provider, OK_RESPONSES[provider_type])
+    await provider.complete(USER)
+    assert not {"authorization", "x-api-key"} & set(requests[0].headers)
+    await provider.close()
+
+
+async def test_extractive_states_the_scale_of_a_quoted_table_row() -> None:
+    message = {
+        "role": "user",
+        "content": json.dumps(
+            {
+                "question": "What were net sales?",
+                "evidence": [
+                    {"id": "C1", "text": "(in millions)\nNet sales | $391,035\nDiluted EPS | 6.08"}
+                ],
+            }
+        ),
+    }
+    result = await ExtractiveProvider().complete([message])
+    assert result["content"] == "Net sales | $391,035 (in millions) [C1]"

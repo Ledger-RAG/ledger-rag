@@ -83,6 +83,22 @@ describe("SSE contract", () => {
     });
   });
 
+  it("says why a stream failed from its closed code", async () => {
+    mockStream(
+      sse("error", {
+        code: "rate_limited",
+        detail: "PRIVATE",
+        request_id: "req-9",
+        retry_after: 5,
+      }),
+    );
+    await expect(streamAnswer(options())).rejects.toMatchObject({
+      message:
+        "The language model is rate limited. Wait before trying again. Partial evidence is not a final answer.",
+      requestId: "req-9",
+    });
+  });
+
   it("does not accept an answer followed by an error", async () => {
     mockStream(
       sse("answer", answer) +

@@ -65,20 +65,50 @@ def _compact(row: list[str]) -> list[str]:
     return [label, *[c for c in cells if c]]
 
 
+def _spanned(row: list[str]) -> bool:
+    """A label repeated over neighbouring value columns, i.e. a spanning header."""
+    return any(a and a == b for a, b in zip(row[1:], row[2:], strict=False))
+
+
+def _extends_header(rows: list[list[str]], index: int, used: list[int], marked: bool) -> bool:
+    """Whether ``rows[index]`` is a further header row below ``rows[index - 1]``.
+
+    A header row holds no value and completes an incomplete one above it. When the source
+    marks its header rows (``marked``), only the unmarked sub-header under a spanning
+    label is added: DOCX and XLSX flag the first header row only.
+    """
+    above, row = rows[index - 1], rows[index]
+    if any(is_value(c) for c in (*above, *row)):
+        return False
+    if marked:
+        return _spanned(above) and not row[0]
+    incomplete = _spanned(above) or any(not above[i] for i in used if i)
+    return incomplete or (not row[0] and not above[0])
+
+
 def _aligned(rows: list[list[str]], header_rows: int) -> list[list[str]]:
     width = max(len(r) for r in rows)
     padded = _pad(rows, width)
     header = _join_header(padded[:header_rows], width)
-    combined = [header, *padded[header_rows:]]
-    # Spacer and spanning-header columns carry no values; the label column always stays.
-    keep = [0, *[i for i in range(1, width) if any(r[i] for r in combined[1:])]]
-    return [[r[i] for i in keep] for r in combined]
+    body = padded[header_rows:]
+    valued = [i for i in range(width) if i == 0 or any(r[i] for r in body)]
+    covered = {r[i] for r in padded[:header_rows] for i in valued}
+    # Spacer and spanning-header columns are dropped; header text found nowhere else stays.
+    keep = [
+        i
+        for i in range(width)
+        if i in valued or any(r[i] and r[i] not in covered for r in padded[:header_rows])
+    ]
+    return [[r[i] for i in keep] for r in [header, *body]]
 
 
 def _compacted(rows: list[list[str]], header_rows: int) -> list[list[str]] | None:
     """Spacer-free layout when every data row has the same number of cells as the header."""
     compact = [_compact(r) for r in rows]
     width = max(len(r) for r in compact[:header_rows])
+    # A shorter header row would shift its labels left onto other columns.
+    if any(1 < len(r) < width for r in compact[:header_rows]):
+        return None
     body = [r for r in compact[header_rows:] if len(r) > 1]
     if not body or any(len(r) != width for r in body):
         return None
@@ -93,21 +123,21 @@ def normalize_table(
     """Rectangular ``Table`` from raw cells, or ``None`` when the grid has no content.
 
     ``header_rows`` is the number of leading header rows when the source marks them
-    (``<thead>``/``<th>``); otherwise leading rows without a single numeric value are
-    the header (at least one). Multi-row headers are joined per column.
+    (``<thead>``/``<th>``); otherwise the first row, plus up to two rows that complete it.
+    Multi-row headers are joined per column.
     """
     rows = [merge_symbols(r) for r in grid]
     rows = [r for r in rows if any(r)]
     if not rows:
         return None
-    if header_rows is None:
-        header_rows = 0
-        for row in rows:
-            if header_rows < len(rows) - 1 and not any(is_value(c) for c in row):
-                header_rows += 1
-            else:
-                break
-    header_rows = min(max(header_rows, 1), len(rows))
+    width = max(len(r) for r in rows)
+    padded = _pad(rows, width)
+    used = [i for i in range(width) if any(r[i] for r in padded)]
+    marked = header_rows is not None
+    limit = len(rows) - 1 if marked else min(3, len(rows) - 1)
+    header_rows = min(max(header_rows or 1, 1), len(rows))
+    while header_rows < limit and _extends_header(padded, header_rows, used, marked):
+        header_rows += 1
     combined = _compacted(rows, header_rows) or _aligned(rows, header_rows)
     header, body = combined[0], [r for r in combined[1:] if any(r)]
     return Table(header=tuple(header), rows=tuple(tuple(r) for r in body), caption=caption)

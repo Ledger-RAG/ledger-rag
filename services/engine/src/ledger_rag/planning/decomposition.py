@@ -42,7 +42,7 @@ async def llm_subqueries(
 ) -> list[str]:
     messages = [
         {"role": "system", "content": DECOMPOSE_SYSTEM},
-        {"role": "user", "content": json.dumps({"question": question[:1000]})},
+        {"role": "user", "content": json.dumps({"question": question[:1000]}, ensure_ascii=False)},
     ]
     async with asyncio.timeout(deadline_seconds):
         response = await provider.complete(messages, tools=None)

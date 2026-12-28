@@ -41,23 +41,32 @@ def _table(item: Any, document: Any, caption: str | None) -> Table | None:
         return None
     rows, columns = int(item.data.num_rows), int(item.data.num_cols)
     grid = [[""] * columns for _ in range(rows)]
-    header_rows = 0
+    # Docling may flag only the lower header row, leaving a spanning label above it unflagged.
+    header_rows = max(
+        (int(c.end_row_offset_idx) for c in cells if getattr(c, "column_header", False)),
+        default=0,
+    )
     for cell in cells:
         text = clean(str(cell.text))
-        if getattr(cell, "column_header", False):
-            header_rows = max(header_rows, int(cell.end_row_offset_idx))
+        is_header = int(cell.start_row_offset_idx) < max(header_rows, 1)
         first_row = max(0, int(cell.start_row_offset_idx))
         first_col = max(0, int(cell.start_col_offset_idx))
         for r in range(first_row, min(int(cell.end_row_offset_idx), rows)):
             for c in range(first_col, min(int(cell.end_col_offset_idx), columns)):
-                # A spanning cell fills its first slot; repeats would duplicate its value.
-                if r == first_row and c == first_col:
+                # A spanning header labels every column it covers. A spanning data cell
+                # fills its first slot only; repeats would duplicate its value.
+                if r == first_row and (c == first_col or is_header):
                     grid[r][c] = text
     return normalize_table(grid, header_rows=header_rows or None, caption=caption)
 
 
-def convert(converter: Any, data: bytes, fmt: str) -> list[RawBlock]:
-    """Run a Docling converter over ``data`` and map its items to ``RawBlock`` s."""
+def convert(
+    converter: Any, data: bytes, fmt: str, warnings: list[str] | None = None
+) -> list[RawBlock]:
+    """Run a Docling converter over ``data`` and map its items to ``RawBlock`` s.
+
+    Content that yields no text is described in ``warnings`` (item type and page only).
+    """
     with tempfile.TemporaryDirectory(prefix="ledger-docling-") as directory:
         path = Path(directory) / f"input{_SUFFIX[fmt]}"
         path.write_bytes(data)
@@ -86,6 +95,9 @@ def convert(converter: Any, data: bytes, fmt: str) -> list[RawBlock]:
             continue
         text = clean(str(getattr(item, "text", "")))
         if not text:
+            if warnings is not None:
+                page = _page(item)
+                warnings.append(f"skipped {label}" + (f" on page {page}" if page else ""))
             continue
         if label == "title":
             raw.append(RawBlock("heading", text, 1, _page(item)))
@@ -93,13 +105,16 @@ def convert(converter: Any, data: bytes, fmt: str) -> list[RawBlock]:
             raw.append(
                 RawBlock("heading", text, int(getattr(item, "level", level)) + 1, _page(item))
             )
-        elif label in {"text", "paragraph", "list_item", "caption", "footnote", "formula", "code"}:
+        else:  # every other item with text is evidence, whatever Docling calls it
             prefix = "- " if label == "list_item" else ""
-            raw.append(
-                RawBlock(
-                    "paragraph", prefix + str(getattr(item, "text", "")).strip(), 0, _page(item)
-                )
-            )
+            raw.append(RawBlock("paragraph", prefix + str(item.text).strip(), 0, _page(item)))
+    if warnings is not None and fmt == "pdf":
+        read = {block.page for block in raw}
+        warnings.extend(
+            f"no text extracted from page {page}; it may need OCR"
+            for page in sorted(getattr(document, "pages", None) or {})
+            if page not in read
+        )
     return raw
 
 
@@ -136,9 +151,10 @@ class DoclingParser:
         return self._converter
 
     def parse(self, data: bytes, *, fmt: str, filename: str) -> ParsedDocument:
-        raw = convert(self._load(), data, fmt)
+        warnings: list[str] = []
+        raw = convert(self._load(), data, fmt, warnings)
         if not raw:
             raise ParseError("Docling found no text in the document")
         stem = filename.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
         title = next((b.text for b in raw if b.kind == "heading" and b.level == 1), stem)
-        return Assembler(self.name, fmt, title).assemble(raw)
+        return Assembler(self.name, fmt, title, warnings).assemble(raw)

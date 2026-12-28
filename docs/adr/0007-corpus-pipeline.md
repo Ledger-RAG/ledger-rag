@@ -59,7 +59,7 @@ alias (`promote --collection <name> --adopt`) without rebuilding.
 1. **Incremental builds:** implemented as `build --base` (see above). Each build is
    still a full collection, so deletions need no tombstones. The Modal `corpus`
    function passes neither a base build nor a golden set yet, so it cannot promote
-   a spec that has a `[gate]` ([ingestion.py](../../compute/ingestion.py#L276-L284)).
+   a spec that has a `[gate]` ([ingestion.py](../../compute/ingestion.py#L277-L285)).
 2. **Retrieval gate before promotion:** implemented as the optional `[gate]`. Golden
    sets and calibrated floors per corpus are still missing.
 3. **Document registry** (Postgres): per-document status, retries and a

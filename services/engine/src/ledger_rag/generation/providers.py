@@ -2,6 +2,11 @@
 
 Transient failures (429/5xx overload, transport errors) are retried within the
 request deadline by ``core.retry``; other statuses fail fast and sanitized.
+
+``complete`` returns ``content`` and ``tool_calls``, plus ``truncated: True`` when the reply
+hit a token limit or was aborted: callers must never present such text as a complete answer.
+A reply the model ended itself with nothing in it is an empty answer (the model has none),
+not an error.
 """
 
 import json
@@ -13,7 +18,26 @@ import httpx
 from ledger_rag.core.config import Settings
 from ledger_rag.core.contracts import Provider
 from ledger_rag.core.retry import RETRYABLE_STATUS, RetryPolicy, send_with_retries
-from ledger_rag.generation.reasoning import message_reasoning, split_reasoning
+from ledger_rag.generation.program import extract_numbers
+from ledger_rag.generation.reasoning import SPECIAL_TOKENS, message_reasoning, split_reasoning
+from ledger_rag.generation.scale import annotate
+from ledger_rag.generation.tool_protocol import as_text, new_call, parse_calls
+
+# native: the server's own tool calling. prompted: tools described and called as text, for
+# servers or models without it. off: tools are never offered.
+ToolMode = Literal["native", "prompted", "off"]
+# Replies that ended normally. Any other stated reason ("length", "max_tokens", "abort", ...)
+# means the text may stop anywhere, so an unknown one counts as cut off.
+_FINISHED = frozenset(
+    "stop tool_calls function_call end_turn tool_use stop_sequence eos eos_token".split()
+)
+_WITHHELD = frozenset({"content_filter", "refusal"})
+
+
+_REASONING_ONLY = (
+    "LLM returned reasoning without an answer; raise LEDGER_LLM_MAX_TOKENS "
+    "or disable thinking via LEDGER_LLM_EXTRA_BODY"
+)
 
 
 class _ReasoningOnly(ValueError):
@@ -73,6 +97,7 @@ def _arguments(value: Any) -> dict[str, Any]:
 
 
 def _call(value: dict[str, Any]) -> dict[str, Any]:
+    """A call from our own history, which must already be well formed."""
     function = value.get("function", value)
     if not isinstance(function, dict):
         raise ValueError("Invalid function")
@@ -82,6 +107,51 @@ def _call(value: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(name, str) or not name:
         raise ValueError("Missing tool name")
     return {"id": call_id, "name": name, "arguments": _arguments(function.get("arguments"))}
+
+
+def _new_calls(values: list[Any]) -> list[dict[str, Any]]:
+    """Calls from a response: ids are made unique and bad arguments stay correctable."""
+    calls: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for value in values:
+        if not isinstance(value, dict):
+            raise ValueError("Invalid tool call")
+        function = value.get("function", value)
+        if not isinstance(function, dict):
+            raise ValueError("Invalid function")
+        call = new_call(function.get("name"), function.get("arguments"), value.get("id"))
+        if call["id"] in seen:
+            call = {**call, "id": new_call(None, None)["id"]}
+        seen.add(call["id"])
+        calls.append(call)
+    return calls
+
+
+def _cut_off(reason: Any) -> bool:
+    return reason is not None and reason not in _FINISHED | _WITHHELD
+
+
+def _completion(content: str, calls: list[dict[str, Any]], reason: Any) -> dict[str, Any]:
+    if reason in _WITHHELD:
+        content, calls = "", []
+    result: dict[str, Any] = {"content": content, "tool_calls": calls}
+    if _cut_off(reason):
+        result["truncated"] = True
+    return result
+
+
+def _merge_user_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strict chat templates (Mistral, Gemma) reject two user messages in a row."""
+    merged: list[dict[str, Any]] = []
+    for message in messages:
+        if merged and message.get("role") == "user" == merged[-1].get("role"):
+            merged[-1] = {
+                **merged[-1],
+                "content": f"{merged[-1]['content']}\n\n{message['content']}",
+            }
+        else:
+            merged.append(message)
+    return merged
 
 
 def _years(text: str) -> set[str]:
@@ -171,8 +241,13 @@ class ExtractiveProvider:
                 if not isinstance(text, str):
                     continue
                 title = item.get("title", "")
-                title_years = _years(title) if isinstance(title, str) else set()
+                title = title if isinstance(title, str) else ""
+                title_years = _years(title)
+                numbers = annotate(text, extract_numbers(text), title)
+                position = 0
                 for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
+                    start = text.index(sentence, position)
+                    position = start + len(sentence)
                     if requested_year:
                         sentence_years = _years(sentence)
                         if sentence_years:
@@ -182,7 +257,16 @@ class ExtractiveProvider:
                             continue
                     overlap = len(words & set(re.findall(r"\w+", sentence.lower())))
                     if overlap and sentence.strip():
-                        candidates.append((overlap, f"{sentence.strip()} [{marker}]"))
+                        # A table row quoted without its caption would be off by the scale.
+                        scales = {
+                            number.inherited
+                            for number in numbers
+                            if number.cell
+                            and number.basis == "stated"
+                            and start <= number.core_start < position
+                        }
+                        note = f" (in {scales.pop()}s)" if len(scales) == 1 else ""
+                        candidates.append((overlap, f"{sentence.strip()}{note} [{marker}]"))
             candidates.sort(key=lambda item: item[0], reverse=True)
             count = 1 if data.get("profile") == "voice" else 3
             content = "\n\n".join(dict.fromkeys(item[1] for item in candidates[:count]))
@@ -206,10 +290,17 @@ class _HTTPProvider:
             follow_redirects=False,
         )
 
-    async def _post(self, suffix: str, body: dict[str, Any], headers: dict[str, str]) -> Any:
+    async def _post(
+        self, suffix: str, body: dict[str, Any], headers: dict[str, str], hint: str = ""
+    ) -> Any:
         try:
+            # A lone surrogate (a cut emoji in model output) must not fail the whole request.
+            payload = json.dumps(body, ensure_ascii=False, allow_nan=False)
             request = self._client.build_request(
-                "POST", _endpoint(self._base_url, suffix), json=body, headers=headers
+                "POST",
+                _endpoint(self._base_url, suffix),
+                content=payload.encode("utf-8", "replace"),
+                headers={"Content-Type": "application/json", **headers},
             )
             response = await send_with_retries(
                 lambda: self._client.send(request), self._retry, operation="llm"
@@ -217,8 +308,11 @@ class _HTTPProvider:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
+            kind = _status_kind(status)
             raise ProviderError(
-                f"LLM endpoint returned HTTP {status}", kind=_status_kind(status), status=status
+                f"LLM endpoint returned HTTP {status}" + (hint if kind == "bad_request" else ""),
+                kind=kind,
+                status=status,
             ) from None
         except httpx.HTTPError:
             raise ProviderError("LLM endpoint transport failure", kind="unavailable") from None
@@ -232,8 +326,9 @@ class _HTTPProvider:
 
 
 class OpenAIProvider(_HTTPProvider):
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, tool_mode: ToolMode = "native") -> None:
         super().__init__(settings)
+        self._tool_mode = tool_mode
         # Only explicitly configured controls are sent; compatible servers differ on
         # which they accept (e.g. newer OpenAI models need max_completion_tokens).
         self._generation: dict[str, Any] = {
@@ -251,23 +346,14 @@ class OpenAIProvider(_HTTPProvider):
     async def complete(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
     ) -> dict[str, Any]:
-        wire_messages = []
+        if self._tool_mode == "off":
+            tools = None
         try:
-            for message in messages:
-                wire = dict(message)
-                if "tool_calls" in wire:
-                    wire["tool_calls"] = [
-                        {
-                            "id": call["id"],
-                            "type": "function",
-                            "function": {
-                                "name": call["name"],
-                                "arguments": json.dumps(call["arguments"]),
-                            },
-                        }
-                        for call in (_call(value) for value in wire["tool_calls"])
-                    ]
-                wire_messages.append(wire)
+            if self._tool_mode == "native":
+                wire_messages = [self._wire(message) for message in messages]
+            else:
+                wire_messages = as_text(messages, tools)
+            wire_messages = _merge_user_turns(wire_messages)
         except (ValueError, TypeError, KeyError, AttributeError):
             raise ProviderError("Invalid tool-call history") from None
         body: dict[str, Any] = {
@@ -276,37 +362,71 @@ class OpenAIProvider(_HTTPProvider):
             "messages": wire_messages,
             **self._generation,
         }
-        if tools:
+        hint = ""
+        if tools and self._tool_mode == "native":
             body["tools"] = tools
-        data = await self._post("chat/completions", body, {"Authorization": f"Bearer {self._key}"})
+            hint = (
+                " for a request with tools; if the server has no tool calling, set "
+                "LEDGER_LLM_TOOL_MODE=prompted"
+            )
+        # Keyless local servers get no header at all; some reject an empty bearer token.
+        headers = {"Authorization": f"Bearer {self._key}"} if self._key else {}
+        data = await self._post("chat/completions", body, headers, hint)
         try:
-            choices = data["choices"]
-            if not isinstance(choices, list) or not choices:
-                raise ValueError("Missing choices")
-            message = choices[0]["message"]
-            content = message.get("content")
-            calls = message.get("tool_calls") or []
-            # Reasoning servers return thinking separately; it is never surfaced, and
-            # thinking leaked into content (no server parser, truncation) is removed.
-            reasoning = message_reasoning(message)
-            if isinstance(content, str):
-                content, leaked = split_reasoning(content)
-                reasoning = reasoning or leaked
-                content = content.strip() if leaked else content
-            if content is None and calls:
-                content = ""
-            if reasoning and not (content or "").strip() and not calls:
-                raise _ReasoningOnly
-            if not isinstance(content, str) or not isinstance(calls, list):
-                raise ValueError("Invalid content")
-            return {"content": content, "tool_calls": [_call(call) for call in calls]}
+            return self._read(data["choices"], [tool["function"]["name"] for tool in tools or []])
         except _ReasoningOnly:
-            raise ProviderError(
-                "LLM returned reasoning without an answer; raise LEDGER_LLM_MAX_TOKENS "
-                "or disable thinking via LEDGER_LLM_EXTRA_BODY"
-            ) from None
+            raise ProviderError(_REASONING_ONLY) from None
         except (ValueError, TypeError, KeyError, AttributeError, IndexError):
             raise ProviderError("Invalid OpenAI completion response") from None
+
+    @staticmethod
+    def _wire(message: dict[str, Any]) -> dict[str, Any]:
+        if "tool_calls" not in message:
+            return dict(message)
+        return {
+            **message,
+            "tool_calls": [
+                {
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {
+                        "name": call["name"],
+                        "arguments": json.dumps(call["arguments"], ensure_ascii=False),
+                    },
+                }
+                for call in (_call(value) for value in message["tool_calls"])
+            ],
+        }
+
+    @staticmethod
+    def _read(choices: Any, offered: list[str]) -> dict[str, Any]:
+        if not isinstance(choices, list) or not choices:
+            raise ValueError("Missing choices")
+        reason = choices[0].get("finish_reason")
+        message = choices[0]["message"]
+        content = message.get("content")
+        native = message.get("tool_calls") or []
+        if not isinstance(native, list):
+            raise ValueError("Invalid tool calls")
+        calls = _new_calls(native)
+        # Reasoning servers return thinking separately; it is never surfaced, and
+        # thinking leaked into content (no server parser, truncation) is removed.
+        reasoning = message_reasoning(message)
+        if content is None and (calls or (reason is not None and not _cut_off(reason))):
+            content = ""  # The model ended its turn without text: it has no answer.
+        if isinstance(content, str):
+            answer, leaked = split_reasoning(content)
+            reasoning = reasoning or leaked
+            if offered and not calls:
+                answer, calls = parse_calls(answer, offered)
+            answer = SPECIAL_TOKENS.sub("", answer)
+            content = answer.strip() if answer != content else content
+        if reasoning and not (content or "").strip() and not calls:
+            if reason is None or _cut_off(reason):
+                raise _ReasoningOnly
+        if not isinstance(content, str):
+            raise ValueError("Invalid content")
+        return _completion(content, calls, reason)
 
 
 class AnthropicProvider(_HTTPProvider):
@@ -327,6 +447,7 @@ class AnthropicProvider(_HTTPProvider):
     ) -> dict[str, Any]:
         system: list[str] = []
         wire_messages: list[dict[str, Any]] = []
+        used: set[str] = set()
         try:
             for message in messages:
                 role = message["role"]
@@ -351,6 +472,7 @@ class AnthropicProvider(_HTTPProvider):
                         blocks.append({"type": "text", "text": content})
                     for value in message.get("tool_calls", []):
                         call = _call(value)
+                        used.add(call["name"])
                         blocks.append(
                             {
                                 "type": "tool_use",
@@ -383,52 +505,53 @@ class AnthropicProvider(_HTTPProvider):
                     }
                     for tool in tools
                 ]
+            elif used:
+                # Messages rejects tool history without definitions; none may be called.
+                body["tools"] = [
+                    {"name": name, "input_schema": {"type": "object"}} for name in sorted(used)
+                ]
+                body["tool_choice"] = {"type": "none"}
         except (ValueError, TypeError, KeyError, AttributeError):
             raise ProviderError("Invalid Anthropic tool or message history") from None
-        data = await self._post(
-            "messages",
-            body,
-            {
-                "x-api-key": self._key,
-                "Authorization": f"Bearer {self._key}",
-                "anthropic-version": "2023-06-01",
-            },
-        )
+        headers = {"anthropic-version": "2023-06-01"}
+        if self._key:
+            headers |= {"x-api-key": self._key, "Authorization": f"Bearer {self._key}"}
+        data = await self._post("messages", body, headers)
         try:
-            blocks = data["content"]
-            if not isinstance(blocks, list) or not blocks:
+            blocks, reason = data["content"], data.get("stop_reason")
+            if not isinstance(blocks, list) or (not blocks and reason is None):
                 raise ValueError("Missing content")
             texts: list[str] = []
-            calls: list[dict[str, Any]] = []
+            found: list[dict[str, Any]] = []
             for block in blocks:
                 if block["type"] == "text":
                     if not isinstance(block["text"], str):
                         raise ValueError("Invalid text")
                     texts.append(block["text"])
                 elif block["type"] == "tool_use":
-                    calls.append(
-                        _call(
-                            {
-                                "id": block["id"],
-                                "name": block["name"],
-                                "arguments": block["input"],
-                            }
-                        )
+                    found.append(
+                        {"id": block["id"], "name": block["name"], "arguments": block["input"]}
                     )
                 elif block["type"] not in {"thinking", "redacted_thinking"}:
                     raise ValueError("Unknown content block")
-            if not texts and not calls:
-                raise ValueError("No completion")
-            return {"content": "\n".join(texts), "tool_calls": calls}
+            if not texts and not found:
+                if _cut_off(reason):
+                    raise _ReasoningOnly
+                if reason is None:
+                    raise ValueError("No completion")
+            answer, _ = split_reasoning("\n".join(texts))
+            return _completion(answer, _new_calls(found), reason)
+        except _ReasoningOnly:
+            raise ProviderError(_REASONING_ONLY) from None
         except (ValueError, TypeError, KeyError, AttributeError):
             raise ProviderError("Invalid Anthropic completion response") from None
 
 
-def _single_provider(settings: Settings, kind: str) -> Provider:
+def _single_provider(settings: Settings, kind: str, tool_mode: ToolMode) -> Provider:
     if kind == "extractive":
         return ExtractiveProvider()
     if kind == "openai":
-        return OpenAIProvider(settings)
+        return OpenAIProvider(settings, tool_mode=tool_mode)
     return AnthropicProvider(settings)
 
 
@@ -451,10 +574,14 @@ def fallback_settings(settings: Settings) -> Settings:
 
 
 def make_provider(settings: Settings) -> Provider:
-    primary = _single_provider(settings, settings.provider)
+    primary = _single_provider(settings, settings.provider, settings.llm_tool_mode)
     if not settings.llm_fallback_provider:
         return primary
     from ledger_rag.generation.router import make_router
 
-    fallback = _single_provider(fallback_settings(settings), settings.llm_fallback_provider)
+    fallback = _single_provider(
+        fallback_settings(settings),
+        settings.llm_fallback_provider,
+        settings.llm_fallback_tool_mode,
+    )
     return make_router(settings, primary, fallback)
