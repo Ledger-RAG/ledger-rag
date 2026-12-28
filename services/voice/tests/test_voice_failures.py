@@ -22,6 +22,7 @@ from test_voice_app import (
     _drain_until_close,
     _send_twilio_audio,
     call,
+    media_stream,
     settings,
     signed,
     start_message,
@@ -76,7 +77,7 @@ def test_a_dead_speech_service_ends_the_stream_instead_of_leaving_silence(
     sid = "CA" + "1" * 32
     began = time.monotonic()
     with TestClient(app) as client:
-        with client.websocket_connect("/twilio/media") as ws:
+        with media_stream(client) as ws:
             ws.send_text(start_message(mint(SECRET, sid, 60), sid))
             _send_twilio_audio(ws, STREAM, tone_ms=400, silence_ms=400)
             _drain_until_close(ws)
@@ -97,7 +98,7 @@ def test_the_caller_is_greeted_when_the_stream_connects() -> None:
     app = create_app(cfg, engine=engine, make_speech=lambda _s: (FakeSTT(), tts))
     sid = "CA" + "2" * 32
     with TestClient(app) as client:
-        with client.websocket_connect("/twilio/media") as ws:
+        with media_stream(client) as ws:
             ws.send_text(start_message(mint(SECRET, sid, 60), sid))
             assert json.loads(ws.receive_text())["event"] == "media"
             ws.close(1000)
@@ -118,7 +119,7 @@ def test_turn_taking_settings_reach_the_turn_model(monkeypatch: pytest.MonkeyPat
     app = create_app(cfg, engine=_engine(cfg), make_speech=lambda _s: (FakeSTT(), FakeTTS()))
     sid = "CA" + "4" * 32
     with TestClient(app) as client:
-        with client.websocket_connect("/twilio/media") as ws:
+        with media_stream(client) as ws:
             ws.send_text(start_message(mint(SECRET, sid, 60), sid))
             ws.close(1000)
     assert used == [0.9]
@@ -143,7 +144,7 @@ def test_a_transfer_leaves_the_call_up_and_a_goodbye_ends_it(
     )
     sid = "CA" + "3" * 32
     with TestClient(app) as client:
-        with client.websocket_connect("/twilio/media") as ws:
+        with media_stream(client) as ws:
             ws.send_text(start_message(mint(SECRET, sid, 60), sid))
             _send_twilio_audio(ws, STREAM, tone_ms=400, silence_ms=400)
             _, code = _drain_until_close(ws)
@@ -206,7 +207,7 @@ def test_a_non_ascii_token_is_refused_not_raised() -> None:
     expires = int(time.time()) + 30
     assert not TokenVerifier(SECRET, 60).verify(f"{expires}.é", "CA1")
     with TestClient(create_app(settings(), run_session=Sessions())) as client:
-        with client.websocket_connect("/twilio/media") as ws:
+        with media_stream(client) as ws:
             ws.send_text(start_message(f"{expires}.é"))
             with pytest.raises(WebSocketDisconnect) as closed:
                 ws.receive_text()

@@ -21,6 +21,7 @@ from test_voice_app import (
     FakeTTS,
     _send_twilio_audio,
     _tracked_session,
+    media_stream,
     settings,
     start_message,
 )
@@ -79,7 +80,7 @@ def _turn_record(
     )
     call_sid = "CA" + "8" * 32
     with TestClient(app) as client:
-        with client.websocket_connect("/twilio/media") as ws:
+        with media_stream(client) as ws:
             ws.send_text(start_message(mint(SECRET, call_sid, 60), call_sid))
             _send_twilio_audio(ws, "MZ" + "3" * 32, tone_ms=400, silence_ms=400)
             deadline = time.monotonic() + 5.0
